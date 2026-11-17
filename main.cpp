@@ -534,10 +534,20 @@ static bool       g_aiBusy = false;        // 后台请求进行中（防重复�
 static std::wstring g_aiStatus;            // 本地 AI 探测状态提示（面板顶部显示）
 static bool       g_aiStatusOk = false;    // 探测成功为 true（绿），失败为 false（橙）
 static bool       g_aiDetecting = false;   // 探测进行中
+// build26.9：云端账户余额不足时不再把请求发出去 —— DeepSeek 欠费一律回 402，
+// 发出去只会多一条注定失败的报错，不如在本地就拦下并说清原因。
+static bool       g_aiBalBlocked = false;  // 余额查询结果：账户不可用（欠费）
+static std::wstring g_aiBalMsg;            // 服务端给出的原因原话（已截断）
+static ULONGLONG  g_aiBalCheckedAt = 0;    // 上次核对余额的 tick，点发送时按它节流重查
+static void AiRecheckBalanceSoon();        // 前置声明：被拦下时顺手再核一次余额
 // build26.7：点「大橘 AI」先选通道。-1 未指定（沿用配置判断）；0 本地；1 云端。
 static int        g_aiForceMode = -1;
 static bool AiModeIsCloud() {
     return g_aiForceMode >= 0 ? (g_aiForceMode == 1) : BrowserAiIsCloud();
+}
+// build26.9：发送按钮是不是该置灰 —— 云端接口、Key 已填，但余额查下来不可用
+static bool AiSendDisabled() {
+    return AiModeIsCloud() && g_aiBalBlocked && !g_aiCfg.apiKey.empty();
 }
 static bool       g_aiReady = false;       // 本地AI配置已就绪（true=打开直达对话页）
 static int        g_aiState = 0;           // 0=配置页  1=对话页
@@ -6360,14 +6370,16 @@ static void DrawGlassCtrl(Graphics& g, const GlassCtrl& c) {
         break;
     }
     case GC::BUTTON: {
+        // build26.9：云端欠费时「发送」画成灰底灰字，一眼看出现在按不动
+        bool off = (c.id == IDC_AI_SEND && AiSendDisabled());
         GraphicsPath p;
         AddRoundedRect(p, (float)lx, (float)ly, (float)lw, (float)lh, 6.0f);
-        bool hover = (c.id == g_hoverId);
-        SolidBrush bg(hover ? Color(255,242,214,178) : Color(255,255,255,255));
+        bool hover = (c.id == g_hoverId) && !off;
+        SolidBrush bg(off ? Color(255,236,232,228) : (hover ? Color(255,242,214,178) : Color(255,255,255,255)));
         g.FillPath(&bg, &p);
-        Pen pen(hover ? Color(255,235,120,60) : Color(255,200,140,90), hover ? 2.0f : 1.0f);
+        Pen pen(off ? Color(255,205,196,190) : (hover ? Color(255,235,120,60) : Color(255,200,140,90)), hover ? 2.0f : 1.0f);
         g.DrawPath(&pen, &p);
-        SolidBrush tb(Color(255,80,50,30));
+        SolidBrush tb(off ? Color(255,150,140,132) : Color(255,80,50,30));
         g.DrawString(c.text.c_str(), -1, &f, rf, &fC, &tb);
         break;
     }
@@ -8966,6 +8978,19 @@ static void AiSend() {
         if (g_aiWnd) InvalidateRect(g_aiWnd, NULL, TRUE);
         return;
     }
+    // build26.9：账户余额不足就在本地拦下 —— 欠费一律回 402，发出去只多一条注定失败的报错。
+    // 输入框不清空，用户充值后可以直接重发这一条。
+    if (AiSendDisabled()) {
+        std::wstring why = g_aiBalMsg.empty()
+            ? L"账户余额不足，去 platform.deepseek.com 充值后再发"
+            : g_aiBalMsg;
+        g_aiStatus = L"当前接口：" + std::wstring(BrowserAiActiveLabel()) + L" —— " + why;
+        g_aiStatusOk = false;
+        g_aiReply += L"我：" + q + L"\n大橘AI：这条没发出去 —— " + why + L"\n";
+        AiRecheckBalanceSoon();      // 也许刚充完值：顺手再核一次（30 秒内不重复查）
+        if (g_aiWnd) InvalidateRect(g_aiWnd, NULL, TRUE);
+        return;
+    }
     // 回显到对话记录
     g_aiReply += L"我：" + q + L"\n";
     for (auto& f : g_aiAttach) {
@@ -9012,6 +9037,16 @@ static DWORD WINAPI AiBalThreadProc(LPVOID p) {
     return 0;
 }
 static void CreateAISheet();   // 前置声明：通道选择面板选完要调它
+// build26.9：被欠费拦下时顺手再核一次余额 —— 用户可能刚充完值，不能让灰按钮一直卡着。
+// 30 秒内不重复查，避免连点发送把接口刷爆。
+static void AiRecheckBalanceSoon() {
+    ULONGLONG now = GetTickCount64();
+    if (now - g_aiBalCheckedAt < 30000) return;
+    g_aiBalCheckedAt = now;
+    AiBalReq* bq = new AiBalReq; bq->cfg = g_aiCfg;
+    HANDLE h = CreateThread(NULL, 0, AiBalThreadProc, (LPVOID)bq, 0, NULL);
+    if (h) CloseHandle(h); else delete bq;
+}
 // build26.7：点「大橘 AI」先开大橘自绘的通道选择面板（云端 / 本地），再进对应对话面板
 static void AiOpenWithModeMenu() {
     if (g_aiWnd) { SetForegroundWindow(g_aiWnd); return; }
@@ -9038,6 +9073,9 @@ static void CreateAISheet() {
     g_aiStatus.clear();
     g_aiStatusOk = true;
     g_aiDetecting = false;
+    g_aiBalBlocked = false;            // build26.9：每次进面板重新核一次，上一次的欠费拦截不残留
+    g_aiBalMsg.clear();
+    g_aiBalCheckedAt = GetTickCount64();   // 面板打开时本来就会查一次，短时间不必重查
     bool needBal = false;              // build26.7：余额结果要投递给 g_aiWnd，必须等窗口建好再启动线程
     if (g_aiState == 1) {
         if (isCloud) {
@@ -9399,10 +9437,20 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             } else if (wp == 3) {                   // build26.7：云端账户状态查询完成
                 AiBalRes* res = (AiBalRes*)lp;
                 if (res) {
-                    if (res->supported && !res->avail && AiModeIsCloud()) {
-                        g_aiStatus = L"当前接口：" + std::wstring(BrowserAiActiveLabel()) + L" —— " + res->text;
+                    // build26.9：把结果落成「能不能发」的状态，让「发送」跟着置灰 / 恢复。
+                    // 之前只在状态行写一行橙字，按钮照样能按，按下去还是 402。
+                    bool blocked = res->supported && !res->avail && AiModeIsCloud();
+                    g_aiBalBlocked = blocked;
+                    g_aiBalMsg = blocked ? res->text : std::wstring();
+                    if (blocked) {
+                        g_aiStatus = L"当前接口：" + std::wstring(BrowserAiActiveLabel()) + L" —— " +
+                                     res->text + L"（「发送」已临时置灰，充值后自动恢复）";
                         g_aiStatusOk = false;
+                    } else if (AiModeIsCloud() && !g_aiCfg.apiKey.empty()) {
+                        g_aiStatus = L"当前接口：" + std::wstring(BrowserAiActiveLabel()) + L"，可直接对话";
+                        g_aiStatusOk = true;
                     }
+                    g_aiBalCheckedAt = GetTickCount64();
                     delete res;
                 }
             }
