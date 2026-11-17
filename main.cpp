@@ -4940,7 +4940,7 @@ static const std::vector<GlassCtrl>& AiModeControls() {
     static std::vector<GlassCtrl> v;
     if (v.empty()) {
         v.push_back({GC::LABEL, 0, {20,12,220,40}, L"选择 AI 通道", NULL});
-        v.push_back({GC::LABEL, 0, {20,44,320,84}, L"云端：DeepSeek / OpenAI 兼容，可加无限多个接口。\n本地：Ollama / llama.cpp，本机跑、断网也能用。", NULL});
+        v.push_back({GC::LABEL, 0, {20,42,320,82}, L"云端：DeepSeek / OpenAI 兼容\n本地：Ollama / llama.cpp 离线可用", NULL});
         v.push_back({GC::BUTTON, IDC_AI_DSAAPI, {20,92,320,142}, L"云端 AI（DeepSeek / OpenAI 兼容）", NULL});
         v.push_back({GC::BUTTON, IDC_AI_LOCALM, {20,150,320,200}, L"本地 AI（Ollama / llama.cpp）", NULL});
         v.push_back({GC::BUTTON, IDC_AI_CLOSE,  {238,208,320,236}, L"关闭", NULL});

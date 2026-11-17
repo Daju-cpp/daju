@@ -1794,6 +1794,10 @@ struct MsgEv : Cb<ICoreWebView2WebMessageReceivedEventHandler> {
                     BrowserAiSettings();
                 }
             }
+        } else if (StartsWith(m, L"ai:openurl:")) {
+            // build26.7：从接口卡片直接跳去平台申请 API Key
+            std::wstring u = m.substr(11);
+            if (!u.empty()) ShellExecuteW(nullptr, L"open", u.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         } else if (m == L"ai:add") {
             AiCfgLoad();
             wchar_t nm[32]; swprintf(nm, 32, L"接口%d", (int)g_aiProf.size());
@@ -3848,14 +3852,23 @@ void BrowserAiSettings() {
         L"button{font:14px inherit;border:0;border-radius:9px;background:#eb783c;color:#fff;padding:8px 14px;cursor:pointer}"
         L".g{background:#f6eee4;color:#8a6a4f}</style>";
     std::wstring html = L"<!doctype html><meta charset='utf-8'>" + css + L"<div class='card'>"
-        L"<h2>大橘 AI 的接口设置</h2><p class='h'>可以配无数份接口，全部走 <b>OpenAI 兼容</b>格式（DeepSeek / OpenAI / Moonshot / 硅基流动 / 中转站 / 本地 Ollama 都算）。点「用它」立刻切换，本体 AI 面板和浏览器 AI 同时生效。</p>";
+        L"<h2>大橘 AI 的接口设置</h2><p class='h'>可以配无数份接口，全部走 <b>OpenAI 兼容</b>格式（DeepSeek / OpenAI / Moonshot / 硅基流动 / 中转站 / 本地 Ollama 都算）。点「用它」立刻切换，本体 AI 面板和浏览器 AI 同时生效。<br>还没有 API Key？点卡片上的「申请 Key」直接跳到对应平台创建，复制回来粘进 Key 框即可。</p>";
     html += L"<div class='blk'><div style='font-weight:600;margin-bottom:6px'>快速添加</div>"
         L"<button class='g' onclick=\"chrome.webview.postMessage('ai:addp:DeepSeek|https://api.deepseek.com|deepseek-chat')\">DeepSeek</button> "
         L"<button class='g' onclick=\"chrome.webview.postMessage('ai:addp:OpenAI|https://api.openai.com/v1|gpt-4o-mini')\">OpenAI</button> "
         L"<button class='g' onclick=\"chrome.webview.postMessage('ai:addp:Moonshot|https://api.moonshot.cn/v1|moonshot-v1-8k')\">Moonshot</button> "
         L"<button class='g' onclick=\"chrome.webview.postMessage('ai:addp:硅基流动|https://api.siliconflow.cn/v1|deepseek-ai/DeepSeek-V3')\">硅基流动</button> "
         L"<button class='g' onclick=\"chrome.webview.postMessage('ai:addp:自定义本地|http://127.0.0.1:11434|qwen2.5:7b')\">自定义 / 本地</button>"
+        L"<div style='margin-top:8px'><button class='g' onclick=\"chrome.webview.postMessage('ai:openurl:https://platform.deepseek.com/api_keys')\">去 DeepSeek 平台申请 Key</button></div>"
         L"<div style='margin-top:6px;color:#a08a75;font-size:12px'>添加后自动切到新那份，填上 API Key 再点「保存这一份」即可。</div></div>";
+    // build26.7：按接口地址判断该去哪个平台申请 Key（本地/中转站没有申请页就返回空）
+    auto keyPageOf = [](const std::wstring& u) -> std::wstring {
+        if (u.find(L"deepseek") != std::wstring::npos)    return L"https://platform.deepseek.com/api_keys";
+        if (u.find(L"openai.com") != std::wstring::npos)  return L"https://platform.openai.com/api-keys";
+        if (u.find(L"moonshot") != std::wstring::npos)    return L"https://platform.moonshot.cn/console/api-keys";
+        if (u.find(L"siliconflow") != std::wstring::npos) return L"https://cloud.siliconflow.cn/account/ak";
+        return L"";
+    };
     for (int i = 0; i < (int)g_aiProf.size(); ++i) {
         std::wstring it = std::to_wstring(i);
         bool on = (i == g_aiActive);
@@ -3864,10 +3877,13 @@ void BrowserAiSettings() {
                 (on ? L"　<span style='color:#eb783c;font-size:12px'>使用中</span>" : L"") + L"</div>";
         html += L"<input id='n" + it + L"' placeholder='名称（如 DeepSeek）' value='" + g_aiProf[i].name + L"'>";
         html += L"<input id='u" + it + L"' placeholder='接口地址（如 https://api.deepseek.com）' value='" + g_aiProf[i].url + L"'>";
-        html += L"<input id='k" + it + L"' placeholder='API Key' value='" + g_aiProf[i].key + L"'>";
+        html += L"<input id='k" + it + L"' placeholder='API Key（没有就点下面「申请 Key」去创建）' value='" + g_aiProf[i].key + L"'>";
         html += L"<input id='m" + it + L"' placeholder='模型名（如 deepseek-chat / deepseek-reasoner）' value='" + g_aiProf[i].model + L"'>";
         html += L"<button onclick=\"save(" + it + L")\">保存这一份</button> "
                 L"<button class='g' onclick=\"chrome.webview.postMessage('ai:active:" + it + L"')\">用它</button>";
+        std::wstring kp = keyPageOf(g_aiProf[i].url);
+        if (!kp.empty())
+            html += L" <button class='g' onclick=\"chrome.webview.postMessage('ai:openurl:" + kp + L"')\">申请 Key</button>";
         if (g_aiProf.size() > 1)
             html += L" <button class='g' onclick=\"chrome.webview.postMessage('ai:del:" + it + L"')\">删掉</button>";
         html += L"</div>";
