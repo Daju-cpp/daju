@@ -202,7 +202,7 @@ static int  BrFavH();                      // 书签栏高度（0 = 不显示）
 static RECT BrFavPillRect(int idx);        // 书签栏第 idx 个站点矩形；定义在后面
 static HWND g_resWnd   = NULL;
 static int g_hoverId = 0;        // 当前鼠标悬停的控件
-enum class SheetKind { NONE, HOME, ALARM, CALENDAR, NOTEBOOK, MENU, RESOURCE, WEATHER, TODO, ANNIVERSARY, CLIPBOARD, STICKYHIST, AI, FOCUS, TOMATO, POCKET, OVERVIEW, BROWSER };
+enum class SheetKind { NONE, HOME, ALARM, CALENDAR, NOTEBOOK, MENU, RESOURCE, WEATHER, TODO, ANNIVERSARY, CLIPBOARD, STICKYHIST, AI, AIMODE, FOCUS, TOMATO, POCKET, OVERVIEW, BROWSER };
 static HFONT g_uiFont = NULL;
 
 static std::map<HWND, Bitmap*>* g_panelBgMap = NULL;   // build19-fix：每个面板存自己的毛玻璃静态背景
@@ -527,6 +527,7 @@ static HWND g_stickyHistWnd = NULL;
 // ---------- AI 对话（build17） ----------
 static AiConfig   g_aiCfg;                 // 当前配置（打开面板时从注册表载入，可编辑）
 static HWND       g_aiWnd = NULL;          // AI 面板窗口
+static HWND       g_aiModeWnd = NULL;      // build26.7：AI 通道选择小面板（云端 / 本地）
 static std::wstring g_aiInput;             // 对话输入框内容
 static std::wstring g_aiReply;             // 对话记录（含多行回复，直接绘制）
 static bool       g_aiBusy = false;        // 后台请求进行中（防重复发送）
@@ -4934,6 +4935,19 @@ static const std::vector<GlassCtrl>& FocusControls() {
     return v;
 }
 
+// build26.7：AI 通道选择小面板（340×248）——点「大橘 AI」先在这里选云端还是本地
+static const std::vector<GlassCtrl>& AiModeControls() {
+    static std::vector<GlassCtrl> v;
+    if (v.empty()) {
+        v.push_back({GC::LABEL, 0, {20,12,220,40}, L"选择 AI 通道", NULL});
+        v.push_back({GC::LABEL, 0, {20,44,320,84}, L"云端：DeepSeek / OpenAI 兼容，可加无限多个接口。\n本地：Ollama / llama.cpp，本机跑、断网也能用。", NULL});
+        v.push_back({GC::BUTTON, IDC_AI_DSAAPI, {20,92,320,142}, L"云端 AI（DeepSeek / OpenAI 兼容）", NULL});
+        v.push_back({GC::BUTTON, IDC_AI_LOCALM, {20,150,320,200}, L"本地 AI（Ollama / llama.cpp）", NULL});
+        v.push_back({GC::BUTTON, IDC_AI_CLOSE,  {238,208,320,236}, L"关闭", NULL});
+    }
+    return v;
+}
+
 // AI 对话面板控件清单（窗口 460×510；两态：0=配置页 1=对话页）
 // 配置页：只保留「检测本地 AI 服务」+「保存配置」；对话页：纯对话 + 附件（图片/Word/Excel/文字）
 static const std::vector<GlassCtrl>& AIControls() {
@@ -6581,6 +6595,7 @@ static void RenderGlassSheet(HWND hwnd) {
         else if (kind == SheetKind::CLIPBOARD) list = &ClipControls();
         else if (kind == SheetKind::MENU) list = &MenuControls();
         else if (kind == SheetKind::AI) list = &AIControls();
+        else if (kind == SheetKind::AIMODE) list = &AiModeControls();
         else if (kind == SheetKind::FOCUS) list = &FocusControls();
         else if (kind == SheetKind::TOMATO) list = &PomoControls();
         else if (kind == SheetKind::POCKET) list = &PocketControls();
@@ -6688,6 +6703,7 @@ static int HitGlass(HWND hwnd, POINT pt) {
     }
     else if (kind == SheetKind::WEATHER) { list = &WeatherControls(); }
     else if (kind == SheetKind::AI) list = &AIControls();
+    else if (kind == SheetKind::AIMODE) list = &AiModeControls();
     else if (kind == SheetKind::FOCUS) list = &FocusControls();
     else if (kind == SheetKind::TOMATO) list = &PomoControls();
     else if (kind == SheetKind::OVERVIEW) list = &OverviewControls();
@@ -8972,28 +8988,12 @@ static void AiStartDetect() {
     HANDLE hDet = CreateThread(NULL, 0, AiDetectThreadProc, NULL, 0, NULL);
     if (hDet) CloseHandle(hDet);
 }
-static void CreateAISheet();   // 前置声明：下面的入口菜单要先调用它
-// build26.7：点「大橘 AI」先弹出一个小菜单，选云端还是本地，再进对应面板
+static void CreateAISheet();   // 前置声明：通道选择面板选完要调它
+// build26.7：点「大橘 AI」先开大橘自绘的通道选择面板（云端 / 本地），再进对应对话面板
 static void AiOpenWithModeMenu() {
     if (g_aiWnd) { SetForegroundWindow(g_aiWnd); return; }
-    HWND owner = GetForegroundWindow();
-    if (!owner) owner = GetActiveWindow();
-    HMENU m = CreatePopupMenu();
-    if (!m) { g_aiForceMode = 1; CreateAISheet(); return; }
-    AppendMenuW(m, MF_STRING, 1, L"云端 AI（DeepSeek / OpenAI 兼容 · 可多接口）");
-    AppendMenuW(m, MF_STRING, 2, L"本地 AI（Ollama / llama.cpp）");
-    POINT pt; GetCursorPos(&pt);
-    int cmd = 0;
-    if (owner) {
-        SetForegroundWindow(owner);   // 不前置时弹出菜单可能关不掉
-        cmd = (int)TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN,
-                                  pt.x, pt.y, 0, owner, NULL);
-    }
-    DestroyMenu(m);
-    if (cmd == 1)      g_aiForceMode = 1;   // 云端
-    else if (cmd == 2) g_aiForceMode = 0;   // 本地
-    else return;                            // 取消：什么都不做
-    CreateAISheet();
+    if (g_aiModeWnd) { SetForegroundWindow(g_aiModeWnd); return; }
+    g_aiModeWnd = CreateGlassSheet(L"AI 通道", 340, 248, SheetKind::AIMODE);
 }
 static void CreateAISheet() {
     if (g_aiWnd) { SetForegroundWindow(g_aiWnd); return; }
@@ -10164,6 +10164,18 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                         CreateBrowserSheetPanel();
                         return 0;
                     case IDC_AI_CLOSE: DestroyWindow(hwnd); return 0;
+                }
+            }
+            if (kind == SheetKind::AIMODE) {   // build26.7：选通道 → 关掉小面板 → 开对应 AI 面板
+                switch (id) {
+                    case IDC_AI_DSAAPI: g_aiForceMode = 1; break;
+                    case IDC_AI_LOCALM: g_aiForceMode = 0; break;
+                    case IDC_AI_CLOSE: DestroyWindow(hwnd); g_aiModeWnd = NULL; return 0;
+                }
+                if (id == IDC_AI_DSAAPI || id == IDC_AI_LOCALM) {
+                    DestroyWindow(hwnd); g_aiModeWnd = NULL;
+                    CreateAISheet();
+                    return 0;
                 }
             }
             if (kind == SheetKind::FOCUS) {
