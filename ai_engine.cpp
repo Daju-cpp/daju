@@ -283,20 +283,38 @@ std::wstring AiChat(const AiConfig& cfg,
 
     InternetCloseHandle(hReq); InternetCloseHandle(hConn); InternetCloseHandle(hNet);
 
-    if (status >= 400) {
-        wchar_t sb[16]; swprintf(sb, 16, L"%lu", status);
-        err = L"服务器返回错误 HTTP " + std::wstring(sb) + L"（Key 无效/欠费/模型名错误）";
-        return L"";
-    }
-    if (raw.empty()) { err = L"服务器返回空内容"; return L""; }
-
-    // UTF-8 → UTF-16
+    // UTF-8 → UTF-16（提前转换：出错分支也要能把服务端原话一起显示）
     int wn = MultiByteToWideChar(CP_UTF8, 0, raw.c_str(), (int)raw.size(), NULL, 0);
     std::wstring wraw;
     if (wn > 0) {
         wraw.resize(wn);
         MultiByteToWideChar(CP_UTF8, 0, raw.c_str(), (int)raw.size(), &wraw[0], wn);
     }
+
+    if (status >= 400) {
+        wchar_t sb[16]; swprintf(sb, 16, L"%lu", status);
+        std::wstring head = L"服务器返回错误 HTTP " + std::wstring(sb);
+        // build26.7：按状态码说人话，别再让用户靠「Key 无效/欠费/模型名错误」自己猜
+        std::wstring hint;
+        switch (status) {
+        case 400: hint = L"：请求被拒，多半是模型名或参数不对。"; break;
+        case 401: hint = L"：API Key 无效或已被撤销 —— 去「换接口」重新粘一个。"; break;
+        case 402: hint = L"：账户余额不足 —— 去 platform.deepseek.com 充值，充完直接重发。"; break;
+        case 403: hint = L"：这个 Key 没有该模型的权限，或所在地区受限。"; break;
+        case 404: hint = L"：接口地址或模型名不对 —— 核对地址要不要带 /v1、模型名是否存在。"; break;
+        case 429: hint = L"：请求太频繁或当日额度用尽，过一会儿再发。"; break;
+        case 500: case 502: case 503: hint = L"：服务端临时故障，稍等重试。"; break;
+        default: hint = L"（Key 无效 / 欠费 / 模型名错误）。"; break;
+        }
+        std::wstring sv = JsonFindStr(wraw, "message", 0);
+        if (!sv.empty()) {
+            if (sv.size() > 120) sv = sv.substr(0, 120) + L"…";
+            hint += L"\n服务端原话：" + sv;
+        }
+        err = head + hint;
+        return L"";
+    }
+    if (raw.empty()) { err = L"服务器返回空内容"; return L""; }
 
     // 解析 choices[0].message.content
     size_t p = wraw.find(L"\"content\"");
