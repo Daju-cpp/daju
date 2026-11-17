@@ -5863,6 +5863,14 @@ static std::wstring ControlText(int id) {
         if (AiModeIsCloud()) {
             if (g_aiCfg.apiKey.empty())
                 return L"云端接口已经选好，但还没填 API Key。\n点下方「换接口」→ 在那张接口卡片上点「申请 Key」，\n跳到对应平台创建，复制回来粘进 Key 框、点「保存这一份」，\n再回来发送即可。";
+            // build26.9：余额为 0 时「发送」是灰的，正文不能再写「直接输入问题发送」
+            if (AiSendDisabled()) {
+                std::wstring why = g_aiBalMsg.empty()
+                    ? L"账户余额不足，去 platform.deepseek.com 充值后再发。"
+                    : g_aiBalMsg + L"\n去 platform.deepseek.com 充值后点「发送」即可恢复。";
+                return L"云端接口已选好，但现在发不出去：\n" + why +
+                       L"\n支持发送：文字、图片、Word、Excel。";
+            }
             return L"云端接口已就绪，直接输入问题发送。\n支持发送：文字、图片、Word、Excel。\n（图片 / 文档会先在本机解析成文字再上传。）";
         }
         // 空态文案跟随真实探测状态，不写死「已连接」，避免与顶部状态行矛盾
@@ -8984,7 +8992,9 @@ static void AiSend() {
         std::wstring why = g_aiBalMsg.empty()
             ? L"账户余额不足，去 platform.deepseek.com 充值后再发"
             : g_aiBalMsg;
-        g_aiStatus = L"当前接口：" + std::wstring(BrowserAiActiveLabel()) + L" —— " + why;
+        // 状态行给一句短结论，完整原因（含服务端原话）落到对话区，不至于被面板宽度截断
+        g_aiStatus = L"当前接口：" + std::wstring(BrowserAiActiveLabel()) +
+                     L" —— 账户余额不足，发送已暂停（充值后自动恢复）";
         g_aiStatusOk = false;
         g_aiReply += L"我：" + q + L"\n大橘AI：这条没发出去 —— " + why + L"\n";
         AiRecheckBalanceSoon();      // 也许刚充完值：顺手再核一次（30 秒内不重复查）
@@ -9443,8 +9453,9 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     g_aiBalBlocked = blocked;
                     g_aiBalMsg = blocked ? res->text : std::wstring();
                     if (blocked) {
-                        g_aiStatus = L"当前接口：" + std::wstring(BrowserAiActiveLabel()) + L" —— " +
-                                     res->text + L"（「发送」已临时置灰，充值后自动恢复）";
+                        // 状态行只放一句能一眼看懂的结论，详细原因交给对话区空态（多行放得下）
+                        g_aiStatus = L"当前接口：" + std::wstring(BrowserAiActiveLabel()) +
+                                     L" —— 账户余额不足，发送已暂停（充值后自动恢复）";
                         g_aiStatusOk = false;
                     } else if (AiModeIsCloud() && !g_aiCfg.apiKey.empty()) {
                         g_aiStatus = L"当前接口：" + std::wstring(BrowserAiActiveLabel()) + L"，可直接对话";
