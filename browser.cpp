@@ -1,0 +1,5111 @@
+// ============================================================================
+//  大橘浏览器 · 面板模块实现
+//  ---------------------------------------------------------------------------
+//  形态：本体面板里的一个普通子窗口，内部跑 WebView2（Chromium 内核）。
+//       不含 wWinMain / WinMain，不创建顶层窗口，不画标题栏和边框 ——
+//       那些都由本体（main.cpp 的 RenderGlassSheet）负责。
+//
+//  三条硬指标：
+//   1) 内网网址能打开：地址输入自动识别内网形态（纯 IP / localhost / 单标签
+//      主机名 / xxx.local / 带端口 / 私网段）直接走 http://；域名先试 https，
+//      失败自动回退 http（内网自签证书站点常见）。
+//   2) 不会卡住：环境与控制器全程异步，UI 线程不阻塞；8 秒未就绪画提示 +
+//      点击重试；导航失败走内置错误页，绝不白屏。
+//   3) 单文件分发：WebView2Loader.dll 内嵌在 exe 资源里，运行时解到
+//      %LOCALAPPDATA%\DajuPet\BrowserData，dist 目录只有 Daju.exe。
+// ============================================================================
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <windowsx.h>
+// 注意：InputMethod 相关的修复不在宿主层做（见 kPwJs 里的注释），所以这里不再需要 imm.h。
+#include <objbase.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#include <winhttp.h>   // build26：证书探测（能取到自签证书，WinINet 拿不到）
+#include <wincrypt.h>  // build26：证书链校验 / 名称解析
+#include <string>
+#include <vector>
+#include <map>
+#include <set>
+#include <algorithm>
+#include <cstdio>
+#include <cstdarg>
+#include <cwchar>
+#include <thread>
+#include <atomic>
+#include <functional>
+#include <cwctype>
+#include "WebView2.h"
+#include "browser.h"
+#include "ai_engine.h"
+
+// 翻译相关实现放在文件后段，这里先声明（WebMessage 回调与宿主窗口过程都要用）
+static void StartTranslate(const std::wstring& payload);
+static std::wstring JsQuote(const std::wstring& s);
+static void AutoTranslateIfEnglish();
+
+// ---- build26：安全层 / 联网搜索 / 本地 Agent（定义在文件末尾）----
+static bool SecAllowNav(const std::wstring& u);
+static void SecWarnPage(const std::wstring& u);
+static bool CertGate(const std::wstring& u);
+// ---- 内核证书错误自管（ICoreWebView2_14 · ServerCertificateErrorDetected）----
+// 返回 0=交给内核默认处理，1=ALWAYS_ALLOW（用户点过「确定访问」），2=CANCEL 并由大橘警告页接管
+static int CertKernelDecide(const std::wstring& uri);
+static void CertShowPendingWarn();
+static bool CertErrFallback(const std::wstring& url);
+static std::wstring g_pendingBuiltin;
+static std::wstring g_certPending, g_certPendingKey;
+static std::set<std::wstring> g_certAllow;   // 已点「确定访问」的 host:port（本次会话内）
+static bool HttpGetBody(const std::wstring& url, std::wstring& body);
+// ---- build26.5：Agent 三档权限（定义在文件末尾，MsgEv 要用到其中几个）----
+#define AGM_ASK   0u   // 始终询问
+#define AGM_ALLOW 1u   // 始终同意
+#define AGM_AUTO  2u   // 自动询问（危险才问 + 记忆）
+static void AgentSaveMode(DWORD m);
+static void AgentMemSaveLines(const std::vector<std::wstring>& lines);
+static void AgentSavePerm(DWORD mask);
+static std::wstring g_agentPageText;
+static std::wstring g_secPending, g_secOkUrl;
+static std::atomic<bool> g_trBusy(false);
+static std::wstring g_trOut, g_trErr;
+static HWND g_trHost = nullptr;
+static std::thread g_trThread;
+
+// 浏览器内置 AI（复用大橘本体 ai_engine：本地 Ollama/llama.cpp 或 DeepSeek 云端）
+static void StartAiAsk(const std::wstring& q);
+void BrowserAiPanel();                 // 注入页面内的 AI 输入浮窗（给外壳菜单调用）
+static std::atomic<bool> g_aiBusy(false);
+static std::wstring g_aiOut, g_aiErr;
+static std::thread g_aiThread;
+struct AiProf { std::wstring name, url, key, model; };
+static std::vector<AiProf> g_aiProf;
+static void AiLocalPage();             // build26.5：本地 AI 模型页（AI 面板副菜单）
+static int g_aiActive = 0;
+static std::wstring AiCfgPath();
+static void AiCfgLoad();
+static void AiCfgSave();
+// 密码自动填充：从保险箱点“打开并填充”后，等页面加载完再注进去
+static std::wstring g_fillUser, g_fillPass;
+static int g_fillIdx = -1;    // 自动填充询问时命中的保险箱条目下标
+static bool g_justAutofilled = false;   // 刚执行过“打开并填充”，跳过紧接着那次 djhost 询问
+static bool g_qaOk = false;              // 密保答案验证通过，允许重设主密码（一次性，进程内）
+static bool BrowserVaultQaMatch(const std::wstring& a);   // 密保答案校验（定义在后）
+static bool BrowserVaultResetMaster(const std::wstring& newpw);  // 用新主密码重置（清空旧条目）
+// build26：改主密码 / 改密保（都要旧主密码复核，定义在后）
+static bool VaultVerifyOld(const std::wstring& oldpw);
+static int  BrowserVaultChangeMaster(const std::wstring& oldpw, const std::wstring& newpw);
+static bool BrowserVaultChangeQa(const std::wstring& oldpw, const std::wstring& q, const std::wstring& a);
+static void AutoFillIfPending();
+static HRESULT MapShotHost(const std::wstring& dir);   // 截图相册虚拟主机（ICoreWebView2_3）
+// 保险箱改密 / 自动填充询问（问的时候由本体喵一声，不播人声）
+static std::wstring SiteHost(const std::wstring& s);
+static int FindVaultByHost(const std::wstring& host);
+static void BrowserVaultEdit(int idx, const std::wstring& site, const std::wstring& user, const std::wstring& pass);
+// 智能识别：页面里输入过密码 → 弹“要不要保存”
+static std::wstring g_detSite, g_detUser, g_detPass;
+
+// 页面侧脚本：监听密码框改动/表单提交，把站点+账号+密码抛给外壳
+static const wchar_t* kPwJs = LR"JS(
+(function(){
+  // 每次导航后都上报当前页 hostname，供宿主判断有没有已保存的密码（放在防重检查之前）
+  // 注意：不能用 'nav:' 前缀——宿主 MsgEv 有 StartsWith("nav:") 分支，会把 'nav:host:xx' 截成 'host:xx' 当网址导航，形成死循环
+  try { chrome.webview.postMessage('djhost:' + location.hostname); } catch(e) {}
+  if (window.__djPwHooked) return; window.__djPwHooked = true;
+  function userFor(pw){
+    var n = pw, i = 0;
+    while (n && i < 8) { n = n.previousElementSibling; i++;
+      if (n && n.tagName === 'INPUT') { var t = (n.type||'text').toLowerCase();
+        if (t === 'text' || t === 'email') return n; } }
+    var f = pw.closest ? pw.closest('form') : null;
+    if (f) { var q = f.querySelector('input[type=text],input[type=email]'); if (q) return q; }
+    return null;
+  }
+  function report(pw){
+    if (!pw || !pw.value || pw.value.length < 3) return;
+    // 内置页（保险箱/设置/收藏夹等）不是真网站，别在那里问「要不要存密码」
+    if (!/^https?:/.test(location.protocol)) return;
+    var u = userFor(pw);
+    try { chrome.webview.postMessage('pw:detect:' + location.hostname + '|' + (u ? u.value : '') + '|' + pw.value); } catch(e) {}
+  }
+  document.addEventListener('change', function(e){
+    var t = e.target; if (t && t.tagName === 'INPUT' && t.type === 'password') report(t);
+  }, true);
+  document.addEventListener('submit', function(e){
+    var ps = e.target.querySelectorAll ? e.target.querySelectorAll('input[type=password]') : [];
+    if (ps.length) report(ps[0]);
+  }, true);
+  // 密码框只管英文。别指望宿主侧的 ImmAssociateContext：Chromium/WebView2 走 TSF 输入管线，
+  // IMM32 的 HIMC 对它没有约束力（实测 ImmGetContext 恒为 0），只能在网页层拦。
+  // 三层拦法：beforeinput 拦组字 / input 后剥非 ASCII / 粘贴也清洗。检索框、评论框不受影响。
+  // 全角 -> 半角；被拦下的字符必须给用户看得见的提示，否则表现为“打字没反应”。
+  window.__djFw = function(s){
+    var o = '';
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if (c >= 0xFF01 && c <= 0xFF5E) o += String.fromCharCode(c - 0xFEE0);
+      else if (c === 0x3000) o += ' ';
+      else if (c >= 0x20 && c <= 0x7E) o += s.charAt(i);
+    }
+    return o;
+  };
+  window.__djIns = function(el, s){
+    try { el.setRangeText(s, el.selectionStart, el.selectionEnd, 'end');
+          el.dispatchEvent(new Event('input', {bubbles:true})); } catch(e) {}
+  };
+  window.__djTip = function(msg){
+    if (!document.body) return;
+    var t = document.getElementById('__djTipBox');
+    if (!t) {
+      t = document.createElement('div'); t.id = '__djTipBox';
+      t.style.cssText = 'position:fixed;right:18px;bottom:18px;z-index:2147483647;' +
+        'background:#f08a2e;color:#fff;font-size:14px;line-height:1.6;' +
+        'padding:8px 14px;border-radius:12px;box-shadow:0 6px 18px rgba(0,0,0,.25);' +
+        'opacity:0;transition:opacity .25s;pointer-events:none;max-width:340px';
+      document.body.appendChild(t);
+    }
+    t.textContent = msg; t.style.opacity = '1';
+    clearTimeout(window.__djTipT);
+    window.__djTipT = setTimeout(function(){ t.style.opacity = '0'; }, 2600);
+  };
+  window.__djAscii = function(el){
+    if (!el || el.__djAsciiHooked) return; el.__djAsciiHooked = true;
+    try { el.setAttribute('inputmode', 'latin'); el.setAttribute('autocapitalize', 'off');
+          el.setAttribute('spellcheck', 'false'); el.setAttribute('autocomplete', 'off'); } catch(e) {}
+    // 密码框只认大橘自带输入：26 个字母 + 数字 + 常见符号（本地判定，不发任何东西出去）。
+    // 输入法的「组字」键在 Chromium 里表现为 key === 'Process'，直接吞掉，中文根本进不来。
+    el.addEventListener('keydown', function(e){
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === 'Process' || e.isComposing) {
+        e.preventDefault(); window.__djTip('密码框只认英文字母、数字和符号喵（把输入法切到英文再打）'); return;
+      }
+      if (e.key && e.key.length === 1 && !/[\x20-\x7E]/.test(e.key)) {
+        e.preventDefault();
+        var f = window.__djFw(e.key);
+        if (f) window.__djIns(el, f);
+        else window.__djTip('密码框只认英文字母、数字和符号喵（把输入法切到英文再打）');
+        return;
+      }
+    }, true);
+    el.addEventListener('beforeinput', function(e){
+      if (e.isComposing || e.inputType === 'insertCompositionText') { e.preventDefault(); return; }
+      if (e.data && /[^\x20-\x7E]/.test(e.data)) e.preventDefault();
+    }, true);
+    el.addEventListener('compositionend', function(){ clean(el); }, true);
+    el.addEventListener('input', function(){ clean(el); }, true);
+    el.addEventListener('paste', function(e){
+      var dt = e.clipboardData || window.clipboardData;
+      var t = dt ? (dt.getData('text') || '') : '';
+      if (!/[^\x20-\x7E]/.test(t)) return;
+      e.preventDefault();
+      var s = window.__djFw(t);
+      var p = el.selectionStart, q = el.selectionEnd;
+      el.value = el.value.slice(0, p) + s + el.value.slice(q);
+      try { el.setSelectionRange(p + s.length, p + s.length); } catch(err) {}
+      el.dispatchEvent(new Event('input', {bubbles:true}));
+    }, true);
+  };
+  function clean(el){
+    if (!/[^\x20-\x7E]/.test(el.value)) return;
+    var pos = el.selectionStart;
+    el.value = el.value.replace(/[^\x20-\x7E]/g, '');
+    try { el.setSelectionRange(pos, pos); } catch(e) {}
+  }
+  function scanPw(){
+    document.querySelectorAll('input[type=password]').forEach(function(el){ window.__djAscii(el); });
+  }
+  scanPw();
+  // 登录框常在页面加载后才插进来，用 MutationObserver 兜住
+  try { new MutationObserver(scanPw).observe(document.documentElement,
+        {childList:true, subtree:true, attributes:true, attributeFilter:['type']}); } catch(e) {}
+  // 保存密码询问：由大橘本喵出面问（橙色「大橘：…」气泡 + 猫叫），不是浏览器那种小窗
+  window.__djPwAsk = function(site, user){
+    var old = document.getElementById('djPwBar'); if (old) old.remove();
+    var d = document.createElement('div'); d.id = 'djPwBar';
+    d.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:2147483100;background:#fffdfa;border:2px solid #eb783c;border-radius:14px;box-shadow:0 8px 26px rgba(90,60,30,.25);padding:14px 16px;font:14px "Microsoft YaHei UI","Microsoft YaHei",sans-serif;color:#2d2318;max-width:340px';
+    d.innerHTML = '<div style="font-weight:700;color:#eb783c;margin-bottom:6px">大橘：这个网站的密码要存进保险箱吗？</div>' +
+      '<div style="color:#8a7a6a;font-size:12px;word-break:break-all">' + site + (user ? '　账号 ' + user : '') + '</div>' +
+      '<div style="margin-top:10px;display:flex;gap:8px;justify-content:flex-end">' +
+      '<button id="djPwY" style="border:0;border-radius:8px;background:#eb783c;color:#fff;padding:7px 16px;cursor:pointer;font-weight:600">存起来</button>' +
+      '<button id="djPwN" style="border:1px solid #e0d0bc;border-radius:8px;background:#fff;color:#7c6650;padding:7px 16px;cursor:pointer">不存</button></div>';
+    document.documentElement.appendChild(d);
+    document.getElementById('djPwY').onclick = function(){ try{ chrome.webview.postMessage('pw:saveok'); }catch(e){} d.remove(); };
+    document.getElementById('djPwN').onclick = function(){ try{ chrome.webview.postMessage('pw:cancel'); }catch(e){} d.remove(); };
+  };
+  // 自动填充询问：页面右下角弹大橘气泡样式卡片（不是浏览器默认弹窗），点「填充/不填」
+  window.__djFillAsk = function(site, user){
+    var old = document.getElementById('djFillBar'); if (old) old.remove();
+    var d = document.createElement('div'); d.id = 'djFillBar';
+    d.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:2147483100;background:#fffdfa;border:2px solid #eb783c;border-radius:14px;box-shadow:0 8px 26px rgba(90,60,30,.25);padding:14px 16px;font:14px "Microsoft YaHei UI","Microsoft YaHei",sans-serif;color:#2d2318;max-width:340px';
+    d.innerHTML = '<div style="font-weight:700;color:#eb783c;margin-bottom:6px">大橘：是否填充密码？</div>' +
+      '<div style="color:#8a7a6a;font-size:12px;word-break:break-all">' + site + (user ? '　账号 ' + user : '') + '</div>' +
+      '<div style="margin-top:10px;display:flex;gap:8px;justify-content:flex-end">' +
+      '<button id="djFillY" style="border:0;border-radius:8px;background:#eb783c;color:#fff;padding:7px 16px;cursor:pointer;font-weight:600">填充</button>' +
+      '<button id="djFillN" style="border:1px solid #e0d0bc;border-radius:8px;background:#fff;color:#7c6650;padding:7px 16px;cursor:pointer">不填</button></div>';
+    document.documentElement.appendChild(d);
+    document.getElementById('djFillY').onclick = function(){ try{ chrome.webview.postMessage('fill:yes'); }catch(e){} d.remove(); };
+    document.getElementById('djFillN').onclick = function(){ try{ chrome.webview.postMessage('fill:no'); }catch(e){} d.remove(); };
+  };
+})();
+)JS";
+
+// 保险箱「修改密码」行内编辑脚本（已解锁态才有数据，配合 window.__vault 使用）
+static const wchar_t* kVaultEditJs = LR"JS(
+function editVault(i){
+  var v = window.__vault[i]; if (!v) return;
+  var row = document.getElementById('vr'+i);
+  row.style.display = 'block';
+  row.innerHTML = '<div style="width:100%">'
+    + '<input id="ve_s" placeholder="网址">'
+    + '<input id="ve_u" placeholder="用户名">'
+    + '<input id="ve_p" type="password" placeholder="密码">'
+    + '<div><button onclick="saveVault('+i+')">保存</button> <button class="ghost" onclick="cancelVault()">取消</button></div></div>';
+  document.getElementById('ve_s').value = v[0];
+  document.getElementById('ve_u').value = v[1];
+  document.getElementById('ve_p').value = v[2];
+}
+function saveVault(i){
+  var s = document.getElementById('ve_s').value.trim(),
+      u = document.getElementById('ve_u').value,
+      p = document.getElementById('ve_p').value;
+  if (!s || !p) { alert('网址和密码必填'); return; }
+  chrome.webview.postMessage('pw:update:' + i + '|' + s + '|' + u + '|' + p);
+}
+function cancelVault(){ chrome.webview.postMessage('pw:show'); }
+)JS";
+
+// ---------------------------------------------------------------- 基础工具
+static std::wstring g_exeDir;
+
+static std::wstring ExeDir() {
+    if (!g_exeDir.empty()) return g_exeDir;
+    wchar_t p[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, p, MAX_PATH);
+    wchar_t* s = wcsrchr(p, L'\\');
+    if (s) *s = 0;
+    g_exeDir = p;
+    return g_exeDir;
+}
+
+static std::string W2A(const std::wstring& w) {   // 统一 UTF-8：原来用 CP_ACP，日志里的中文全是乱码
+    char buf[2048] = {};
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, buf, 2048, nullptr, nullptr);
+    return std::string(buf);
+}
+
+// 长文本用这个：W2A 只有 2048 字节缓冲，写整页 HTML 会被截断（截断处还会留下半个 UTF-8 字符）
+static std::string W2AAll(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    int need = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (need <= 0) return std::string();
+    std::string out;
+    out.resize((size_t)need);
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), out.data(), need, nullptr, nullptr);
+    return out;
+}
+
+// 轻量日志：%LOCALAPPDATA%\DajuPet\browser.log（出问题时有据可查，不刷屏）
+static void Blog(const char* fmt, ...) {
+    static char pathA[MAX_PATH * 2] = {};
+    if (!pathA[0]) {
+        std::wstring base;
+        wchar_t lad[MAX_PATH] = {};
+        if (GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH) && lad[0]) base = lad;
+        else base = ExeDir();
+        CreateDirectoryW((base + L"\\DajuPet").c_str(), nullptr);
+        std::wstring full = base + L"\\DajuPet\\browser.log";
+        WideCharToMultiByte(CP_ACP, 0, full.c_str(), -1, pathA, MAX_PATH * 2, nullptr, nullptr);
+    }
+    FILE* f = fopen(pathA, "a");
+    if (!f) return;
+    SYSTEMTIME st; GetLocalTime(&st);
+    fprintf(f, "[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
+    va_list ap; va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fprintf(f, "\n");
+    fclose(f);
+}
+
+// 用户数据目录：必须可写，否则 WebView2 直接起不来（"打开就卡住"的头号原因）
+static std::wstring DataDir() {
+    std::wstring base;
+    wchar_t lad[MAX_PATH] = {};
+    // 用 shell32 的老接口取 LOCALAPPDATA：不引入 FOLDERID_* GUID，
+    // 这样 build.ps1 不用为此增加 -luuid（链接选项保持原样）。
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, lad)) && lad[0]) {
+        base = lad;
+    } else {
+        wchar_t tmp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp);
+        base = tmp;
+    }
+    CreateDirectoryW((base + L"\\DajuPet").c_str(), nullptr);
+    std::wstring dir = base + L"\\DajuPet\\BrowserData";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+// ---------------------------------------------------------------- 浏览器配置（第 1 批地基）
+static std::wstring Trim(const std::wstring& s);   // 前向声明（工具函数在下方定义）
+
+// 只保留可见字符：剥掉 C0（0x00–0x1F）和 C1（0x7F–0x9F）控制码，避免二进制垃圾被当成文字存盘
+static std::wstring CleanVisible(const std::wstring& s) {
+    std::wstring r;
+    r.reserve(s.size());
+    for (wchar_t c : s) {
+        if (c < 0x20 || (c >= 0x7F && c <= 0x9F)) continue;
+        r.push_back(c);
+    }
+    return r;
+}
+
+struct ShortcutItem { std::wstring name; std::wstring url; };
+struct BrConfig {
+    std::wstring engine = L"bing";        // bing / baidu / sogou / custom
+    std::wstring engineurl;                // engine=custom 时的搜索模板（含 {q} 占位）
+    std::wstring startpage = L"newtab";  // newtab / bing / custom：新建标签页默认起始页
+    std::wstring starturl;               // startpage=custom 时使用的自定义起始网址
+    std::wstring wallpaper = L"preset1"; // preset1 / preset2 / preset3 / solid
+    std::wstring solid = L"#FAFAFC";      // 纯色壁纸（wallpaper=solid 时用）
+    std::wstring toolbar = L"#F2D6B2";    // 工具栏配色（预留，后续本体外壳读取）
+    std::vector<ShortcutItem> shortcuts;
+    std::vector<ShortcutItem> favs;      // 收藏：name|url
+    std::vector<std::wstring> dls;       // 下载记录：name|path|时间戳（毫秒）
+    std::vector<std::wstring> hist;      // 历史记录：url|title|时间戳（毫秒）
+    bool incognito = false;              // 无痕模式：不写浏览历史（下载记录照常记，文件要能找到）
+    double zoom = 1.0;                   // 页面缩放（跨启动记忆）
+    bool favbar = true;                  // 地址栏下方“书签栏”是否显示
+    bool sessionOn = false;              // 关面板时记住标签，下次打开接着用（默认关，避免意外恢复）
+    std::vector<std::wstring> sess;      // 上次的标签：url|title
+};
+static BrConfig g_cfg;
+// 当前页地址/标题（供“收藏当前页”等内置页使用；Sheet 结构定义在本文件更后面，不能提前引用）
+static std::wstring g_curPageUrl, g_curPageTitle;
+// 标签总览页取数回调（标签模型在外壳 main.cpp，这里只借它的数据）
+static BrTabRowsFn g_tabRowsFn = nullptr;
+static BrTabActFn  g_tabActFn  = nullptr;
+static void*       g_tabCtx    = nullptr;
+// 页面里“新窗口打开”回调（外壳据此开新标签页）
+static BrNewTabFn  g_newTabFn  = nullptr;
+static void*       g_newTabCtx = nullptr;
+// 喵声回调（浏览器要“叫一声”时交回本体播内置喵叫，不播人声）
+static BrMeowFn    g_meowFn    = nullptr;
+static void*       g_meowCtx   = nullptr;
+static double      g_zoom      = 1.0;    // 当前缩放（会话内记忆）
+static void*       g_keyCtx    = nullptr;   // 网页内快捷键回流给外壳
+static void      (*g_keyFn)(const wchar_t*, void*) = nullptr;static std::wstring g_curKind;           // 当前打开的内置页种类（空 = 真实网页）
+static bool g_cfgLoaded = false;
+
+static std::vector<ShortcutItem> DefaultShortcuts() {
+    return {};   // 默认不预置快捷方式，由用户在设置页自行添加
+}
+
+// 引擎搜索模板（前缀，后面拼 UrlEncode 后的关键词）；custom 返回用户模板（含 {q}）
+static std::wstring EnginePrefix(const std::wstring& key) {
+    if (key == L"baidu")  return L"https://www.baidu.com/s?wd=";
+    if (key == L"sogou")  return L"https://www.sogou.com/web?query=";
+    if (key == L"custom") return g_cfg.engineurl;
+    return L"https://cn.bing.com/search?q=";
+}
+
+static std::wstring ConfigPath() {
+    std::wstring base;
+    wchar_t lad[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, lad)) && lad[0])
+        base = lad;
+    else base = ExeDir();
+    CreateDirectoryW((base + L"\\DajuPet").c_str(), nullptr);
+    return base + L"\\DajuPet\\browser.ini";
+}
+
+static std::vector<std::wstring> SplitW(const std::wstring& s, wchar_t sep) {
+    std::vector<std::wstring> o;
+    size_t start = 0;
+    for (size_t i = 0; i <= s.size(); ++i) {
+        if (i == s.size() || s[i] == sep) {
+            o.push_back(s.substr(start, i - start));
+            start = i + 1;
+        }
+    }
+    return o;
+}
+
+static void LoadConfig() {
+    if (g_cfgLoaded) return;
+    g_cfgLoaded = true;
+    g_cfg.shortcuts = DefaultShortcuts();
+    std::wstring path = ConfigPath();
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD sz = GetFileSize(h, nullptr);
+    std::string bytes(sz > 0 ? sz : 0, '\0');
+    DWORD rd = 0;
+    if (sz > 0) ReadFile(h, &bytes[0], sz, &rd, nullptr);
+    CloseHandle(h);
+    std::wstring all;
+    bool bom8 = false, bom16 = false;
+    if (bytes.size() >= 3 && (unsigned char)bytes[0] == 0xEF && (unsigned char)bytes[1] == 0xBB &&
+        (unsigned char)bytes[2] == 0xBF) bom8 = true;
+    else if (bytes.size() >= 2 && (unsigned char)bytes[0] == 0xFF && (unsigned char)bytes[1] == 0xFE) bom16 = true;
+    if (bom16) {                                   // UTF-16LE（旧版本/系统记事本另存）
+        int cnt = ((int)bytes.size() - 2) / 2;
+        const wchar_t* pw = (const wchar_t*)(bytes.data() + 2);
+        all.assign(pw, pw + cnt);
+    } else {
+        const char* p = bytes.data(); int len = (int)bytes.size();
+        if (bom8) { p += 3; len -= 3; }
+        // 先按 UTF-8 严格解码（记事本、VSCode、本程序新版写的都是 UTF-8）；
+        // 解不了再退回 ANSI/GBK，兼容 build25.5 及更早写出的老配置。这样中文收藏名不再乱码。
+        int wn = MultiByteToWideChar(CP_UTF8, bom8 ? 0 : MB_ERR_INVALID_CHARS, p, len, nullptr, 0);
+        if (wn > 0) {
+            all.resize(wn);
+            MultiByteToWideChar(CP_UTF8, 0, p, len, &all[0], wn);
+        } else if (!bom8) {
+            wn = MultiByteToWideChar(CP_ACP, 0, p, len, nullptr, 0);
+            if (wn > 0) {
+                all.resize(wn);
+                MultiByteToWideChar(CP_ACP, 0, p, len, &all[0], wn);
+            }
+        }
+    }
+    bool haveSc = false;
+    for (const std::wstring& ln0 : SplitW(all, L'\n')) {
+        std::wstring ln = Trim(ln0);
+        if (ln.empty()) continue;
+        size_t eq = ln.find(L'=');
+        if (eq == std::wstring::npos) continue;
+        std::wstring key = Trim(ln.substr(0, eq)), val = Trim(ln.substr(eq + 1));
+        if (key == L"engine") g_cfg.engine = val;
+        else if (key == L"engineurl") g_cfg.engineurl = val;
+        else if (key == L"startpage") g_cfg.startpage = val;
+        else if (key == L"starturl") g_cfg.starturl = val;
+        else if (key == L"wallpaper") g_cfg.wallpaper = val;
+        else if (key == L"solid") g_cfg.solid = val;
+        else if (key == L"toolbar") g_cfg.toolbar = val;
+        else if (key == L"shortcut") {
+            auto parts = SplitW(val, L'|');
+            if (parts.size() >= 2 && !parts[0].empty()) {
+                if (!haveSc) { g_cfg.shortcuts.clear(); haveSc = true; }  // ini 有记录则整体替换默认，不叠加
+                g_cfg.shortcuts.push_back({ parts[0], parts[1] });
+            }
+        }
+        else if (key == L"fav") {
+            auto parts = SplitW(val, L'|');
+            if (parts.size() >= 2 && !parts[1].empty()) g_cfg.favs.push_back({ parts[0], parts[1] });
+        }
+        else if (key == L"dl") {
+            if (val.find(L'|') != std::wstring::npos) g_cfg.dls.push_back(val);
+        }
+        else if (key == L"hist") {
+            if (val.find(L'|') != std::wstring::npos) g_cfg.hist.push_back(val);
+        }
+        else if (key == L"incognito") {
+            g_cfg.incognito = (val == L"1");
+        }
+        else if (key == L"zoom") {
+            double z = _wtof(val.c_str());
+            if (z >= 0.25 && z <= 3.0) { g_cfg.zoom = z; g_zoom = z; }
+        }
+        else if (key == L"favbar") {
+            g_cfg.favbar = (val != L"0");
+        }
+        else if (key == L"sessionon") {
+            g_cfg.sessionOn = (val == L"1");
+        }
+        else if (key == L"sess") {
+            if (val.find(L'|') != std::wstring::npos) g_cfg.sess.push_back(val);
+        }
+    }
+    // 按网址去重（防历史重复写入累积）
+    std::vector<ShortcutItem> dedup;
+    for (const auto& sc : g_cfg.shortcuts) {
+        bool dup = false;
+        for (const auto& d : dedup) if (d.url == sc.url) { dup = true; break; }
+        if (!dup) dedup.push_back(sc);
+    }
+    g_cfg.shortcuts = dedup;
+    Blog("cfg loaded favs=%d shortcuts=%d hist=%d", (int)g_cfg.favs.size(), (int)g_cfg.shortcuts.size(),
+         (int)g_cfg.hist.size());   // 书签栏/设置页排查用：能一眼看出收藏有没有读进来
+}
+
+static void SaveConfig() {
+    std::wstring out;
+    out += L"engine=" + g_cfg.engine + L"\r\n";
+    out += L"engineurl=" + g_cfg.engineurl + L"\r\n";
+    out += L"startpage=" + g_cfg.startpage + L"\r\n";
+    out += L"starturl=" + g_cfg.starturl + L"\r\n";
+    out += L"wallpaper=" + g_cfg.wallpaper + L"\r\n";
+    out += L"solid=" + g_cfg.solid + L"\r\n";
+    out += L"toolbar=" + g_cfg.toolbar + L"\r\n";
+    for (const auto& sc : g_cfg.shortcuts)
+        out += L"shortcut=" + sc.name + L"|" + sc.url + L"\r\n";
+    for (const auto& fv : g_cfg.favs)
+        out += L"fav=" + fv.name + L"|" + fv.url + L"\r\n";
+    for (const auto& d : g_cfg.dls)
+        out += L"dl=" + d + L"\r\n";
+    for (const auto& hh : g_cfg.hist)
+        out += L"hist=" + hh + L"\r\n";
+    out += L"incognito=" + std::wstring(g_cfg.incognito ? L"1" : L"0") + L"\r\n";
+    out += L"zoom=" + std::to_wstring(g_cfg.zoom) + L"\r\n";
+    out += L"favbar=" + std::wstring(g_cfg.favbar ? L"1" : L"0") + L"\r\n";
+    out += L"sessionon=" + std::wstring(g_cfg.sessionOn ? L"1" : L"0") + L"\r\n";
+    for (const auto& se : g_cfg.sess) out += L"sess=" + se + L"\r\n";
+    std::string bytes;
+    int n = WideCharToMultiByte(CP_UTF8, 0, out.c_str(), (int)out.size(), nullptr, 0, nullptr, nullptr);
+    if (n > 0) {
+        bytes.resize(n + 3);
+        bytes[0] = (char)0xEF; bytes[1] = (char)0xBB; bytes[2] = (char)0xBF;   // UTF-8 BOM：记事本能正确识别中文
+        WideCharToMultiByte(CP_UTF8, 0, out.c_str(), (int)out.size(), &bytes[3], n, nullptr, nullptr);
+    }
+    HANDLE h = CreateFileW(ConfigPath().c_str(), GENERIC_WRITE, 0, nullptr,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0;
+    if (!bytes.empty()) WriteFile(h, bytes.data(), (DWORD)bytes.size(), &wr, nullptr);
+    CloseHandle(h);
+}
+
+// ---------------------------------------------------------------- COM 回调基类
+template <class T>
+struct Cb : public T {
+    LONG ref = 1;
+    STDMETHODIMP QueryInterface(REFIID, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = static_cast<T*>(this);
+        AddRef();
+        return S_OK;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return (ULONG)InterlockedIncrement(&ref); }
+    STDMETHODIMP_(ULONG) Release() override {
+        LONG r = InterlockedDecrement(&ref);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+};
+
+// 自实现 EnvironmentOptions：仅在系统真有代理时才用（见 HasSystemProxy）
+struct EnvOptions : ICoreWebView2EnvironmentOptions {
+    LONG ref = 1;
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2EnvironmentOptions) {
+            *ppv = static_cast<ICoreWebView2EnvironmentOptions*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return (ULONG)InterlockedIncrement(&ref); }
+    STDMETHODIMP_(ULONG) Release() override {
+        LONG r = InterlockedDecrement(&ref);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    STDMETHODIMP get_AdditionalBrowserArguments(LPWSTR* v) override {
+        if (!v) return E_POINTER;
+        // 证书不再交给 Chromium 开关（WebView2 里 --ignore-certificate-errors 基本无效，
+        // 反而会漏出微软原生 ERR_CERT_* 错误页）：改为自管 ServerCertificateErrorDetected
+        const wchar_t* s = L"--no-proxy-server";
+        size_t n = wcslen(s) + 1;
+        *v = (LPWSTR)CoTaskMemAlloc(n * sizeof(wchar_t));
+        if (!*v) return E_OUTOFMEMORY;
+        wcscpy(*v, s);
+        return S_OK;
+    }
+    STDMETHODIMP put_AdditionalBrowserArguments(LPCWSTR) override { return S_OK; }
+    STDMETHODIMP get_Language(LPWSTR* v) override { if (v) *v = nullptr; return S_OK; }
+    STDMETHODIMP put_Language(LPCWSTR) override { return S_OK; }
+    STDMETHODIMP get_TargetCompatibleBrowserVersion(LPWSTR* v) override { if (v) *v = nullptr; return S_OK; }
+    STDMETHODIMP put_TargetCompatibleBrowserVersion(LPCWSTR) override { return S_OK; }
+    STDMETHODIMP get_AllowSingleSignOnUsingOSPrimaryAccount(BOOL* v) override { if (v) *v = FALSE; return S_OK; }
+    STDMETHODIMP put_AllowSingleSignOnUsingOSPrimaryAccount(BOOL) override { return S_OK; }
+};
+
+// ---------------------------------------------------------------- 动态加载内核
+typedef HRESULT(STDAPICALLTYPE* PFN_CreateEnv)(PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions*,
+                                               ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*);
+static PFN_CreateEnv g_pCreateEnv = nullptr;
+static HMODULE g_hLoader = nullptr;
+
+// loader 优先取 exe 同目录，其次从内嵌 RCDATA 资源解出（保证 dist 只有 Daju.exe）
+static HMODULE LoadLoader() {
+    if (g_hLoader) return g_hLoader;
+    std::wstring beside = ExeDir() + L"\\WebView2Loader.dll";
+    g_hLoader = LoadLibraryW(beside.c_str());
+    if (g_hLoader) { Blog("loader: exe dir"); return g_hLoader; }
+
+    HRSRC hr = FindResourceW(GetModuleHandleW(nullptr), L"WEBVIEW2LOADER", RT_RCDATA);
+    if (!hr) {
+        Blog("loader: no resource, try system path");
+        g_hLoader = LoadLibraryW(L"WebView2Loader.dll");
+        return g_hLoader;
+    }
+    DWORD resSize = SizeofResource(GetModuleHandleW(nullptr), hr);
+    HGLOBAL hg = LoadResource(GetModuleHandleW(nullptr), hr);
+    void* data = hg ? LockResource(hg) : nullptr;
+    if (!data || !resSize) { Blog("loader: resource empty"); return nullptr; }
+
+    std::wstring out = DataDir() + L"\\WebView2Loader.dll";
+    bool needWrite = true;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(out.c_str(), GetFileExInfoStandard, &fad)) {
+        if (fad.nFileSizeLow == resSize) needWrite = false;   // 已是同版本
+    }
+    if (needWrite) {
+        HANDLE f = CreateFileW(out.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD wrote = 0;
+            WriteFile(f, data, resSize, &wrote, nullptr);
+            CloseHandle(f);
+            Blog("loader: extracted %lu/%lu bytes", (unsigned long)wrote, (unsigned long)resSize);
+        } else {
+            Blog("loader: extract failed");
+        }
+    }
+    g_hLoader = LoadLibraryW(out.c_str());
+    Blog("loader: from data dir handle=%p path=%s", (void*)g_hLoader, W2A(out).c_str());
+    return g_hLoader;
+}
+
+static bool HasSystemProxy() {
+    HKEY k;
+    bool has = false;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+                      0, KEY_READ, &k) == ERROR_SUCCESS) {
+        DWORD en = 0, sz = sizeof(en), type = 0;
+        if (RegQueryValueExW(k, L"ProxyEnable", nullptr, &type, (BYTE*)&en, &sz) == ERROR_SUCCESS && en) has = true;
+        wchar_t pac[512] = {};
+        DWORD psz = sizeof(pac);
+        if (RegQueryValueExW(k, L"AutoConfigURL", nullptr, &type, (BYTE*)pac, &psz) == ERROR_SUCCESS && pac[0]) has = true;
+        RegCloseKey(k);
+    }
+    return has;
+}
+
+// ---------------------------------------------------------------- 地址解析
+static std::wstring Trim(const std::wstring& s) {
+    size_t a = s.find_first_not_of(L" \t\r\n");
+    if (a == std::wstring::npos) return L"";
+    size_t b = s.find_last_not_of(L" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+static std::wstring Lower(std::wstring s) {
+    for (auto& c : s) c = (wchar_t)towlower(c);
+    return s;
+}
+static bool StartsWith(const std::wstring& s, const wchar_t* p) {
+    size_t n = wcslen(p);
+    return s.size() >= n && _wcsicmp(s.substr(0, n).c_str(), p) == 0;
+}
+static std::wstring UrlEncode(const std::wstring& s) {
+    std::wstring out;
+    for (wchar_t c : s) {
+        if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') ||
+            c == L'-' || c == L'_' || c == L'.' || c == L'~') {
+            out += c;
+        } else if (c == L' ') {
+            out += L'+';
+        } else {
+            char utf8[8] = {};
+            int n = WideCharToMultiByte(CP_UTF8, 0, &c, 1, utf8, sizeof(utf8), nullptr, nullptr);
+            for (int i = 0; i < n; ++i) {
+                wchar_t buf[8];
+                swprintf(buf, 8, L"%%%02X", (unsigned char)utf8[i]);
+                out += buf;
+            }
+        }
+    }
+    return out;
+}
+
+// 是否像「内网 / 本机主机」——这些千万不要先套 https，否则必然先撞一次白屏
+static bool LooksLikeIntranetHost(const std::wstring& host) {
+    std::wstring h = Lower(host);
+    if (h.empty()) return false;
+    if (h == L"localhost" || h == L"127.0.0.1" || h == L"0.0.0.0") return true;
+    if (h.size() > 6 && h.substr(h.size() - 6) == L".local") return true;
+    if (h.size() > 4 && h.substr(h.size() - 4) == L".lan") return true;
+    int dots = 0, digits = 0;
+    bool ipv4 = true;
+    for (wchar_t c : h) {
+        if (c == L'.') dots++;
+        else if (c >= L'0' && c <= L'9') digits++;
+        else { ipv4 = false; break; }
+    }
+    if (ipv4 && dots == 3 && digits >= 4) return true;
+    if (h[0] == L'[') return true;      // [IPv6]
+    if (StartsWith(h, L"192.168.") || StartsWith(h, L"10.") || StartsWith(h, L"127.") ||
+        StartsWith(h, L"169.254.")) return true;
+    if (StartsWith(h, L"172.")) {
+        int second = _wtoi(h.c_str() + 4);
+        if (second >= 16 && second <= 31) return true;
+    }
+    // 单标签主机名（无点无空格，且只含字母数字横杠：nas / router / fileserver）；
+    // 含中文或其它字符的普通词不当主机名，落到搜索引擎。
+    if (h.find(L'.') == std::wstring::npos && h.find(L' ') == std::wstring::npos) {
+        bool alnum = true;
+        for (wchar_t c : h) {
+            if (!((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'-')) { alnum = false; break; }
+        }
+        return alnum;
+    }
+    return false;
+}
+
+// 按当前所选引擎生成搜索地址
+static std::wstring SearchUrl(const std::wstring& in) {
+    std::wstring tpl = EnginePrefix(g_cfg.engine);
+    if (g_cfg.engine == L"custom" && !tpl.empty()) {
+        std::wstring q = UrlEncode(in);
+        size_t p = tpl.find(L"{q}");
+        if (p != std::wstring::npos) tpl.replace(p, 3, q); else tpl += q;
+        return tpl;
+    }
+    return tpl + UrlEncode(in);
+}
+
+// 地址归一化 + 协议白名单（网络安全与健壮性）：
+// 1) 剥掉控制字符（防复制粘贴带入换行/制表符做请求头注入），反斜杠转正斜杠；
+// 2) 协议相对地址 //host 补成 https:；
+// 3) 协议后多余的斜杠全部吃掉后再统一补 //，杜绝实测出现的 https:///cn.bing.com 这类
+//    空主机畸形地址——内核会把它解析成空 host，直接报“连接被中断”，随后被重试放大成刷屏；
+// 4) 只放行 http / https / about，javascript: / data: / file: 等一律拦掉（源码注入与本地文件读风险）。
+static std::wstring NormalizeUrl(const std::wstring& in) {
+    std::wstring s;
+    s.reserve(in.size());
+    for (wchar_t c : in) {
+        if ((unsigned)c < 0x20 || c == 0x7F) continue;
+        s.push_back(c == L'\\' ? L'/' : c);
+    }
+    s = Trim(s);
+    if (s.empty()) return L"";
+    if (s.size() >= 2 && s[0] == L'/' && s[1] == L'/') s = L"https:" + s;   // 协议相对
+    size_t colon = std::wstring::npos;
+    for (size_t i = 0; i < s.size(); ++i) {
+        wchar_t c = s[i];
+        if (c == L':' && i > 0) { colon = i; break; }
+        if (c == L'/' || c == L'?' || c == L'#' || c == L' ') break;
+    }
+    if (colon == std::wstring::npos) return s;      // 没有协议头：交给调用方按内网/公网补
+    std::wstring scheme = Lower(s.substr(0, colon));
+    for (wchar_t c : scheme) {
+        if (!((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'+' || c == L'-' || c == L'.'))
+            return L"";                             // 冒号前不像协议名：当非法输入
+    }
+    std::wstring rest = s.substr(colon + 1);
+    size_t k = 0;
+    while (k < rest.size() && (rest[k] == L'/' || rest[k] == L' ')) ++k;   // 吃掉多余斜杠
+    rest = rest.substr(k);
+    if (scheme == L"http" || scheme == L"https") {
+        if (rest.empty()) return L"";
+        return scheme + L"://" + rest;
+    }
+    if (scheme == L"about") return rest.empty() ? L"" : (L"about:" + rest);
+    Blog("blocked scheme: %s", W2A(scheme).c_str());
+    return L"";
+}
+
+// 外壳地址栏：只当网址处理，不兜底搜索引擎。内网 → http，公网域名 → https（失败回退 http）；
+// 不像网址（空格 / 中文词 / 无点单词）返回空，由调用方提示，不擅自拼搜索引擎。
+static std::wstring ResolveUrlInput(const std::wstring& rawIn, std::wstring* fallback) {
+    LoadConfig();
+    std::wstring in = NormalizeUrl(rawIn);
+    if (fallback) fallback->clear();
+    if (in.empty()) return L"";
+    // 没有协议头但以斜杠开头（"/cn.bing.com"）：补协议时会变成 https:///cn.bing.com 空主机畸形地址
+    while (!in.empty() && in[0] == L'/') in.erase(0, 1);
+    in = Trim(in);
+    if (in.empty()) return L"";
+    std::wstring low = Lower(in);
+    if (StartsWith(low, L"http://") || StartsWith(low, L"https://") || StartsWith(low, L"about:")) {
+        return in;
+    }
+    if (in.find(L' ') != std::wstring::npos) return L"";   // 带空格是搜索词，不当网址
+    std::wstring host = in;
+    size_t slash = host.find_first_of(L"/?#");
+    if (slash != std::wstring::npos) host = host.substr(0, slash);
+    std::wstring hostOnly = host;
+    if (hostOnly.rfind(L':') != std::wstring::npos && hostOnly.find(L']') == std::wstring::npos)
+        hostOnly = hostOnly.substr(0, hostOnly.rfind(L':'));
+    if (LooksLikeIntranetHost(hostOnly)) return L"http://" + in;
+    if (in.find(L'.') != std::wstring::npos) {
+        if (fallback) *fallback = L"http://" + in;   // https 打不开就回退 http
+        return L"https://" + in;
+    }
+    return L"";   // 单词 / 中文等不像域名：不拼搜索引擎
+}
+
+// 首页内搜索框：只走当前所选引擎，固定为搜索词，不做内网/直连判断。
+static std::wstring ResolveSearchInput(const std::wstring& rawIn) {
+    LoadConfig();
+    std::wstring in = Trim(rawIn);
+    if (in.empty()) return L"";
+    return SearchUrl(in);
+}
+
+static std::wstring WhyText(COREWEBVIEW2_WEB_ERROR_STATUS st) {
+    switch (st) {
+        case COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED: return L"网络断开了";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT: return L"连不上这个地址（服务没开 / 端口不对 / 不在同一网段）";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED: return L"域名解析不到（DNS 查不到这台主机）";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID: return L"网站证书无效（内网自签证书常见，可改用 http://）";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT: return L"等太久没响应";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE: return L"服务器不可达";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED: return L"请求被取消";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_REDIRECT_FAILED: return L"跳转失败";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_UNEXPECTED_ERROR: return L"未知错误";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED: return L"连接被中断（服务没响应 / 端口没开）";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_VALID_AUTHENTICATION_CREDENTIALS_REQUIRED: return L"这个页面需要登录凭据";
+        case COREWEBVIEW2_WEB_ERROR_STATUS_ERROR_HTTP_INVALID_SERVER_RESPONSE: return L"服务器返回了无效响应";
+        default: return L"加载失败（服务没开 / 端口不对 / 网络不通）";
+    }
+}
+
+// ---------------------------------------------------------------- 页面（首页 / 错误页）
+// 视觉与大橘本体一致：浅色玻璃底、微软雅黑、深灰字、橘色只做点缀。
+static std::wstring EscapeHtml(const std::wstring& s);
+static std::wstring WallpaperBg();
+static std::wstring ShortHost(const std::wstring& u);
+static void ReplaceAll(std::wstring& s, const std::wstring& from, const std::wstring& to);
+static std::wstring HomeHtml() {
+    LoadConfig();
+    std::wstring h = LR"HTML(<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>大橘浏览器</title>
+<style>
+html,body{margin:0;padding:0;overflow:hidden}
+*{box-sizing:border-box}
+body{height:100vh;background:__BG__;
+font-family:"Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;color:#3C3C3C;
+display:flex;align-items:center;justify-content:center;padding:28px}
+.wrap{width:100%;max-width:720px}
+.hero{display:flex;align-items:center;gap:14px;margin-bottom:14px}
+.logo{width:56px;height:56px;border-radius:14px;background:#FFFFFF;border:1px solid rgba(0,0,0,.06);
+box-shadow:0 6px 18px rgba(0,0,0,.08);display:flex;align-items:center;justify-content:center;flex:none;overflow:hidden}
+.logo img{width:100%;height:100%;object-fit:cover;border-radius:13px;display:block}
+h1{margin:0;font-size:22px;font-weight:700;color:#462D14;letter-spacing:.3px}
+.hint{margin:0 0 14px 4px;font-size:12px;color:#9B8C7C}
+.gobar{display:flex;gap:8px;align-items:center;margin:0 0 22px}
+.gobar input{flex:1;height:42px;border-radius:999px;border:1px solid rgba(235,140,70,.45);
+background:rgba(255,255,255,.95);padding:0 18px;font-size:14px;color:#3C3C3C;outline:0;
+box-shadow:0 4px 14px rgba(0,0,0,.05)}
+.gobar input:focus{border-color:#EB783C;box-shadow:0 6px 18px rgba(235,120,60,.18)}
+.gobar button{height:42px;padding:0 20px;border:0;border-radius:999px;background:#EB783C;color:#fff;
+font-size:14px;cursor:pointer}
+.gobar button:hover{background:#D9672C}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+a.card{display:block;padding:13px 15px;border-radius:14px;background:rgba(255,255,255,.9);
+border:1px solid rgba(235,140,70,.35);text-decoration:none;color:#3C3C3C;transition:.16s}
+a.card:hover{transform:translateY(-2px);border-color:#EB783C;box-shadow:0 10px 22px rgba(0,0,0,.08)}
+a.card b{display:block;font-size:14px;color:#462D14}
+a.card span{display:block;font-size:11px;color:#8E8E8E;margin-top:3px}
+.rsec{margin-top:22px}
+.rtitle{font-size:12px;color:#9B8C7C;margin:0 0 8px 2px}
+.rrow{display:flex;flex-wrap:wrap;gap:8px}
+a.rc{font-size:12px;padding:6px 12px;border-radius:999px;background:rgba(255,255,255,.86);
+border:1px solid rgba(235,140,70,.28);color:#6B4A2E;text-decoration:none;
+max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+a.rc:hover{border-color:#EB783C;color:#B4562A}
+</style></head><body><div class="wrap">
+<div class="hero"><div class="logo">
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAWnElEQVR42u2ceZBl9XXfP+d3l7e/1/369TI9+8owMDDAAAKCu7FdFtiyQJR7JCyQiwgLRRFRxamkHFtRT6ccy1VRSnbJUWRZWEYktpnBSHbJQIzEzICgwKzDsDMLs/e+vf3de38nf9w3hCi2rKRS02Tmfaq6uqr7Vve9v/M753fO95z7oEOHDh06dOjQoUOHDh06dOjQoUOHDh06dOjQoUOHDh06dOjQoUOHDh06dOjQoUOHDh06dOjQoUOHDh06dPh/wOgoRkTQXTijo5h/7HoF0RGcn3TNrhEcI4IIANJZ5f8D2osr/9Di/0RjglHtLPhPt9Dt3X7fTe72A/88t//pX0/f/+XtXAYgIvy4N7xv8ZOP3NXz2R9+bmD1+3/+fq+476bkr+7/F4Vnn/qn2cdGesm2r+kY5u8zwLN35x7X735M9Ts36PGdA8HDn+j6T0D6/d6wawRnzyjuSDeFV3979XMHvnzBs18YKnTtGR1yR8HsGcUF+NeDXPDU3aXHav9xjeoDt6p+6xp98Jf5PMCZazq04z4Io1tZd2znxlb06O9F4V9/JYi+faPVb27Q5+4Z3P/FDf/TG85s3h/d0/sH+heX6/c+2/fRM39LTPy7e2/wbjv0pTXzeu9mDb/zyTD6mz9s6fc/Hz33ucwTAKqj5oPy/Et+I8N743u4dA3XDi5f5RmMOtJ0bekGasFAuP3qwiWf2rHqiXuv42N9qpmv/bxu/db1/Ex/zvvE1LH5+VP7J5t//kvO8FeuYbNazTz40fToxz667s/WrU0WquHWyBQvdYjKLm7JdHd3b70jR4/Iv7f6AQlDS++Kw8A+patLLnW6SiC+Kg1c3xNW3ujWDu+KNl6+LOsn3If2DUXHC6a+MtffiysBTquud91+8aOhcZg/PRneNOSPr1qZX5Ht9nVxqkB+w5UO2kLFESSjhXyh69pNJ9bf/wIzu0cw7CY67w0wfNGIwm7S6cRa/BxoJHhJovo8BFN4+aIThK6u3loQovmVjI9Db8ZSrQpBTSgkrWcg5WTcZT2lFfgl21pYMKlilqh+DPFKiOMBxubyWSfby3JQeic7HvC/4Bk3heOD8Ykqh6H+JsZUMRnQsCKhLakEjqIiEmHE9cF1UMcz1MtgUasZpRUY32mCu0DUeoWoUcDktuEketXzPNIOuQ/SGbj0h9HIFo0rJDWIEFUPYZov4iZaiDGoVTAOJmqIZPuNyeSEyILrgp9C/CSCIoWSSLLLmKCKGg+NQhxH8bxFqD4PwRygRIJ2DPA+9u4cM6pIK7DTVN/BCd9QcUFtFN+dAMZHk0WYH4dsN6gFNwG+D2pRLwleEqqzaH5lXBGgqGr7IctQf8aUy3PMVTgGyFTfB8MQS58FXYSKoA2bCHAbQABW24sokMijxsUQxj9zDeInwTiQzoIqkshCFCFiMLaBmgR4aXBcVEARkDqRl4QWiVjB6HhArNN8XKJvXMv2Cy5dezt+Wq1aFz8FXgLrpdFUFlMcwPo+dC8D44GXRDRCjANiENeDZBZNFcBxMYVerJ9G3SS4PuJ72MihuG6Q7det++rtaGbnllH9IFTES2qAkZERVJVtVw6ODVy03CNoWfH8uDoWB6eYwyQ8Go0Qp5DBZDMoBjRAxYEzUpGGYDycnjyS8KjVA5xCCpNNomLAGMRxDaGNtl29ccstt2buHBsbs3tGf7KQd05nQbtGcGTHg9F/uYpL123o/wVaobU4jjguai0mm+Lxvcd4+EfjBGLoSbt88pZNrF+ex07XEKOon4JWFet4mFyWR39wmP/+o+NgHAoJ4ZMfWcXG1WlstYW4LjYMxeRTuv6C5V+4kbf/eHinthgTace788sAvVsQUDZd2HVb75pel9CGgjFar2PSHo/vO8r+d1t89tNX0l9McfDwHN9/7Ci33VSiN5tB1/wC0r0We+wpnLkXee75k7zzboXf+MyV9OQTvHFomt2PHORXfq6HjYNJtNyAZMoQqV2zrnfDzde9fY2I7N01grNjCQuyJYuBqioiwv7fXPPM1us3XiVTc5HWFh0VgxSWM9PqozSYB52FsAXZJOFCmYbNk9l6K/b0HDI9jl27GcedZP6NH9BdELAO1KqQyhNVc5QrZQreaXRhBgktUiiEpLLOI3/z/O/84p8ujO4ZxblhjPC88gAdxYgYewHkMk59rYwfIZpvGlMsIulN0NpAyUlgj0fgZZHMQWwijbvxRrLFLWiiQPTqQ5gX9xGt3Iyz9sN0Fy8hmtiPnNiDNPLYuXU4kqDLdVHdgJQOQO0UzE5CelEKHpsAHQbb3oh63hhAxrCjo18yzp77B9x8Kk2uhHbnUJNA6heANdhWDRFBogyauBxz4XWQHgRfEGNwhm9mpm8Zfds+BJU5KAziJHuxbhpefhujDhrWIHLAL6J2M1pMQGmzOK15Uv1O/3e/e0sXF+XrjH2teV54gCryziP3+IvN8qYgMSnvJC5L2fRcqKUVsDALLYNKEpwWgouIAQe0dz0m1UPl1GEm3j1CrtRDde/f0nzlZZo3HiKx8RKmjx5m7RWXkerZjE1NYJpVEDfOmqQF6sP8FJJMQKGbOol6l8mU9u0Pcj/883sWn3izeGTnzjGVs1wpn9U0VAR9uTIezpTDwx+66esHPvVbf/ns9MG33pHWjLq1SSt2GjENcAuQSIPjYHv7kOWr0WadzIrVvPxX3+PUb/w6+aefZJkVUrv/gol/eRdv/uAHJPsHUWNg42Y0nQInAX4WTeURM4VxFSNW7ey4ntz/wt4bbv76waGRb7x8cLF5bGxszMoSyBRnPQTt2LE7Aqp77v2vLhCOzwR/hclut3lPrXUxvAWsAj+NdvUg67cgnosNQ4znsvUjN+NOHad76zYUg+N51F47wNaPfhQxYMMIM7ACdQx6+FVozIN7BI1OYd0SblfRTB2dkFO1gT0wDsDdd38zOP8KseEhXnn085u9bVc+99b+iVnTs8yVYEHFNJF8BTb0w6YtiO+DtRjHg0qZVVdchbt1G8ZzcbIZsBH2oq2suupDUCkjrgM2gGI3XHwhrPKRxALiKK4XRtimeWX/kUe2/bvPVZ79/l3b9n771xJLWYjJ2T4DAN555J5cIMGl2gpOX3zznxz8xnb9+C2/+Zn7+q8a8mw1MJLqBT+LqEURxPFjvTSySCbL9OsH0Ed2k3VcFiJI3PKrdK/bgDbKbQU1gKgFxkWwaHUcqU8ojuWlBx869O3Rp2/4GpzY//BdK5T0mrDSOHDFyDcXz/kQdOYBn//rZtiTaz639qb7GrprxJEdDz4w+J1v7xj2nFtzV90SqToOUQsVEG3nh+IiAlqtUNp8EdXuLuqnjpJfsY507wDUFxERNAxAg1gxjZpo1IBkjogwmnn4j913nnz6oa9hTuiodeUXv3VCd42cfo0tjiyRTL2kYtSeUdzhMaI/Geaqm29Y/sOMG6bMym3iXvLLIj3rwU2B1bYnGDBOnBmpgpcAz4OgibZa7Uw+ihceBSOAhdoUeuIlGi8+rH59mslmqnn/37571b99hgMPLHEVvOQdsWFGrTCmL122/D/0bB7IUGlFOv+20Sf/AO3dCCsvR3o2oMkexE2jGvcJBNBmCM14C4nGNokNEEJUh+o4eupFOP0GzB4n7XlCfiAczCST18y1/o0+c+qOkZER2L2b8+YM+HExbsduovt+zr3m5o9vf7rQbWzUssYk44OVKADjQqYf7VqNdG+EzCAiXhxWohBMO4cwCcQ4aLAIleOwcBDmj0JtLo5fxgMLtjyvTk8PR96Zrd33n1/eNHZcTikqcr6KcQryxPr8zxf6s4BnpTUXr2gyC34K/BxkViCZleCmkKgJxrbnPBUNm4jrgzbQMIqzn1QveBlwPEjPQXMRmnWozGHSWcFJRIN92cymi1PX6PH6Q3uHcNi3dFqQWcppCAFN5TIfwomwGolke0AMmupFB4dg4GooXgiZASTRHXsECmLipkwyD44P4rQbNSnw8pAsQd/lsPx6tLQVNUAyA9kuqFc0kUvS3ZfdJqAMD51/DZm4E/Zg9PXtXFxK6vWERrUyZzAG0t1QuhjJDECiELcebQOIUA3jbq8ISoTaFoqiAoT1OGzZJkSN2Ch+DlI94GfjnnFlBtusORhPl2f0M6NbWDW8c180uoQb0SzNIASqquaKbV1/tHZ1Noe61ogRqjNoohvJr45necRHTAJxfPSMaGnc+LYlzohEbXyQGTfOelBwvbgLZjwkPQiJ7vg8aFaRTJfYKLSXXFTsu+qS/FdF0ItGlu4sPOsG2DOEK2PYB37Ju2Pb5YPXgomstQ7ZYhxagma8exFw/LilKE77SxAbIBq917ZU48bteycBTgrcNGAQkwTjorYJ9fn4nxf6EdfHhpGD50XbLhm89SvbuHbHbqJdI0vTnjzbBpDhvRrdCImNG3u+6PflNQpagg2QqIkks0hjBp19HXU8RFwQp10D+LG6aXy03Yx/L4lr94dF/LZ3+CBePFM08TzSmoVMd1xNW4tBoRXo4Poil17c/a/i/vR54AF7hnBERO+4yf/IhReUNqBYQQ1hE0QgDOKQMvkyOvFCrOfHY89xom98BCEO+k4cbhRQJ/YGFMRDjIcNauiJvcj0gfZjtsdxjUGiFpGIo8Zh1dqem357PStlhyzJWWDO8iS0BVi3MnVnsstVQqviJ5Egig9TjcCGEDaQyVfQhcNxcYWAuO2wI7GxEATT9gSNDWMcRDQ+LxYPIfPvxJm2aRugPahFFGBSKZEwitYNuKlLN3kfbidE564BFERE7J0D9Jb6C9cDEoXWkWQKNQaxNp5yi5qxkBa14rDkJCAK4+Lrve6hILRLKKL2osdVsEZVcFwIm/GXKhIFELQgbCJRC3wPEklo1tRNOfT154bfm9Q+Zz1gBAPK8CVcPbh+ZZ4IK0FD4mwFItu+zlokCpCghpZPoGEjXlAFbdVjD0HjuK9hHNc1QqMW2BBx0xDUYO4txIZI1IqLNHVQkyAKgvdqCduoG/I9ZEvFCwGGd2p0zhpg75b4xOwdyF6R7kqC8a006+9FhZlTs3ExZdx4lFAVUz6OzhwA42EcH/EysTeFDWxYj6vhoAxRC+NnEOOBSaDjzyO1aRQ3riNcH/E8ms2I8tR83DOol1GrQiJDMsHyayEnYvRsv7hhzuYMKEDa0/VEDUgVwPXRVgNxDWG1TrNWj0M6sTasUYRMvYKWj7YP4jDO/51E7AnWgkkhfldchDk+duFdmHoVwcTydDv+4XnUF6sYaZ8zUQS5IgQtXNtKLofkOZ4FxXmem8l1kUiDDYR8KR4z1xDfsZTnqvH+s1E70xEkCpHTz2Ib04jrITaWbcRNxlmRl44nqcXFBhU4+QRig9iLrMZ/JwwgaFKfmyeVaGdR2WI8bxS0IJE9f+RoVY0Im9ggQvxUrO+HNTJZn6nTU5BtQUhczXo+msgjxiM8uo9W39Uku5fFu/dMoLARooqaBNU3HiNrF+KFr8yhrSZEIRIFNEMDjSpepgtVA2EIJgG5IoHO1A5D9Yy0fW6eAa9NCkCjEY3jJDCpnCIKjoO6KZKZJDaICEPiSjdqIs0KLIzD9EGYfovym/viRou8X0234Pm05o7ROvkGUp+FuePQrMXeYiNIplisWFIJFzwfHAOZPE6hx+IY6uXqgRegpvZL5mwPaJ3FELQPgIWZxTdtpd6uoxSwqOsj3b346RSLNgvFfjSZR7MlyPehTgo3bGBPv0Y0fzxORDXulIED4SKtk/txqhNxjZDtgUIfmu2BXA/aNUC1Zsn3dcXqqeO2t7rFTp7WmWPjmaHVJNk5xjl7CH/99fjZ3jzaevLkkVOAOOokwU0iiSJkB8gN9rMwV4dCCckWIZVB0mnI9SClVWCEYOogNGfaL12AtuahfJzm9Cnc7mIsOSSyiJ+CZBrpKlEpRzhicZevjl/eECfOkGzDmTx0ym7f2HXdbw11/amMYRk9Rw2wezeRqpUvvsD+dw/P7acyjUEj3BxketHsGrKrNhPW6gSNEHHbWk8UxVKz5yLpAs2FWahOouWTaGUC5g9Dq0GjWsYvdEPQgKiBhnH8R2D2+Djdq9dAYUXcqHFTSNDATpxm9sSMU1pZjLZfse7jv3+d+09kTOzZFObOaum9d1gcIHrn8MJXqiemhdqUtc0a+F2QXob0bSSVzzF3eg6aC+jCBFqdQxs1iEIc36dZXgSN0PIkWp1CMES1ClG9gpdMxcVatQyVRaSxSGO+gjZaZNZciHULqLhIdRaZP8nB1ycorR6EQlGL6VA3r0n+LGh7dP4cNMAN+wh1FPPpx+1/e+ql2ccIQ89pzEQ6/SZanwQnRXH1Whan5iFbRLLdkOlGUjlQi5dM0KzMQ9hEtQUaISYkXJzATSZiuchGkIpfbaK7n9nxeboGSkg2j6lNYGaOUj58mAMvT5PMePSt74VCPxS6cUyUPvd7wmPxy4t39S/ckcudevTyrX2XurOvWxYmje2/kHSpF/PWQRrViKRr0bAe5yV1i+9msa0m1BdwvQStapVWeYHZkydwEi4a1pF0Hry4fxzWGtSnpunevJbFV5+heuIIC4shQX4Vg8Pr6PFnsMffxARNCZNdMlUO345d9Rw2gIDu2oFz76RM+A9N/lq2f8XfXTR0rU/YxE4fQlIpsl1Z5qbrLLvkYpRs3GBpzOHU5mLrRS1Ovv4m5cmT+Ok0tBYJwiZHqsvBL4JGmGCBVrlMXfIcPR3g1qbIELByXYnM+tWQ68LWfGxmQk24KG+/PFXd+2LwCMDwvrM3K+QuzUTEkCj75NFPbLxz6+2fcoLABDTrLqmctA49Ra3eIrf9dmHTpUizgRgXbIiZeRvn3b/U468ckKA6yabtF2CMC5MVaEDUW8AWBrAHn4HWDGbDxbjL1yM2iOWHI89DZRF7eD+68kLUz6vbOxA233rV+7uXJr/8zWOc3jWCI2dxWMss4UCSVucqIdU5V+dP+R4N43VlxbVV0eJG6dl8Rdg89XqkGtrW7FEbNcrWWbY5tKFK+cRbum7rWkwYYitz2FodDRVpzuO5lkTvAImUgzd/COaOoY0KNggI0yWi0CpBYJ3KTOjmklIZr3jfe3zy3jsfbf1ue1bJnvNzQTeM7YsUZMf9p8cSye9UiwPFD2e7uvtdx3ZVj80EVf/dzNrysUwiWoRSCX/qDRhYDrVJc/j1g/TlVaAWhQ3HGIkETNwzEIO1ijbr7SaPVW0FuAmsYNWk04IjDqoSzsyaV1770cTzT77xO3fvs3+ooxgZO9PVP09mQ3+M5DbIHYHwn62gZ+i27V/I5/3Lihu25uqTx4ybyARTh4688v0/e+Gr138o++mPfWTDPRRLUJ5TyosWKzC4Hvo3wPH9wtRJg+fBqgvi4qzRojk+wbsvHrATM82XDp8qP3D/D+13HoeJ9y3++TWcC8ie0SFneOfeSIyjZ2bY3+uh/YO3rP5DtyZ/b+OG4m1dKRnIO4qfcNCB9URuhuaxt6jNL1IJaJXd3EyloUfnZ8qvzU3MP/vqkeDp3z/Ea2fGtXf9ip6fr6n+ffdyZsl3ggyPDpnhnXsjx3FVUWwUCbt3mJ2v7dax9m5dDV2f3s7aYpplvm+yYGnVaNabLFQss+OzLP7RUaaByo+NyfP4z+AO7yNayrnQ/5+Q/81YIzg/1f4RQVVlz+iQu2cI96f5PNLz1QP+rxr9jCK7X0dea38C1kXtj6F5bUv8fedY+wNTOnTo8AHkfwCvUz4BCyfuUwAAAABJRU5ErkJggg==" alt="大橘">
+</div><div><h1>大橘浏览器</h1></div></div>
+<p class="hint">输入关键词，回车就能搜</p>
+<div class="gobar"><input id="gq" placeholder="输入关键词，回车搜索"><button id="gb">搜索</button></div>
+<div class="grid">
+__CARDS__
+</div>
+__RECENT__
+</div>
+<script>
+(function(){var q=document.getElementById('gq'),b=document.getElementById('gb');
+function go(){var v=q.value.trim();if(!v)return;window.chrome.webview.postMessage('search:'+v);}
+q.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();go();}});
+b.addEventListener('click',go);
+})();
+</script>
+</body></html>)HTML";
+    ReplaceAll(h, L"__BG__", WallpaperBg());
+    std::wstring cards;
+    for (const auto& sc : g_cfg.shortcuts) {
+        std::wstring url = sc.url;
+        if (url.find(L"://") == std::wstring::npos) url = L"https://" + url;
+        cards += L"<a class=\"card\" href=\"" + EscapeHtml(url) + L"\"><b>" +
+                 EscapeHtml(sc.name) + L"</b><span>" + EscapeHtml(ShortHost(url)) + L"</span></a>";
+    }
+    ReplaceAll(h, L"__CARDS__", cards);
+
+    // 最近访问：从历史尾部取不重复的 6 条，做成一行小胶囊（首页不再只是几个固定快捷方式）
+    std::wstring recent;
+    if (!g_cfg.hist.empty()) {
+        std::vector<std::wstring> seen, lines;
+        for (size_t i = g_cfg.hist.size(); i-- > 0 && lines.size() < 6;) {
+            auto parts = SplitW(g_cfg.hist[i], L'|');
+            if (parts.empty() || parts[0].empty()) continue;
+            std::wstring u = parts[0];
+            if (u.find(L"://") == std::wstring::npos) continue;
+            bool dup = false;
+            for (const auto& s : seen) if (s == u) { dup = true; break; }
+            if (dup) continue;
+            seen.push_back(u);
+            std::wstring t = parts.size() >= 2 && !parts[1].empty() ? parts[1] : ShortHost(u);
+            lines.push_back(L"<a class=\"rc\" href=\"" + EscapeHtml(u) + L"\">" + EscapeHtml(t) + L"</a>");
+        }
+        if (!lines.empty()) {
+            recent = L"<div class=\"rsec\"><div class=\"rtitle\">最近访问</div><div class=\"rrow\">";
+            for (const auto& l : lines) recent += l;
+            recent += L"</div></div>";
+        }
+    }
+    ReplaceAll(h, L"__RECENT__", recent);
+    return h;
+}
+
+static std::wstring EscapeJs(const std::wstring& s) {
+    std::wstring o;
+    for (wchar_t c : s) {
+        if (c == L'\\') o += L"\\\\";
+        else if (c == L'"') o += L"\\\"";
+        else if (c == L'\n') o += L"\\n";
+        else if (c == L'\r') o += L"";
+        else o += c;
+    }
+    return o;
+}
+
+// HTML 属性 / 文本转义（快捷方式名与网址来自用户配置，必须过滤）
+static std::wstring EscapeHtml(const std::wstring& s) {    std::wstring o;
+    for (wchar_t c : s) {
+        if (c == L'&') o += L"&amp;";
+        else if (c == L'<') o += L"&lt;";
+        else if (c == L'>') o += L"&gt;";
+        else if (c == L'"') o += L"&quot;";
+        else if (c == L'\'') o += L"&#39;";
+        else o += c;
+    }
+    return o;
+}
+
+static std::wstring WallpaperBg() {    if (g_cfg.wallpaper == L"preset2") return L"#EAF2FB";    if (g_cfg.wallpaper == L"preset3") return L"#FBEFE3";
+    if (g_cfg.wallpaper == L"solid") {
+        if (g_cfg.solid.size() == 7 && g_cfg.solid[0] == L'#') return g_cfg.solid;
+        return L"#FAFAFC";
+    }
+    return L"#FAFAFC";
+}
+
+// 卡片副标题：去掉 scheme 后的短域名
+static std::wstring ShortHost(const std::wstring& u) {
+    std::wstring h = u;
+    size_t p = h.find(L"://");
+    if (p != std::wstring::npos) h = h.substr(p + 3);
+    size_t slash = h.find(L'/');
+    if (slash != std::wstring::npos) h = h.substr(0, slash);
+    return h.empty() ? u : h;
+}
+
+static void ReplaceAll(std::wstring& s, const std::wstring& from, const std::wstring& to) {
+    if (from.empty()) return;
+    size_t p = 0;
+    while ((p = s.find(from, p)) != std::wstring::npos) {
+        s.replace(p, from.size(), to);
+        p += to.size();
+    }
+}
+
+static std::wstring ErrorHtml(const std::wstring& url, const std::wstring& why) {
+    std::wstring h =
+LR"HTML(<!doctype html><html><head><meta charset="utf-8"><title>打不开</title>
+<style>html,body{margin:0;padding:0;overflow:hidden}
+body{height:100vh;display:flex;align-items:center;justify-content:center;background:#FAFAFC;
+font-family:"Microsoft YaHei UI",sans-serif;color:#3C3C3C}
+.box{max-width:600px;padding:28px 30px;border-radius:16px;background:#fff;border:1px solid rgba(235,140,70,.35);
+box-shadow:0 14px 38px rgba(0,0,0,.10)}
+.dot{width:54px;height:54px;border-radius:15px;background:#FFF3E2;color:#EB783C;display:flex;
+align-items:center;justify-content:center;font-size:27px;margin-bottom:14px}
+h2{margin:0 0 10px;font-size:18px;color:#462D14}p{font-size:13px;line-height:1.9;color:#5A5A5A;word-break:break-all}
+b{color:#EB783C}
+.btns{margin-top:18px;display:flex;gap:10px}
+.btns button{flex:1 1 0;height:38px;margin:0;padding:0 16px;border:1px solid #C88C5A;border-radius:10px;
+background:#fff;color:#3C3C3C;font:14px "Microsoft YaHei UI",sans-serif;cursor:pointer;
+display:flex;align-items:center;justify-content:center}
+.btns button:hover{border-color:#EB783C;background:#F2D6B2;color:#EB783C}</style>
+</head><body><div class="box"><div class="dot">喵</div>
+<h2>这个页面打不开</h2><p>地址：<b id="u"></b></p><p>原因：<span id="w"></span></p>
+<p>内网地址请确认机器连在公司/家里网络、端口没写错；外网地址可能是当前网络不通。</p>
+<div class="btns"><button onclick="window.chrome.webview.postMessage('retry')">再试一次</button>
+<button onclick="window.chrome.webview.postMessage('home')">回首页</button></div>
+</div><script>
+document.getElementById('u').textContent=decodeURIComponent("__URL__");
+document.getElementById('w').textContent=decodeURIComponent("__WHY__");
+</script></body></html>)HTML";
+    std::wstring u = EscapeJs(UrlEncode(url)), w = EscapeJs(UrlEncode(why));
+    size_t p1 = h.find(L"__URL__");
+    if (p1 != std::wstring::npos) h.replace(p1, 7, u);
+    size_t p2 = h.find(L"__WHY__");
+    if (p2 != std::wstring::npos) h.replace(p2, 7, w);
+    return h;
+}
+
+// 下载端点识别：路径（去掉 query）以安装包/压缩包后缀结尾即视作“下载地址”而非网页。
+// 这类地址本来就渲染不出网页，直接给错误页会误伤（豆包官网“下载电脑版”就是这样）。
+static bool LooksLikeDownloadUrl(const std::wstring& u) {
+    std::wstring low = Lower(u);
+    size_t q = low.find_first_of(L"?#");
+    std::wstring p = (q == std::wstring::npos) ? low : low.substr(0, q);
+    static const wchar_t* exts[] = { L".exe", L".msi", L".zip", L".7z", L".rar", L".apk",
+                                     L".dmg", L".pkg", L".deb", L".rpm", L".iso", L".cab" };
+    for (const wchar_t* e : exts) {
+        size_t n = wcslen(e);
+        if (p.size() >= n && p.compare(p.size() - n, n, e) == 0) return true;
+    }
+    return false;
+}
+
+// 下载地址没被内核当下载处理时的兜底页：给出可点的“用系统浏览器打开下载”
+static std::wstring DownloadHtml(const std::wstring& url) {
+    std::wstring h =
+LR"HTML(<!doctype html><html><head><meta charset="utf-8"><title>下载地址</title>
+<style>html,body{margin:0;padding:0;overflow:hidden}
+body{height:100vh;display:flex;align-items:center;justify-content:center;background:#FAFAFC;
+font-family:"Microsoft YaHei UI",sans-serif;color:#3C3C3C}
+.box{max-width:600px;padding:28px 30px;border-radius:16px;background:#fff;border:1px solid rgba(235,140,70,.35);
+box-shadow:0 14px 38px rgba(0,0,0,.10)}
+.dot{width:54px;height:54px;border-radius:15px;background:#FFF3E2;color:#EB783C;display:flex;
+align-items:center;justify-content:center;font-size:27px;margin-bottom:14px}
+h2{margin:0 0 10px;font-size:18px;color:#462D14}p{font-size:13px;line-height:1.9;color:#5A5A5A;word-break:break-all}
+.btns{margin-top:18px;display:flex;gap:10px}
+.btns button{flex:1 1 0;height:38px;margin:0;padding:0 16px;border:1px solid #C88C5A;border-radius:10px;
+background:#fff;color:#3C3C3C;font:14px "Microsoft YaHei UI",sans-serif;cursor:pointer;
+display:flex;align-items:center;justify-content:center}
+.btns button:hover{border-color:#EB783C;background:#F2D6B2;color:#EB783C}</style>
+</head><body><div class="box"><div class="dot">喵</div>
+<h2>这是下载地址，不是网页</h2><p>地址：<b id="u"></b></p>
+<p>大橘会直接把它存到“下载”文件夹；万一内核没接住，点下面按钮用系统下载。</p>
+<div class="btns"><button id="dl">用系统下载</button>
+<button onclick="window.chrome.webview.postMessage('home')">回首页</button></div>
+</div><script>
+document.getElementById('u').textContent=decodeURIComponent("__URL__");
+document.getElementById('dl').onclick=function(){window.chrome.webview.postMessage('extdl:'+decodeURIComponent("__URL__"));};
+</script></body></html>)HTML";
+    std::wstring u = EscapeJs(UrlEncode(url));
+    size_t p = h.find(L"__URL__");
+    if (p != std::wstring::npos) h.replace(p, 7, u);
+    return h;
+}
+
+// ---------------------------------------------------------------- 内置视图（收藏 / 下载 / 历史）
+// 记录全部落在 browser.ini（fav / dl / hist 三类行），重启后仍在。
+static std::wstring TimeText(const std::wstring& msStr) {
+    long long ms = _wtoi64(msStr.c_str());
+    if (ms <= 0) return L"";
+    ULARGE_INTEGER u; u.QuadPart = (ULONGLONG)ms * 10000ULL + 116444736000000000ULL;
+    FILETIME ft; ft.dwLowDateTime = (DWORD)u.LowPart; ft.dwHighDateTime = (DWORD)u.HighPart;
+    SYSTEMTIME st{}; FileTimeToSystemTime(&ft, &st);
+    wchar_t b[64];
+    swprintf(b, 64, L"%02d-%02d %02d:%02d", st.wMonth, st.wDay, st.wHour, st.wMinute);
+    return b;
+}
+
+static long long NowMs() {
+    FILETIME ft; GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER u; u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime;
+    return (long long)((u.QuadPart - 116444736000000000ULL) / 10000ULL);
+}
+
+static std::wstring FileSizeText(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA d{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &d)) return L"";
+    unsigned long long sz = ((unsigned long long)d.nFileSizeHigh << 32) | d.nFileSizeLow;
+    wchar_t b[64];
+    if (sz >= 1024ULL * 1024) swprintf(b, 64, L"%.1f MB", (double)sz / (1024.0 * 1024.0));
+    else if (sz >= 1024) swprintf(b, 64, L"%.0f KB", (double)sz / 1024.0);
+    else swprintf(b, 64, L"%llu B", sz);
+    return b;
+}
+
+// 列表页公共外壳：标题 + 顶部动作按钮 + 行列表
+static std::wstring ListPage(const std::wstring& title, const std::wstring& icon,
+                             const std::wstring& actions, const std::wstring& rows,
+                             const std::wstring& empty) {
+    std::wstring h =
+LR"HTML(<!doctype html><html><head><meta charset="utf-8"><title>__T__</title>
+<style>html,body{margin:0;padding:0;overflow:auto}
+*{box-sizing:border-box}
+body{min-height:100vh;background:#FAFAFC;font-family:"Microsoft YaHei UI",sans-serif;color:#3C3C3C;padding:26px 30px}
+.head{display:flex;align-items:center;gap:10px;margin-bottom:6px}
+.dot{width:38px;height:38px;border-radius:11px;background:#FFF3E2;color:#EB783C;display:flex;
+align-items:center;justify-content:center;font-size:20px}
+h2{margin:0;font-size:19px;color:#462D14}
+.acts{display:flex;gap:8px;margin:16px 0 18px;flex-wrap:wrap}
+button{padding:8px 16px;border:1px solid #C88C5A;border-radius:10px;background:#fff;color:#3C3C3C;
+font:13px "Microsoft YaHei UI",sans-serif;cursor:pointer}
+button:hover{border-color:#EB783C;background:#F2D6B2;color:#AB4E1E}
+button.main{background:#EB783C;border-color:#EB783C;color:#fff}
+button.main:hover{background:#C95E32;border-color:#C95E32;color:#fff}
+.row{display:flex;align-items:center;gap:12px;padding:11px 14px;margin-bottom:8px;border-radius:12px;
+background:#fff;border:1px solid rgba(235,140,70,.28)}
+.row .txt{flex:1;min-width:0}
+.row b{display:block;font-size:14px;color:#462D14;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row span{display:block;font-size:11px;color:#8E8E8E;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row button{padding:6px 12px;font-size:12px}
+.empty{padding:40px 0;text-align:center;font-size:13px;color:#9B8C7C}</style>
+</head><body><div class="head"><div class="dot">__I__</div><h2>__T__</h2></div>
+<div class="acts">__A__</div><div id="list">__R__</div></body></html>)HTML";
+    ReplaceAll(h, L"__T__", title);
+    ReplaceAll(h, L"__I__", icon);
+    ReplaceAll(h, L"__A__", actions);
+    ReplaceAll(h, L"__R__", rows.empty() ? (L"<div class=\"empty\">" + empty + L"</div>") : rows);
+    return h;
+}
+
+// 标签总览页的行 HTML（由外壳注入的取数回调生成）
+static std::wstring TabListRows() {
+    if (!g_tabRowsFn) return L"<div class=\"empty\">标签总览暂不可用。</div>";
+    const wchar_t* r = g_tabRowsFn(g_tabCtx);
+    return (r && r[0]) ? std::wstring(r) : L"";
+}
+
+static std::wstring BuiltinHtml(const std::wstring& kind) {
+    LoadConfig();
+    if (kind == L"favorites") {
+        std::wstring acts;
+        std::wstring curUrl = g_curPageUrl, curTitle = g_curPageTitle;
+        if (curUrl.find(L"://") != std::wstring::npos) {
+            acts += L"<button class=\"main\" onclick=\"addFav()\">收藏当前页</button>";
+            acts += L"<script>function addFav(){window.chrome.webview.postMessage('fav:add:'"
+                    + EscapeJs(curUrl) + L"|" + EscapeJs(curTitle) + L"');}</script>";
+        }
+        std::wstring rows;
+        for (size_t i = 0; i < g_cfg.favs.size(); ++i) {
+            const ShortcutItem& f = g_cfg.favs[i];
+            std::wstring idx = std::to_wstring(i);
+            rows += L"<div class=\"row\"><div class=\"txt\"><b>" + EscapeHtml(f.name) +
+                    L"</b><span>" + EscapeHtml(f.url) + L"</span></div>" +
+                    L"<button onclick=\"window.chrome.webview.postMessage('nav:" +
+                    EscapeJs(f.url) + L"')\">打开</button>" +
+                    L"<button onclick=\"renameFav(" + idx + L",'" + EscapeJs(f.name) + L"')\">改名</button>" +
+                    L"<button onclick=\"window.chrome.webview.postMessage('fav:del:" +
+                    idx + L"')\">删除</button></div>";
+        }
+        if (g_cfg.favs.empty()) {
+            rows.clear();
+        }
+        acts += L"<script>function renameFav(i,old){var n=prompt('给这个书签起个新名字',old);"
+                L"if(n===null)return;n=n.trim();if(!n)return;"
+                L"window.chrome.webview.postMessage('fav:rename:'+i+'|'+n);}</script>";
+        return ListPage(L"收藏夹", L"☆", acts, rows, L"还没有收藏。打开网页后点这里的“收藏当前页”。");
+    }
+    if (kind == L"downloads") {
+        std::wstring acts = g_cfg.dls.empty() ? L""
+            : L"<button onclick=\"window.chrome.webview.postMessage('dl:clear:1')\">清空记录</button>";
+        std::wstring rows;
+        for (size_t i = g_cfg.dls.size(); i-- > 0;) {             // 新的在上
+            auto parts = SplitW(g_cfg.dls[i], L'|');
+            if (parts.size() < 2) continue;
+            std::wstring name = parts[0], path = parts[1];
+            std::wstring meta = TimeText(parts.size() >= 3 ? parts[2] : L"");
+            std::wstring sz = FileSizeText(path);
+            if (!sz.empty()) meta = (meta.empty() ? sz : (meta + L" · " + sz));
+            std::wstring idx = std::to_wstring(i);
+            rows += L"<div class=\"row\"><div class=\"txt\"><b>" + EscapeHtml(name) +
+                    L"</b><span>" + EscapeHtml(path) + L"</span><span>" + EscapeHtml(meta) + L"</span></div>" +
+                    L"<button onclick=\"window.chrome.webview.postMessage('dl:open:" + idx + L"')\">打开</button>" +
+                    L"<button onclick=\"window.chrome.webview.postMessage('dl:dir:" + idx + L"')\">文件夹</button></div>";
+        }
+        return ListPage(L"下载", L"↓", acts, rows, L"还没有下载记录。点网页里的下载链接，文件会存到本机“下载”目录。");
+    }
+    if (kind == L"history") {
+        std::wstring acts = g_cfg.hist.empty() ? L""
+            : L"<button onclick=\"window.chrome.webview.postMessage('hist:clear:1')\">清空历史</button>";
+        if (!g_cfg.hist.empty())
+            acts = L"<input id=\"hq\" placeholder=\"搜索历史：标题或网址\" oninput=\"hfilt()\" "
+                   L"style=\"flex:1;min-width:200px;border:1px solid #EBD3BE;border-radius:10px;"
+                   L"padding:7px 12px;font:13px 'Microsoft YaHei UI',sans-serif;outline:0\">" + acts;
+        std::wstring rows;
+        int shown = 0;
+        std::wstring lastDay;
+        for (size_t i = g_cfg.hist.size(); i-- > 0 && shown < 200;) {
+            auto parts = SplitW(g_cfg.hist[i], L'|');
+            if (parts.size() < 1 || parts[0].empty()) continue;
+            std::wstring url = parts[0], title = parts.size() >= 2 ? parts[1] : L"";
+            std::wstring meta = parts.size() >= 3 ? TimeText(parts[2]) : L"";
+            if (title.empty()) title = ShortHost(url);
+            std::wstring day = meta.size() >= 5 ? meta.substr(0, 5) : L"";   // “MM-DD”，按天分组的标题
+            if (!day.empty() && day != lastDay) {
+                lastDay = day;
+                rows += L"<div class=\"hday\" style=\"margin:14px 0 6px;font-size:12px;color:#A98B70;letter-spacing:.5px\">" +
+                        EscapeHtml(day) + L"</div>";
+            }
+            std::wstring key = title + L" " + url;
+            rows += L"<div class=\"row hrow\" data-k=\"" + EscapeHtml(key) +
+                    L"\"><div class=\"txt\"><b>" + EscapeHtml(title) +
+                    L"</b><span>" + EscapeHtml(url) + L"</span><span>" + EscapeHtml(meta) + L"</span></div>" +
+                    L"<button onclick=\"window.chrome.webview.postMessage('nav:" + EscapeJs(url) + L"')\">打开</button></div>";
+            ++shown;
+        }
+        if (shown > 0) {
+            // 页内过滤：纯前端筛，不打服务器、不重载页面
+            rows += L"<div id=\"hnone\" class=\"empty\" style=\"display:none\">没有匹配的记录。</div>"
+                    L"<script>function hfilt(){var q=document.getElementById('hq').value.toLowerCase();"
+                    L"var rs=document.querySelectorAll('.hrow');var n=0;"
+                    L"var ds=document.querySelectorAll('.hday');for(var j=0;j<ds.length;j++){ds[j].style.display=q?'none':'';}"
+                    L"for(var i=0;i<rs.length;i++){var k=(rs[i].getAttribute('data-k')||'').toLowerCase();"
+                    L"var m=!q||k.indexOf(q)>=0;rs[i].style.display=m?'':'none';if(m)n++;}"
+                    L"document.getElementById('hnone').style.display=n?'none':'';}</script>";
+        }
+        return ListPage(L"历史记录", L"▤", acts, rows, L"还没有访问记录。");
+    }
+    if (kind == L"incognito") {
+        std::wstring acts = g_cfg.incognito
+            ? L"<button class=\"main\" onclick=\"window.chrome.webview.postMessage('incognito:0')\">关闭无痕模式</button>"
+            : L"<button class=\"main\" onclick=\"window.chrome.webview.postMessage('incognito:1')\">开启无痕模式</button>";
+        acts += L"<button onclick=\"window.chrome.webview.postMessage('home')\">返回新标签页</button>";
+        std::wstring rows = std::wstring(L"<div class=\"empty\">当前状态：") +
+            (g_cfg.incognito ? L"<b>已开启</b>（不写浏览历史；下载与收藏照常记录）"
+                             : L"<b>已关闭</b>（正常记录浏览历史与下载条目）") + L"</div>";
+        return ListPage(L"无痕浏览", L"◐", acts, rows, L"");
+    }
+    if (kind == L"workspace") {
+        std::wstring acts = L"<button class=\"main\" onclick=\"window.chrome.webview.postMessage('tab:new')\">新建标签页</button>"
+                            L"<button onclick=\"window.chrome.webview.postMessage('tab:refresh')\">刷新列表</button>";
+        std::wstring rows = TabListRows();
+        return ListPage(L"工作区 · 标签总览", L"▦", acts, rows,
+                        L"还没有打开的标签页。");
+    }
+    // 兜底：未知视图给一个能回去的说明页
+    return ListPage(L"大橘浏览器", L"喵",
+                    L"<button onclick=\"window.chrome.webview.postMessage('home')\">返回新标签页</button>",
+                    L"<div class=\"empty\">这个视图还没有内容。</div>", L"");
+}
+
+// ---------------------------------------------------------------- 设置页（第 1 批）
+static std::wstring SettingsHtml() {
+    LoadConfig();
+    struct Eng { const wchar_t* key; const wchar_t* label; };
+    const Eng engs[] = { { L"bing", L"必应中国" }, { L"baidu", L"百度" }, { L"sogou", L"搜狗" },
+                          { L"custom", L"自定义" } };
+    std::wstring engHtml;
+    for (const auto& e : engs) {
+        std::wstring ck = (g_cfg.engine == e.key) ? L" checked" : L"";
+        engHtml += L"<label class=\"opt\"><input type=\"radio\" name=\"engine\" value=\"" +
+                   std::wstring(e.key) + L"\"" + ck + L" onchange=\"send('engine:'+this.value)\">" +
+                   std::wstring(e.label) + L"</label>";
+    }
+    std::wstring engUrlEsc = EscapeHtml(g_cfg.engineurl);
+    engHtml += L"<input id=\"engUrl\" class=\"urlIn\" value=\"__ENGURL__\""
+               L" onchange=\"send('engineurl:'+this.value)\">";
+    ReplaceAll(engHtml, L"__ENGURL__", engUrlEsc);
+    struct Wp { const wchar_t* key; const wchar_t* label; };
+    const Wp wps[] = { { L"preset1", L"暖白" }, { L"preset2", L"淡蓝" },
+                        { L"preset3", L"淡橘" }, { L"solid", L"纯色" } };
+    std::wstring wpHtml;    for (const auto& w : wps) {
+        std::wstring ck = (g_cfg.wallpaper == w.key) ? L" checked" : L"";
+        wpHtml += L"<label class=\"opt\"><input type=\"radio\" name=\"wp\" value=\"" +
+                  std::wstring(w.key) + L"\"" + ck + L" onchange=\"send('wallpaper:'+this.value)\">" +
+                  std::wstring(w.label) + L"</label>";
+    }
+    std::wstring scRows;
+    for (size_t i = 0; i < g_cfg.shortcuts.size(); ++i) {        const auto& sc = g_cfg.shortcuts[i];
+        scRows += L"<div class=\"row\"><span class=\"nm\">" + EscapeHtml(sc.name) + L"</span><span class=\"ur\">" +
+                  EscapeHtml(sc.url) + L"</span><button class=\"del\" onclick=\"send('shortcut-del:" +
+                  std::to_wstring(i) + L"')\">删除</button></div>";
+    }
+
+    std::wstring h = LR"HTML(<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>大橘浏览器设置</title>
+<style>
+html,body{margin:0;padding:0;overflow:hidden}
+*{box-sizing:border-box}
+body{height:100vh;background:__BG__;font-family:"Microsoft YaHei UI",sans-serif;color:#3C3C3C;
+display:flex;align-items:center;justify-content:center;padding:24px}
+.wrap{width:100%;max-width:680px;max-height:100%;overflow:auto}
+h1{font-size:21px;color:#462D14;margin:0 0 18px}
+.sec{background:rgba(255,255,255,.92);border:1px solid rgba(235,140,70,.3);border-radius:14px;
+padding:16px 18px;margin-bottom:14px;box-shadow:0 8px 22px rgba(0,0,0,.06)}
+.sec h2{font-size:15px;color:#462D14;margin:0 0 12px}
+.opts{display:flex;flex-wrap:wrap;gap:10px}
+.opt{display:flex;align-items:center;gap:6px;font-size:13px;background:#FFF7F0;
+border:1px solid #EBD3BE;border-radius:9px;padding:8px 12px;cursor:pointer}
+.opt input{accent-color:#EB783C}
+.row{display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px dashed #EBD3BE}
+.row:last-child{border-bottom:0}
+.nm{width:110px;font-size:13px;color:#462D14;flex:none}
+.ur{flex:1;font-size:12px;color:#8E8E8E;word-break:break-all}
+.del{border:1px solid #C88C5A;background:#fff;color:#EB783C;border-radius:8px;padding:5px 12px;
+font:12px "Microsoft YaHei UI",sans-serif;cursor:pointer;flex:none}
+.del:hover{background:#F2D6B2}
+.add{display:flex;gap:8px;margin-top:10px}
+.add input{flex:1;border:1px solid #EBD3BE;border-radius:9px;padding:8px 10px;font:13px "Microsoft YaHei UI",sans-serif;outline:0}
+.add input:focus{border-color:#EB783C}
+.btns{display:flex;gap:10px;margin-top:6px}
+.btn{border:0;border-radius:10px;padding:10px 18px;font:14px "Microsoft YaHei UI",sans-serif;cursor:pointer}
+.primary{background:#EB783C;color:#fff}
+.ghost{background:#fff;border:1px solid #C88C5A;color:#3C3C3C}
+.danger{background:#FFF0EC;border:1px solid #E8A79A;color:#C0492F}
+.note{font-size:12px;color:#8E8E8E;margin-top:8px;line-height:1.7}
+.solidIn{margin-top:10px}
+.solidIn input{border:1px solid #EBD3BE;border-radius:9px;padding:7px 10px;font:13px "Microsoft YaHei UI",sans-serif;width:120px;outline:0}
+.urlIn{border:1px solid #EBD3BE;border-radius:9px;padding:7px 10px;font:13px "Microsoft YaHei UI",sans-serif;flex:1;min-width:220px;outline:0}
+</style></head><body><div class="wrap">
+<h1>大橘浏览器设置</h1>
+
+<div class="sec"><h2>默认搜索引擎</h2><div class="opts">__ENG__</div></div>
+
+<div class="sec"><h2>外观 · 新标签页壁纸</h2><div class="opts">__WP__</div>
+<div class="solidIn"><input id="solid" value="__SOLID__" placeholder="#FAFAFC"
+onchange="send('solid:'+this.value)"></div>
+<div class="opts" style="margin-top:12px"><label class="opt"><input type="checkbox" id="fb" __FBAR__ onchange="send('favbar:'+(this.checked?1:0))">显示书签栏（收藏的网站在地址栏下方常驻）</label></div>
+<div class="note">书签栏只在有收藏时出现；点站名直接打开，右键收藏夹页可删除。</div></div>
+
+<div class="sec"><h2>快捷方式（新标签页显示）</h2>
+__ROWS__
+<div class="add"><input id="scName" placeholder=""><input id="scUrl" placeholder="">
+<button class="btn ghost" onclick="addShortcut()">添加</button></div></div>
+
+<div class="sec"><h2>启动与标签</h2>
+<div class="opts"><label class="opt"><input type="checkbox" id="sess" __SESS__ onchange="send('sessionon:'+(this.checked?1:0))">关面板时记住标签，下次打开接着用</label></div>
+<div class="note">开启后：关掉浏览器面板不会丢失打开的网页，下次打开按原样恢复（最多 20 个标签）。</div></div>
+
+<div class="sec"><h2>快捷键</h2>
+<table style="width:100%;border-collapse:collapse;font-size:13px;color:#6B4A2E">
+<tr><td style="padding:5px 0;width:150px"><b>Ctrl+T</b></td><td>新建标签并聚焦地址栏</td></tr>
+<tr><td style="padding:5px 0"><b>Ctrl+Shift+T</b></td><td>恢复刚关闭的标签</td></tr>
+<tr><td style="padding:5px 0"><b>Ctrl+W</b></td><td>关闭当前标签（只剩一个时关面板）</td></tr>
+<tr><td style="padding:5px 0"><b>Ctrl+Tab</b> / <b>Ctrl+1~9</b></td><td>切下一个标签 / 直切第 N 个</td></tr>
+<tr><td style="padding:5px 0"><b>Ctrl+L</b> / <b>F6</b></td><td>聚焦地址栏</td></tr>
+<tr><td style="padding:5px 0"><b>Ctrl+D</b></td><td>收藏当前页</td></tr>
+<tr><td style="padding:5px 0"><b>Ctrl+R</b> / <b>F5</b></td><td>刷新</td></tr>
+<tr><td style="padding:5px 0"><b>Ctrl+F</b></td><td>页内查找（回车跳到下一处）</td></tr>
+<tr><td style="padding:5px 0"><b>Ctrl+P</b></td><td>打印 / 另存为 PDF</td></tr>
+<tr><td style="padding:5px 0"><b>Ctrl + / - / 0</b></td><td>放大 / 缩小 / 还原</td></tr>
+<tr><td style="padding:5px 0"><b>Alt+← / → / Home</b></td><td>后退 / 前进 / 回新标签页</td></tr>
+<tr><td style="padding:5px 0"><b>Esc</b></td><td>停止加载 / 地址栏交还焦点</td></tr>
+</table></div>
+
+<div class="sec"><h2>隐私 · 无痕模式</h2>
+<div class="opts"><label class="opt"><input type="checkbox" id="inco" __INCO__ onchange="send('incognito:'+(this.checked?1:0))">不记录浏览历史（下载记录照常保存）</label></div>
+<div class="note">开启后：访问过的网页、下载条目都不再写入本机配置；下载的文件本身照常保存。收藏夹不受影响。</div></div>
+
+<div class="sec"><h2>网页信息保存</h2>
+<div class="btns"><button class="btn danger" onclick="send('clear:all')">一键清空收藏 / 历史 / 下载记录</button></div>
+<div class="note">只清本机保存的这三类记录，不动浏览器缓存文件、不动下载好的文件。</div></div>
+
+<div class="btns"><button class="btn primary" onclick="send('home')">返回新标签页</button></div>
+</div><script>
+function send(m){window.chrome.webview.postMessage(m);}
+function addShortcut(){
+  var n=document.getElementById('scName').value.trim();
+  var u=document.getElementById('scUrl').value.trim();
+  if(n&&u){send('shortcut-add:'+n+'|'+u);}
+}
+</script></body></html>)HTML";
+    ReplaceAll(h, L"__BG__", WallpaperBg());
+    ReplaceAll(h, L"__ENG__", engHtml);
+    ReplaceAll(h, L"__WP__", wpHtml);
+    ReplaceAll(h, L"__SOLID__", g_cfg.solid);
+    ReplaceAll(h, L"__ROWS__", scRows);
+    ReplaceAll(h, L"__INCO__", g_cfg.incognito ? L"checked" : L"");
+    ReplaceAll(h, L"__FBAR__", g_cfg.favbar ? L"checked" : L"");
+    ReplaceAll(h, L"__SESS__", g_cfg.sessionOn ? L"checked" : L"");
+    return h;
+}
+
+// ---------------------------------------------------------------- 面板状态
+struct Sheet {    HWND host = nullptr;
+    HWND parent = nullptr;
+    ICoreWebView2Environment* env = nullptr;   // 环境常驻（懒加载一次）
+    ICoreWebView2Controller* ctl = nullptr;
+    ICoreWebView2* wv = nullptr;
+    bool ready = false;
+    bool failed = false;       // 内核没起来
+    bool loading = false;
+    bool ctlPending = false;
+    bool triedFallback = false;
+    std::wstring url;          // 当前地址（标题栏可读）
+    std::wstring lastInput;    // 最近一次用户输入（重试用）
+    std::wstring fallback;     // https 失败后的 http 备选
+    std::wstring title = L"大橘浏览器";
+    std::wstring err;
+    std::wstring lastNavUrl;   // 最近一次真正下发的导航地址（去重节流用）
+    DWORD lastNavTick = 0;     // 最近一次导航的 tick（去重节流用）
+    int failStreak = 0;        // 连续导航失败次数（熔断用，杜绝失败反复重试刷屏）
+    DWORD failFirstTick = 0;   // 本轮连续失败起点（熔断窗口起点）
+    bool navFrozen = false;    // 熔断后冻结自动导航，必须用户手动再点才解冻
+    bool builtinNav = false;   // 本次导航是内置字符串页（错误页/首页/设置页），其“成功”不算真实页面成功
+    UINT_PTR timer = 0;
+};
+
+static Sheet g_sh;
+static bool g_comInit = false;
+static void StartBrowser();
+
+static void UpdateBounds() {
+    if (!g_sh.ctl || !g_sh.host) return;
+    RECT rc; GetClientRect(g_sh.host, &rc);
+    if (rc.right <= 0 || rc.bottom <= 0) return;
+    RECT wb = { 0, 0, rc.right, rc.bottom };
+    g_sh.ctl->put_Bounds(wb);
+    ICoreWebView2Controller3* c3 = nullptr;
+    if (SUCCEEDED(g_sh.ctl->QueryInterface(IID_ICoreWebView2Controller3, (void**)&c3)) && c3) {
+        UINT dpi = 96;
+#ifdef GetDpiForWindow
+        dpi = GetDpiForWindow(g_sh.host);
+#endif
+        if (dpi == 0) dpi = 96;
+        c3->put_RasterizationScale((double)dpi / 96.0);
+        c3->Release();
+    }
+}
+
+static void GoHome();
+static void NavToUrl(const std::wstring& raw);
+static void NavToSearch(const std::wstring& raw);
+
+// 内置字符串页统一入口：NavigatationCompleted 对 NavigateToString 永远报“成功”，
+// 若不区分，错误页一渲染就把 failStreak 清零，熔断（15 秒内 3 次）永远达不到。
+static void NavBuiltin(const std::wstring& html) {
+    if (!g_sh.wv) return;
+    g_sh.builtinNav = true;
+    g_curPageUrl.clear(); g_curPageTitle.clear();   // 内置页不算“当前网页”，不允许收藏
+    g_sh.wv->NavigateToString(html.c_str());
+}
+
+static void ShowErrorPage(const std::wstring& url, const std::wstring& why) {
+    if (!g_sh.wv) return;
+    g_sh.err = why;
+    NavBuiltin(ErrorHtml(url, why));
+}
+
+// ---------------------------------------------------------------- 事件
+struct NavStartEv : Cb<ICoreWebView2NavigationStartingEventHandler> {
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) override {
+        // 网络安全：网页自己发起的跳转也只放行 http/https/about，
+        // 拦掉 javascript: / file: / data: / vbscript: 这类可被用来读本地文件或执行脚本的地址
+        LPWSTR uri = nullptr;
+        if (SUCCEEDED(args->get_Uri(&uri)) && uri) {
+            std::wstring u = uri;
+            CoTaskMemFree(uri);
+            std::wstring low = Lower(u);
+            bool safe = StartsWith(low, L"http://") || StartsWith(low, L"https://") ||
+                        StartsWith(low, L"about:") || StartsWith(low, L"data:text/html");
+            if (!safe) {
+                Blog("nav blocked by scheme: %s", W2A(u).c_str());
+                args->put_Cancel(TRUE);
+                return S_OK;
+            }
+        }
+        g_sh.loading = true;
+        g_sh.err.clear();
+        return S_OK;
+    }
+};
+
+struct NavDoneEv : Cb<ICoreWebView2NavigationCompletedEventHandler> {
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) override {
+        g_sh.loading = false;
+        BOOL ok = TRUE;
+        args->get_IsSuccess(&ok);
+        if (ok) {
+            g_sh.triedFallback = false;
+            if (g_sh.builtinNav) {    // 内置页渲染成功 ≠ 真实页面打开成功：绝不能清零失败计数
+                g_sh.builtinNav = false;
+                return S_OK;
+            }
+            g_sh.err.clear();
+            g_sh.failStreak = 0;      // 真实页面成功才清空熔断计数
+            g_sh.failFirstTick = 0;
+            g_curPageUrl = g_sh.url; g_curPageTitle = g_sh.title;
+            // 历史记录：只记真实 http(s) 页面，同一地址连续访问不重复写；无痕模式不记
+            if (!g_cfg.incognito && g_sh.url.find(L"://") != std::wstring::npos) {
+                std::wstring rec = g_sh.url + L"|" + g_sh.title + L"|" + std::to_wstring(NowMs());
+                if (g_cfg.hist.empty() || SplitW(g_cfg.hist.back(), L'|')[0] != g_sh.url) {
+                    g_cfg.hist.push_back(rec);
+                    while (g_cfg.hist.size() > 200) g_cfg.hist.erase(g_cfg.hist.begin());
+                    SaveConfig();
+                }
+            }
+            AutoFillIfPending();       // 从保险箱发起的“打开并填充”
+            if (g_sh.wv) g_sh.wv->ExecuteScript(kPwJs, nullptr);   // 挂上“输入密码就提示保存”的监听
+            AutoTranslateIfEnglish();   // 英文页自动翻译：没配 AI Key 时内部直接返回，不打扰
+            return S_OK;
+        }
+        g_sh.builtinNav = false;
+        COREWEBVIEW2_WEB_ERROR_STATUS st = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+        args->get_WebErrorStatus(&st);
+        // 证书类错误：绝不让内核的微软原生错误页留在界面上，改由大橘全屏警告页接管
+        if (st == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT ||
+            st == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED ||
+            st == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED ||
+            st == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID) {
+            g_sh.failStreak = 0; g_sh.failFirstTick = 0;   // 证书拦截不是网络故障，不计入熔断
+            if (CertErrFallback(g_sh.url)) { Blog("nav certerr st=%d -> daju warn", (int)st); return S_OK; }
+        }
+        // https 打不通且存在 http 备选 → 自动回退一次（内网自签证书/纯 http 站点）
+        if (!g_sh.triedFallback && !g_sh.fallback.empty() && g_sh.wv) {
+            std::wstring fb = g_sh.fallback;
+            g_sh.fallback.clear();
+            g_sh.triedFallback = true;
+            g_sh.url = fb;
+            Blog("nav fallback -> %s", W2A(fb).c_str());
+            g_sh.wv->Navigate(fb.c_str());
+            return S_OK;
+        }
+        if (LooksLikeDownloadUrl(g_sh.url)) {
+            // 下载端点渲染不出网页：不给“打不开”，改成下载页（一键交给系统下载）
+            g_sh.failStreak = 0; g_sh.failFirstTick = 0;
+            if (g_sh.wv) NavBuiltin(DownloadHtml(g_sh.url));
+            Blog("download url page: %s", W2A(g_sh.url).c_str());
+            return S_OK;
+        }
+        if (g_sh.url.empty() && g_sh.builtinNav == false) {
+            Blog("nav fail(st=%d) with empty url, ignored", (int)st);
+            return S_OK;
+        }
+        Blog("nav fail st=%d url=%s", (int)st, W2A(g_sh.url).c_str());
+        ShowErrorPage(g_sh.url, WhyText(st));
+        // 熔断：15 秒窗口内连续失败 3 次即冻结自动导航。实测“打不开 → 自动回退 → 再失败 → 再试”
+        // 会连成刷新风暴（页面一直闪、反复请求对方站点），用户看到的卡死多半来自这里。
+        DWORD now = GetTickCount();
+        if (g_sh.failStreak == 0 || now - g_sh.failFirstTick > 15000) {
+            g_sh.failStreak = 0;
+            g_sh.failFirstTick = now;
+        }
+        ++g_sh.failStreak;
+        if (g_sh.failStreak >= 3 && !g_sh.navFrozen) {
+            g_sh.navFrozen = true;
+            g_sh.fallback.clear();
+            Blog("nav storm frozen after %d fails", g_sh.failStreak);
+            ShowErrorPage(g_sh.url, L"连续多次打不开，已暂停自动重试；请检查网络或地址后手动点“再试一次”");
+        }
+        return S_OK;
+    }
+};
+
+struct TitleEv : Cb<ICoreWebView2DocumentTitleChangedEventHandler> {
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender, IUnknown*) override {
+        LPWSTR t = nullptr;
+        if (SUCCEEDED(sender->get_DocumentTitle(&t)) && t) {
+            g_sh.title = t;
+            CoTaskMemFree(t);
+        }
+        return S_OK;
+    }
+};
+
+struct SrcEv : Cb<ICoreWebView2SourceChangedEventHandler> {
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender, ICoreWebView2SourceChangedEventArgs*) override {
+        LPWSTR u = nullptr;
+        if (SUCCEEDED(sender->get_Source(&u)) && u) {
+            std::wstring su = u;
+            CoTaskMemFree(u);
+            // 相册页靠虚拟主机取缩略图，别让地址栏把它显示成外网地址
+            if (!(g_curKind == L"shots" && su.rfind(L"https://daju-shots/", 0) == 0))
+                g_sh.url = su;
+        }
+        return S_OK;
+    }
+};
+
+// 内核证书错误自管：拿 ICoreWebView2_14 的事件，用户点过「确定访问」才 ALWAYS_ALLOW，
+// 否则 CANCEL 并让大橘全屏警告页接管——从此不会再落到微软原生 ERR_CERT_* 页面。
+struct CertErrEv : Cb<ICoreWebView2ServerCertificateErrorDetectedEventHandler> {
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*,
+                                     ICoreWebView2ServerCertificateErrorDetectedEventArgs* args) override {
+        if (!args) return S_OK;
+        LPWSTR uri = nullptr;
+        args->get_RequestUri(&uri);
+        std::wstring u = uri ? uri : L"";
+        if (uri) CoTaskMemFree(uri);
+        int d = CertKernelDecide(u);
+        COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION act =
+            COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_DEFAULT;
+        if (d == 1) act = COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW;
+        else if (d == 2) {
+            act = COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL;
+            if (g_sh.host) PostMessageW(g_sh.host, WM_APP + 103, 0, 0);
+        }
+        args->put_Action(act);
+        return S_OK;
+    }
+};
+
+struct NewWinEv : Cb<ICoreWebView2NewWindowRequestedEventHandler> {
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) override {
+        // 面板只有一个：新窗口请求优先交给外壳开新标签页；外壳没接就退化为当前页打开
+        LPWSTR uri = nullptr;
+        if (SUCCEEDED(args->get_Uri(&uri)) && uri) {
+            std::wstring u = uri;
+            CoTaskMemFree(uri);
+            args->put_Handled(TRUE);
+            if (g_newTabFn) g_newTabFn(u.c_str(), g_newTabCtx);
+            else if (g_sh.wv) g_sh.wv->Navigate(u.c_str());
+        }
+        return S_OK;
+    }
+};
+
+// ---------------------------------------------------------------- 下载 / 提示
+// 系统“下载”文件夹：优先 CSIDL_DOWNLOADS，取不到退回用户目录\Downloads，再退回“我的文档”
+static std::wstring DownloadsDir() {
+    wchar_t buf[MAX_PATH] = {};
+    // CSIDL_DOWNLOADS(0x003A) 在部分头文件里没有宏，这里直接用数值
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, 0x003A, nullptr, 0, buf)) && buf[0])
+        return buf;
+    wchar_t prof[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PROFILE, nullptr, 0, prof)) && prof[0]) {
+        std::wstring p = std::wstring(prof) + L"\\Downloads";
+        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
+    }
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, buf)) && buf[0])
+        return buf;
+    return L".";
+}
+
+static std::wstring FileBaseName(const std::wstring& p) {
+    size_t s = p.find_last_of(L"\\/");
+    return (s == std::wstring::npos) ? p : p.substr(s + 1);
+}
+
+// 同名文件已存在时追加 (1)(2)…，绝不覆盖用户已有文件
+static std::wstring UniqueFilePath(const std::wstring& dir, const std::wstring& name) {
+    std::wstring p = dir + L"\\" + name;
+    if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) return p;
+    std::wstring stem = name, ext;
+    size_t dot = name.find_last_of(L'.');
+    if (dot != std::wstring::npos) { stem = name.substr(0, dot); ext = name.substr(dot); }
+    for (int i = 1; i < 200; ++i) {
+        std::wstring t = dir + L"\\" + stem + L" (" + std::to_wstring(i) + L")" + ext;
+        if (GetFileAttributesW(t.c_str()) == INVALID_FILE_ATTRIBUTES) return t;
+    }
+    return p;
+}
+
+// 页面右下角轻提示：不弹窗、不阻塞，失败也不影响浏览
+static void PageToast(const std::wstring& text) {
+    if (!g_sh.wv) return;
+    std::wstring js =
+        L"(function(){try{var d=document.createElement('div');d.textContent=\"" + EscapeJs(text) +
+        L"\";d.style.cssText='position:fixed;right:16px;bottom:16px;z-index:2147483647;"
+        L"background:rgba(38,28,20,.92);color:#fff;font:14px \"Microsoft YaHei UI\",sans-serif;"
+        L"padding:10px 16px;border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.25);max-width:70vw';"
+        L"document.body.appendChild(d);setTimeout(function(){d.style.transition='opacity .4s';"
+        L"d.style.opacity='0';setTimeout(function(){try{d.remove()}catch(e){}},450)},2800)}catch(e){}})()";
+    g_sh.wv->ExecuteScript(js.c_str(), nullptr);
+}
+
+// 下载完成 / 中断提示：真正的完成态由 DownloadOperation 的 StateChanged 报告
+struct DlStateEv : Cb<ICoreWebView2StateChangedEventHandler> {
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2DownloadOperation* op, IUnknown*) override {
+        if (!op) return S_OK;
+        COREWEBVIEW2_DOWNLOAD_STATE st = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+        if (FAILED(op->get_State(&st))) return S_OK;
+        if (st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED) {
+            LPWSTR fp = nullptr;
+            std::wstring name = L"文件";
+            if (SUCCEEDED(op->get_ResultFilePath(&fp)) && fp) {
+                if (fp[0]) name = FileBaseName(fp);
+                CoTaskMemFree(fp);
+            }
+            Blog("download completed %s", W2A(name).c_str());
+            PageToast(L"下载完成：" + name);
+            if (g_curKind == L"downloads") BrowserShowBuiltin(L"downloads");   // 列表页开着就刷新一下
+        } else if (st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED) {
+            PageToast(L"下载中断了喵");
+            Blog("download interrupted");
+        }
+        return S_OK;
+    }
+};
+
+// 下载地址（服务器返回 attachment）：WebView2 事件接管，直接落盘到“下载”目录。
+// 原来不做处理时，内核会自己弹下载窗口/导航到非网页地址，用户看到的就是“页面打不开 + 弹出窗口”。
+struct DownloadEv : Cb<ICoreWebView2DownloadStartingEventHandler> {
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs* args) override {
+        LPWSTR p = nullptr;
+        std::wstring name = L"download.bin";
+        if (SUCCEEDED(args->get_ResultFilePath(&p)) && p) {
+            if (p[0]) name = FileBaseName(p);
+            CoTaskMemFree(p);
+        }
+        if (name.empty() || name == L"." || name == L"..") name = L"download.bin";
+        std::wstring dir = DownloadsDir();
+        std::wstring path = UniqueFilePath(dir, name);
+        args->put_ResultFilePath(path.c_str());
+        args->put_Handled(TRUE);          // 关闭内核自带下载 UI/窗口，改由我们落盘
+        // 订阅下载状态：完成 / 中断时给页面 toast（事件源自己持有 handler 引用）
+        ICoreWebView2DownloadOperation* op = nullptr;
+        if (SUCCEEDED(args->get_DownloadOperation(&op)) && op) {
+            EventRegistrationToken tk2 = {};
+            DlStateEv* s = new DlStateEv();
+            if (FAILED(op->add_StateChanged(s, &tk2))) s->Release();
+            op->Release();
+        }
+        {   // 下载记录：无痕模式也照记（文件真的落盘了，用户要能在下载页找到它）
+            g_cfg.dls.push_back(name + L"|" + path + L"|" + std::to_wstring(NowMs()));
+            while (g_cfg.dls.size() > 200) g_cfg.dls.erase(g_cfg.dls.begin());
+            SaveConfig();                 // 立刻落盘：面板关掉后再开，下载记录还在
+        }
+        Blog("download start name=%s -> %s", W2A(name).c_str(), W2A(path).c_str());
+        PageToast(std::wstring(L"开始下载：") + name);
+        return S_OK;
+    }
+};
+
+static void RefreshSettings() {
+    g_curKind = L"settings";
+    if (g_sh.wv) NavBuiltin(SettingsHtml());
+}
+
+static void ShotsDelete(const std::wstring& nm);   // 前置声明（实现在相册页那段）
+static void BrowserViewShot(const std::wstring& nm);
+
+struct MsgEv : Cb<ICoreWebView2WebMessageReceivedEventHandler> {
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) override {
+        LPWSTR s = nullptr;
+        if (FAILED(args->TryGetWebMessageAsString(&s)) || !s) return S_OK;
+        std::wstring m = s;
+        CoTaskMemFree(s);
+        if (StartsWith(m, L"go:")) {
+            // 新标签页里的统一输入框：是网址就打开，是词就搜（判断规则在 NavToUrl 里）
+            std::wstring t = Trim(m.substr(3));
+            if (!t.empty()) NavToUrl(t);
+        } else if (StartsWith(m, L"nav:")) {
+            NavToUrl(m.substr(4));
+        } else if (StartsWith(m, L"tab:")) {
+            // 工作区页的标签操作（切换 / 关闭 / 休眠 / 新建）交回外壳处理
+            if (g_tabActFn && g_tabActFn(m.c_str(), g_tabCtx)) return S_OK;
+        } else if (StartsWith(m, L"search:")) {
+            NavToSearch(m.substr(7));
+        } else if (StartsWith(m, L"ai:cfg:")) {
+            std::wstring rest = m.substr(7);          // "<idx>:<name>|<url>|<key>|<model>"
+            size_t c = rest.find(L':');
+            if (c != std::wstring::npos) {
+                int idx = _wtoi(rest.substr(0, c).c_str());
+                auto p = SplitW(rest.substr(c + 1), L'|');
+                AiCfgLoad();
+                if (idx >= 0 && idx < (int)g_aiProf.size() && p.size() >= 4) {
+                    g_aiProf[idx] = { p[0], p[1], p[2], p[3] };
+                    AiCfgSave();
+                    PageToast(L"接口已保存");
+                    BrowserAiSettings();
+                }
+            }
+        } else if (m == L"ai:add") {
+            AiCfgLoad();
+            wchar_t nm[32]; swprintf(nm, 32, L"接口%d", (int)g_aiProf.size());
+            g_aiProf.push_back({ nm, L"https://api.deepseek.com", L"", L"deepseek-chat" });
+            AiCfgSave();
+            BrowserAiSettings();
+        } else if (StartsWith(m, L"ai:addp:")) {
+            // build26.6：预设一键添加（ai:addp:名称|接口地址|模型名），加完立刻切过去
+            AiCfgLoad();
+            auto p = SplitW(m.substr(8), L'|');
+            if (p.size() >= 3) {
+                g_aiProf.push_back({ p[0], p[1], L"", p[2] });
+                g_aiActive = (int)g_aiProf.size() - 1;
+                AiCfgSave();
+                PageToast(L"已添加并切换到 " + p[0] + L"，填上 Key 就能用");
+                BrowserAiSettings();
+            }
+        } else if (StartsWith(m, L"ai:del:")) {
+            AiCfgLoad();
+            int idx = _wtoi(m.substr(7).c_str());
+            if (idx >= 0 && idx < (int)g_aiProf.size() && g_aiProf.size() > 1) {
+                g_aiProf.erase(g_aiProf.begin() + idx);
+                if (g_aiActive >= (int)g_aiProf.size()) g_aiActive = 0;
+                AiCfgSave();
+                BrowserAiSettings();
+            }
+        } else if (StartsWith(m, L"ai:active:")) {
+            AiCfgLoad();
+            int idx = _wtoi(m.substr(10).c_str());
+            if (idx >= 0 && idx < (int)g_aiProf.size()) {
+                g_aiActive = idx;
+                AiCfgSave();
+                PageToast(L"已切到这个接口");
+                BrowserAiSettings();
+            }
+        } else if (StartsWith(m, L"ai:ask:")) {
+            // 页面内 AI 浮窗发来的问题 → 后台线程调大橘本体 AI
+            std::wstring q = Trim(m.substr(7));
+            if (!q.empty()) StartAiAsk(q);
+        } else if (StartsWith(m, L"trans:collect:")) {
+            // 页面采集到的待翻译段落（\u0001 分隔）→ 后台线程调 AI，回主线程回填
+            StartTranslate(m.substr(14));
+        } else if (m == L"retry") {
+            g_sh.lastNavUrl.clear();          // 用户手动重试：绕过同地址去重节流
+            g_sh.failStreak = 0; g_sh.failFirstTick = 0; g_sh.navFrozen = false;
+            if (g_sh.lastInput.empty()) GoHome();
+            else NavToUrl(g_sh.lastInput);
+        } else if (m == L"home") {
+            GoHome();
+        } else if (StartsWith(m, L"extdl:")) {
+            // 下载页兜底：交给系统默认浏览器/下载器（用户点击才发生，不算自动弹窗）
+            std::wstring u = Trim(m.substr(6));
+            if (!u.empty()) {
+                Blog("extdl -> %s", W2A(u).c_str());
+                ShellExecuteW(nullptr, L"open", u.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+        } else if (m == L"shots:open") {
+            std::wstring sd = BrowserShotDir();
+            ShellExecuteW(nullptr, L"open", sd.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            Blog("shots open dir=%s", W2A(sd).c_str());
+        } else if (StartsWith(m, L"shots:view:")) {
+            BrowserViewShot(m.substr(11));
+        } else if (m == L"shots:back") {
+            BrowserShowShots();
+        } else if (StartsWith(m, L"shots:del:")) {
+            ShotsDelete(m.substr(10));
+            BrowserShowShots();
+        } else if (StartsWith(m, L"pw:detect:")) {
+            // 页面里输入过密码：不偷偷存，改成由大橘本喵出面问一句（喵一声 + 「大橘：」橙色气泡），
+            // 点「存起来」才落库，点「不存」什么都不做。
+            auto p = SplitW(m.substr(10), L'|');
+            if (p.size() >= 3 && !p[2].empty()) {
+                g_detSite = p[0]; g_detUser = p[1]; g_detPass = p[2];
+                if (g_meowFn) g_meowFn(g_meowCtx);
+                std::wstring js = L"window.__djPwAsk && window.__djPwAsk(" + JsQuote(p[0]) + L"," + JsQuote(p[1]) + L");";
+                if (g_sh.wv) g_sh.wv->ExecuteScript(js.c_str(), nullptr);
+                Blog("pw ask: daju asks to save");
+            }
+        } else if (m == L"pw:saveok") {
+            if (!g_detPass.empty()) {
+                if (BrowserVaultHasMaster() && BrowserVaultUnlocked()) {
+                    BrowserVaultAdd(g_detSite, g_detUser, g_detPass);
+                    PageToast(L"已存进密码保险箱，下次进这个站能自动填");
+                    g_detSite.clear(); g_detUser.clear(); g_detPass.clear();
+                } else if (BrowserVaultHasMaster()) {
+                    PageToast(L"保险箱还锁着：先解锁，这条我先留着");
+                    BrowserShowPasswords();
+                } else {
+                    PageToast(L"先设一次主密码，设好这条我替你存进去");
+                    BrowserShowPasswords();
+                }
+            }
+        } else if (m == L"pw:cancel") {
+            g_detSite.clear(); g_detUser.clear(); g_detPass.clear();
+        } else if (StartsWith(m, L"pw:setup:")) {
+            auto p = SplitW(m.substr(9), L'|');
+            if (p.size() >= 3) {
+                // 密保问题只留可见字符：把 C0/C1 控制符剥掉，避免输入被注入坏字符时整串乱码
+                BrowserVaultSetup(Trim(p[0]), CleanVisible(p[1]), p[2]);
+                if (BrowserVaultUnlocked() && !g_detPass.empty()) {   // 刚才弹框时留的那条，现在补存
+                    BrowserVaultAdd(g_detSite, g_detUser, g_detPass);
+                    PageToast(L"主密码设好了，刚才那条密码也存进去了");
+                    g_detSite.clear(); g_detUser.clear(); g_detPass.clear();
+                }
+                BrowserShowPasswords();
+            }
+        } else if (StartsWith(m, L"fav:rename:")) {
+            auto p = SplitW(m.substr(11), L'|');
+            if (p.size() >= 2) {
+                int idx = _wtoi(p[0].c_str());
+                std::wstring nn = Trim(p[1]);
+                if (idx >= 0 && idx < (int)g_cfg.favs.size() && !nn.empty()) {
+                    g_cfg.favs[idx].name = nn;
+                    SaveConfig();
+                    PageToast(L"书签名已改成：" + nn);
+                    BrowserShowBuiltin(L"favorites");
+                }
+            }
+        } else if (StartsWith(m, L"pw:unlock:")) {
+            std::wstring pw = Trim(m.substr(10));
+            if (pw.empty()) {
+                Blog("unlock empty submit");
+                PageToast(L"主密码框是空的喵，把输入法切到英文再打一次");
+            } else if (!BrowserVaultUnlock(pw)) {
+                Blog("unlock fail len=%d", (int)pw.size());
+                PageToast(L"主密码不对喵");
+            } else {
+                Blog("unlock ok");
+            }
+            if (BrowserVaultUnlocked() && !g_detPass.empty()) {
+                BrowserVaultAdd(g_detSite, g_detUser, g_detPass);
+                PageToast(L"解锁了，刚才那条密码也存进去了");
+                g_detSite.clear(); g_detUser.clear(); g_detPass.clear();
+            }
+            BrowserShowPasswords();
+        } else if (StartsWith(m, L"pw:qa:")) {
+            // 忘记密码：校验密保答案，过了才允许重设主密码
+            std::wstring a = Trim(m.substr(6));
+            if (a.empty()) {
+                Blog("vault qa empty");
+                PageToast(L"密保答案框是空的喵");
+                BrowserShowPasswords();
+                return S_OK;
+            }
+            g_qaOk = BrowserVaultQaMatch(a);
+            if (g_qaOk) { Blog("vault qa ok"); PageToast(L"密保答案对了，来设新主密码"); }
+            else { Blog("vault qa fail len=%d", (int)a.size()); PageToast(L"密保答案不对喵"); }
+            BrowserShowPasswords();
+        } else if (StartsWith(m, L"pw:reset:")) {
+            std::wstring np = Trim(m.substr(9));
+            if (!g_qaOk) PageToast(L"先答对密保问题才能重设");
+            else if (np.size() < 6) PageToast(L"新主密码至少 6 位");
+            else if (BrowserVaultResetMaster(np)) { g_qaOk = false; PageToast(L"主密码已重设，箱子也开了"); }
+            else PageToast(L"重设没成功");
+            BrowserShowPasswords();
+        } else if (m == L"sec:go") {
+            std::wstring u = g_secPending; g_secPending.clear();
+            if (!u.empty()) { g_secOkUrl = u; Blog("sec go %s", W2A(u).c_str()); NavToUrl(u); }
+        } else if (m == L"sec:home") {
+            g_secPending.clear(); GoHome();
+        } else if (m == L"cert:go") {
+            std::wstring u = g_certPending, k = g_certPendingKey;
+            g_certPending.clear(); g_certPendingKey.clear();
+            if (!u.empty()) { g_certAllow.insert(k); Blog("cert allow %s", W2A(u).c_str()); NavToUrl(u); }
+        } else if (m == L"cert:home") {
+            g_certPending.clear(); g_certPendingKey.clear(); GoHome();
+        } else if (StartsWith(m, L"agent:save:")) {      // agent:save:<mode>:<mask>
+            std::wstring rest = m.substr(11);
+            size_t c = rest.find(L':');
+            DWORD mode = (DWORD)_wtoi(rest.substr(0, c).c_str());
+            DWORD mask = (c == std::wstring::npos) ? 31u : (DWORD)_wtoi(rest.substr(c + 1).c_str());
+            if (mode > AGM_AUTO) mode = AGM_AUTO;
+            AgentSaveMode(mode);
+            AgentSavePerm(mask);
+            PageToast(L"Agent 权限已更新");
+            Blog("agent save mode=%lu mask=%lu", (unsigned long)mode, (unsigned long)mask);
+            BrowserAgentPermPage();
+        } else if (m == L"agent:memclear") {
+            AgentMemSaveLines(std::vector<std::wstring>());
+            PageToast(L"记忆已清空");
+            Blog("agent mem cleared");
+            BrowserAgentPermPage();
+        } else if (m == L"ai:uselocal") {           // 本地 AI 模型页：切成 127.0.0.1:11434
+            AiCfgLoad();
+            for (size_t i = 0; i < g_aiProf.size(); ++i) {
+                if (g_aiProf[i].url.find(L"127.0.0.1:11434") != std::wstring::npos) { g_aiActive = (int)i; break; }
+            }
+            if (g_aiActive == 0 && (g_aiProf.empty() || g_aiProf[0].url.find(L"127.0.0.1:11434") == std::wstring::npos)) {
+                g_aiProf.push_back({ L"本地Ollama", L"http://127.0.0.1:11434", L"", L"qwen2.5:7b" });
+                g_aiActive = (int)g_aiProf.size() - 1;
+            }
+            AiCfgSave();
+            PageToast(L"已切到本地接口，回 AI 面板点「检测本地 AI 服务」");
+            Blog("ai uselocal");
+            AiLocalPage();
+        } else if (m == L"ai:settings") {
+            BrowserAiSettings();
+        } else if (StartsWith(m, L"agent:perm:")) {     // 旧版入口兼容
+            DWORD mask = (DWORD)_wtoi(m.substr(11).c_str());
+            AgentSavePerm(mask);
+            PageToast(L"Agent 权限已更新");
+            Blog("agent perm=%lu", (unsigned long)mask);
+            BrowserAgentPermPage();
+        } else if (StartsWith(m, L"agent:page:")) {
+            g_agentPageText = m.substr(11);
+            Blog("agent page %d chars", (int)g_agentPageText.size());
+        } else if (StartsWith(m, L"agent:act:")) {
+            Blog("agent act %s", W2A(m.substr(10)).c_str());   // 页内动作回执：仅记录，用于自检
+                } else if (StartsWith(m, L"pw:chpw:")) {
+            // 改主密码：<旧密码>|<新密码>，旧密码必须复核
+            auto p = SplitW(m.substr(9), L'|');
+            if (p.size() < 2) { PageToast(L"改主密码的格式不对喵"); BrowserShowPasswords(); return S_OK; }
+            int r = BrowserVaultChangeMaster(Trim(p[0]), Trim(p[1]));
+            if (r == 0) PageToast(L"主密码改好了，条目都还在");
+            else if (r == 1) PageToast(L"旧主密码不对，没改");
+            else if (r == 2) PageToast(L"新主密码至少 6 位");
+            else if (r == 3) PageToast(L"新旧主密码一样，没改");
+            else PageToast(L"改主密码没成功");
+            BrowserShowPasswords();
+        } else if (StartsWith(m, L"pw:chqa:")) {
+            // 改密保问题：<旧密码>|<问题>|<答案>
+            auto p = SplitW(m.substr(8), L'|');
+            if (p.size() < 3) { PageToast(L"改密保的格式不对喵"); BrowserShowPasswords(); return S_OK; }
+            if (!VaultVerifyOld(Trim(p[0]))) PageToast(L"旧主密码不对，密保没改");
+            else if (Trim(p[1]).empty() || Trim(p[2]).empty()) PageToast(L"问题和答案都要填");
+            else if (BrowserVaultChangeQa(Trim(p[0]), Trim(p[1]), Trim(p[2]))) PageToast(L"密保问题换好了");
+            else PageToast(L"改密保没成功");
+            BrowserShowPasswords();
+        } else if (StartsWith(m, L"pw:add:")) {
+            auto p = SplitW(m.substr(7), L'|');
+            if (p.size() >= 3 && !p[0].empty() && !p[2].empty()) { BrowserVaultAdd(p[0], p[1], p[2]); BrowserShowPasswords(); }
+        } else if (StartsWith(m, L"pw:del:")) {
+            BrowserVaultDel(_wtoi(m.substr(7).c_str()));
+            BrowserShowPasswords();
+        } else if (StartsWith(m, L"pw:update:")) {
+            auto p = SplitW(m.substr(10), L'|');
+            if (p.size() >= 4) {
+                BrowserVaultEdit(_wtoi(p[0].c_str()), p[1], p[2], p[3]);
+                PageToast(L"密码已更新");
+                BrowserShowPasswords();
+            }
+        } else if (m == L"pw:show") {
+            BrowserShowPasswords();
+        } else if (StartsWith(m, L"djhost:")) {
+            if (g_justAutofilled) { g_justAutofilled = false; }   // 刚自动填过，跳过紧接着的这次询问
+            else {
+                std::wstring host = m.substr(7);
+                if (BrowserVaultUnlocked()) {
+                    int idx = FindVaultByHost(host);
+                    if (idx >= 0) {
+                        g_fillIdx = idx;
+                        if (g_meowFn) g_meowFn(g_meowCtx);   // 大橘：喵一声代替人声提示（内置喵叫，不播 TTS）
+                        Blog(g_meowFn ? "fill ask: meow played" : "fill ask: meow hook missing");
+                        std::wstring js = L"window.__djFillAsk && window.__djFillAsk(" +
+                            JsQuote(BrowserVaultSite(idx)) + L"," + JsQuote(BrowserVaultUser(idx)) + L");";
+                        if (g_sh.wv) g_sh.wv->ExecuteScript(js.c_str(), nullptr);
+                    }
+                }
+            }
+        } else if (m == L"fill:yes") {
+            if (g_fillIdx >= 0 && g_fillIdx < BrowserVaultCount() && BrowserVaultUnlocked()) {
+                g_fillUser = BrowserVaultUser(g_fillIdx);
+                g_fillPass = BrowserVaultPass(g_fillIdx);
+                AutoFillIfPending();
+            }
+            g_fillIdx = -1;
+        } else if (m == L"fill:no") {
+            g_fillIdx = -1;
+        } else if (m == L"pw:lock") {
+            BrowserVaultLock();
+            BrowserShowPasswords();
+        } else if (StartsWith(m, L"pw:open:")) {
+            int i = _wtoi(m.substr(8).c_str());
+            if (i >= 0 && i < BrowserVaultCount()) {
+                g_fillUser = BrowserVaultUser(i);
+                g_fillPass = BrowserVaultPass(i);
+                NavToUrl(BrowserVaultSite(i));
+            }
+        } else if (StartsWith(m, L"fav:add:")) {
+            auto parts = SplitW(m.substr(8), L'|');
+            if (parts.size() >= 1 && !parts[0].empty()) {
+                std::wstring name = parts.size() >= 2 ? parts[1] : L"";
+                if (name.empty()) name = ShortHost(parts[0]);
+                bool dup = false;
+                for (const auto& f : g_cfg.favs) if (f.url == parts[0]) dup = true;
+                if (!dup) { g_cfg.favs.push_back({ name, parts[0] }); SaveConfig(); }
+                PageToast(dup ? L"已经在收藏夹里了" : (L"已收藏：" + name));
+                BrowserShowBuiltin(L"favorites");
+            }
+        } else if (StartsWith(m, L"fav:del:")) {
+            int idx = _wtoi(m.substr(8).c_str());
+            if (idx >= 0 && idx < (int)g_cfg.favs.size()) {
+                g_cfg.favs.erase(g_cfg.favs.begin() + idx);
+                SaveConfig();
+                BrowserShowBuiltin(L"favorites");
+            }
+        } else if (StartsWith(m, L"dl:open:")) {
+            int idx = _wtoi(m.substr(8).c_str());
+            if (idx >= 0 && idx < (int)g_cfg.dls.size()) {
+                auto parts = SplitW(g_cfg.dls[idx], L'|');
+                if (parts.size() >= 2) {
+                    Blog("dl open %s", W2A(parts[1]).c_str());
+                    ShellExecuteW(nullptr, L"open", parts[1].c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
+            }
+        } else if (StartsWith(m, L"dl:dir:")) {
+            int idx = _wtoi(m.substr(7).c_str());
+            if (idx >= 0 && idx < (int)g_cfg.dls.size()) {
+                auto parts = SplitW(g_cfg.dls[idx], L'|');
+                if (parts.size() >= 2) {
+                    std::wstring path = parts[1];
+                    std::wstring args = L"/select,\"" + path + L"\"";
+                    ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+                }
+            }
+        } else if (m == L"dl:clear:1") {            g_cfg.dls.clear(); SaveConfig();
+            BrowserShowBuiltin(L"downloads");
+        } else if (m == L"hist:clear:1") {
+            g_cfg.hist.clear(); SaveConfig();
+            PageToast(L"历史记录已清空");
+            BrowserShowBuiltin(L"history");
+        } else if (StartsWith(m, L"engine:")) {
+            g_cfg.engine = Trim(m.substr(7)); SaveConfig(); RefreshSettings();
+        } else if (StartsWith(m, L"engineurl:")) {
+            g_cfg.engineurl = Trim(m.substr(10)); SaveConfig(); RefreshSettings();
+        } else if (StartsWith(m, L"startpage:")) {
+            g_cfg.startpage = Trim(m.substr(10)); SaveConfig(); RefreshSettings();
+        } else if (StartsWith(m, L"starturl:")) {
+            g_cfg.starturl = Trim(m.substr(9)); SaveConfig(); RefreshSettings();
+        } else if (StartsWith(m, L"wallpaper:")) {
+            g_cfg.wallpaper = Trim(m.substr(10)); SaveConfig(); RefreshSettings();
+        } else if (StartsWith(m, L"solid:")) {
+            g_cfg.solid = Trim(m.substr(6)); SaveConfig(); RefreshSettings();
+        } else if (StartsWith(m, L"toolbar:")) {
+            g_cfg.toolbar = Trim(m.substr(8)); SaveConfig(); RefreshSettings();
+        } else if (StartsWith(m, L"shortcut-add:")) {
+            auto parts = SplitW(m.substr(13), L'|');
+            if (parts.size() >= 2 && !parts[0].empty()) {
+                g_cfg.shortcuts.push_back({ parts[0], parts[1] });
+                SaveConfig(); RefreshSettings();
+            }
+        } else if (StartsWith(m, L"shortcut-del:")) {
+            int idx = _wtoi(m.substr(13).c_str());
+            if (idx >= 0 && idx < (int)g_cfg.shortcuts.size()) {
+                g_cfg.shortcuts.erase(g_cfg.shortcuts.begin() + idx);
+                SaveConfig(); RefreshSettings();
+            }
+        } else if (StartsWith(m, L"sessionon:")) {
+            g_cfg.sessionOn = (Trim(m.substr(10)) == L"1");
+            SaveConfig();
+            PageToast(g_cfg.sessionOn ? L"已开启：下次打开接着用这些标签" : L"已关闭标签记忆");
+            RefreshSettings();
+        } else if (StartsWith(m, L"favbar:")) {
+            g_cfg.favbar = (Trim(m.substr(7)) == L"1");
+            SaveConfig();
+            RefreshSettings();
+        } else if (StartsWith(m, L"incognito:")) {
+            g_cfg.incognito = (Trim(m.substr(10)) == L"1");
+            SaveConfig();
+            PageToast(g_cfg.incognito ? L"已开启无痕模式：不再记录历史与下载" : L"已关闭无痕模式");
+            RefreshSettings();
+        } else if (m == L"clear:all") {
+            g_cfg.favs.clear();
+            g_cfg.hist.clear();
+            g_cfg.dls.clear();
+            SaveConfig();
+            Blog("clear all: favs/hist/dls cleared");
+            PageToast(L"收藏 / 历史 / 下载记录已清空");
+            RefreshSettings();
+        }
+        return S_OK;
+    }
+};
+
+struct ProcFailEv : Cb<ICoreWebView2ProcessFailedEventHandler> {
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) override {
+        COREWEBVIEW2_PROCESS_FAILED_KIND k = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+        args->get_ProcessFailedKind(&k);
+        // 取退出原因 / 退出码 / 进程描述（EventArgs2），便于在日志里区分崩溃、被杀、资源耗尽
+        ICoreWebView2ProcessFailedEventArgs2* e2 = nullptr;
+        if (SUCCEEDED(args->QueryInterface(IID_ICoreWebView2ProcessFailedEventArgs2, (void**)&e2)) && e2) {
+            COREWEBVIEW2_PROCESS_FAILED_REASON reason = COREWEBVIEW2_PROCESS_FAILED_REASON_UNEXPECTED;
+            int exitCode = 0;
+            LPWSTR desc = nullptr;
+            e2->get_Reason(&reason);
+            e2->get_ExitCode(&exitCode);
+            e2->get_ProcessDescription(&desc);
+            Blog("process failed kind=%d reason=%d exit=%d desc=%s",
+                 (int)k, (int)reason, exitCode, desc ? W2A(desc).c_str() : "");
+            if (desc) CoTaskMemFree(desc);
+            e2->Release();
+        } else {
+            Blog("process failed kind=%d", (int)k);
+        }
+        if (k == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED) {
+            // 浏览器主进程退出：旧控制器 / 网页 / 环境都已失效，全部摘掉，下次开面板重建全新内核
+            g_sh.failed = true;
+            g_sh.ready = false;
+            g_sh.loading = false;
+            if (g_sh.wv) { g_sh.wv->Release(); g_sh.wv = nullptr; }
+            if (g_sh.ctl) { g_sh.ctl->Close(); g_sh.ctl->Release(); g_sh.ctl = nullptr; }
+            if (g_sh.env) { g_sh.env->Release(); g_sh.env = nullptr; }
+        }
+        if (g_sh.host) InvalidateRect(g_sh.host, nullptr, TRUE);
+        return S_OK;
+    }
+};
+
+struct AccelEv : Cb<ICoreWebView2AcceleratorKeyPressedEventHandler> {
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2Controller*, ICoreWebView2AcceleratorKeyPressedEventArgs* args) override {
+        COREWEBVIEW2_KEY_EVENT_KIND kind;
+        args->get_KeyEventKind(&kind);
+        if (kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN &&
+            kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN) return S_OK;
+        UINT vk = 0;
+        args->get_VirtualKey(&vk);
+        bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        if (vk == VK_F5 || (ctrl && (vk == 'R' || vk == 'r'))) {
+            if (g_sh.wv) g_sh.wv->Reload();
+            args->put_Handled(TRUE);
+        } else if (ctrl && (vk == 'L' || vk == 'l')) {
+            // 让外壳把焦点交给真地址栏；没有外壳钩子时退回老行为（回首页）
+            if (g_keyFn) g_keyFn(L"addr", g_keyCtx); else GoHome();
+            args->put_Handled(TRUE);
+        } else if (vk == VK_ESCAPE) {                   // Esc 停止加载
+            if (g_sh.loading && g_sh.wv) { g_sh.wv->Stop(); args->put_Handled(TRUE); }
+        } else if (alt && vk == VK_LEFT) {
+            if (g_sh.wv) g_sh.wv->GoBack();
+            args->put_Handled(TRUE);
+        } else if (alt && vk == VK_RIGHT) {
+            if (g_sh.wv) g_sh.wv->GoForward();
+            args->put_Handled(TRUE);
+        } else if (ctrl && (vk == 'F' || vk == 'f')) {   // 页内查找
+            BrowserFindStart();
+            args->put_Handled(TRUE);
+        } else if ((ctrl && (vk == 'P' || vk == 'p'))) { // 打印
+            BrowserShowPrint();
+            args->put_Handled(TRUE);
+        } else if (ctrl && vk == VK_TAB) {               // 切下一个标签（外壳执行）
+            if (g_keyFn) g_keyFn(L"tab:next", g_keyCtx);
+            args->put_Handled(TRUE);
+        } else if (ctrl && (vk == 'T' || vk == 't')) {   // 新建标签 / 恢复刚关的标签
+            bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (g_keyFn) g_keyFn(shift ? L"tab:reopen" : L"tab:new", g_keyCtx);
+            args->put_Handled(TRUE);
+        } else if (ctrl && (vk == 'W' || vk == 'w')) {    // 关标签
+            if (g_keyFn) g_keyFn(L"tab:close", g_keyCtx);
+            args->put_Handled(TRUE);
+        } else if (ctrl && (vk == 'D' || vk == 'd')) {    // 收藏当前页
+            if (g_keyFn) g_keyFn(L"fav:add", g_keyCtx);
+            args->put_Handled(TRUE);
+        } else if (ctrl && (vk == VK_OEM_PLUS || vk == VK_ADD)) {
+            BrowserZoomIn(); args->put_Handled(TRUE);
+        } else if (ctrl && (vk == VK_OEM_MINUS || vk == VK_SUBTRACT)) {
+            BrowserZoomOut(); args->put_Handled(TRUE);
+        } else if (ctrl && (vk == '0' || vk == VK_NUMPAD0)) {
+            BrowserZoomReset(); args->put_Handled(TRUE);
+        } else if (ctrl && vk >= '1' && vk <= '9') {      // Ctrl+1..9 直切标签
+            if (g_keyFn) {
+                std::wstring code = L"tab:index:" + std::to_wstring((int)(vk - '0'));
+                g_keyFn(code.c_str(), g_keyCtx);
+            }
+            args->put_Handled(TRUE);
+        }
+        return S_OK;
+    }
+};
+
+// ---------------------------------------------------------------- 环境 / 控制器
+struct CtlHandler : Cb<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler> {
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, ICoreWebView2Controller* c) override {
+        g_sh.ctlPending = false;
+        if (!g_sh.host) { if (c) ((ICoreWebView2Controller*)c)->Release(); return S_OK; }
+        if (FAILED(hr) || !c) {
+            Blog("ctl failed hr=0x%08lX", (unsigned long)hr);
+            g_sh.failed = true;
+            InvalidateRect(g_sh.host, nullptr, TRUE);
+            return S_OK;
+        }
+        g_sh.ctl = c;
+        c->AddRef();
+        if (g_sh.timer) { KillTimer(g_sh.host, 1); g_sh.timer = 0; }
+        UpdateBounds();
+        c->put_IsVisible(TRUE);
+
+        // 面板底色：给一个和本体白玻璃接近的实色（不要透明，分层父窗口下会退化）
+        ICoreWebView2Controller2* c2 = nullptr;
+        if (SUCCEEDED(c->QueryInterface(IID_ICoreWebView2Controller2, (void**)&c2)) && c2) {
+            COREWEBVIEW2_COLOR col{ 255, 250, 250, 252 };
+            c2->put_DefaultBackgroundColor(col);
+            c2->Release();
+        }
+
+        ICoreWebView2* wv = nullptr;
+        if (FAILED(c->get_CoreWebView2(&wv)) || !wv) {
+            g_sh.failed = true;
+            InvalidateRect(g_sh.host, nullptr, TRUE);
+            return S_OK;
+        }
+        g_sh.wv = wv;
+        g_sh.ready = true;
+        g_sh.failed = false;
+        if (g_zoom != 1.0) c->put_ZoomFactor(g_zoom);   // 恢复上次的缩放比例
+
+        ICoreWebView2Settings* set = nullptr;
+        if (SUCCEEDED(wv->get_Settings(&set)) && set) {
+            set->put_IsStatusBarEnabled(FALSE);
+            set->put_AreDefaultContextMenusEnabled(TRUE);
+            set->put_IsZoomControlEnabled(TRUE);
+            set->Release();
+        }
+
+        EventRegistrationToken tk{};
+        auto add = [&](auto* h) { h->Release(); };
+        NavStartEv* s1 = new NavStartEv(); wv->add_NavigationStarting(s1, &tk); add(s1);
+        NavDoneEv* s2 = new NavDoneEv(); wv->add_NavigationCompleted(s2, &tk); add(s2);
+        TitleEv* s3 = new TitleEv(); wv->add_DocumentTitleChanged(s3, &tk); add(s3);
+        SrcEv* s4 = new SrcEv(); wv->add_SourceChanged(s4, &tk); add(s4);
+        NewWinEv* s5 = new NewWinEv(); wv->add_NewWindowRequested(s5, &tk); add(s5);
+        MsgEv* s6 = new MsgEv(); wv->add_WebMessageReceived(s6, &tk); add(s6);
+        ProcFailEv* s7 = new ProcFailEv(); wv->add_ProcessFailed(s7, &tk); add(s7);
+        AccelEv* s8 = new AccelEv(); c->add_AcceleratorKeyPressed(s8, &tk); add(s8);
+
+        // 下载接管（ICoreWebView2_4 起才有 add_DownloadStarting）：拿不到接口就跳过，不影响其它功能
+        ICoreWebView2_4* wv4 = nullptr;
+        if (SUCCEEDED(wv->QueryInterface(IID_ICoreWebView2_4, (void**)&wv4)) && wv4) {
+            DownloadEv* s9 = new DownloadEv();
+            wv4->add_DownloadStarting(s9, &tk);
+            s9->Release();
+            wv4->Release();
+            Blog("download hook ok");
+        } else {
+            Blog("download hook unavailable");
+        }
+
+        // 证书错误自管（ICoreWebView2_14 起才有 add_ServerCertificateErrorDetected）：
+        // 自签 / 不可信一律由大橘全屏警告页接管，点「确定访问」才 ALWAYS_ALLOW。
+        ICoreWebView2_14* wv14 = nullptr;
+        if (SUCCEEDED(wv->QueryInterface(IID_ICoreWebView2_14, (void**)&wv14)) && wv14) {
+            CertErrEv* s10 = new CertErrEv();
+            wv14->add_ServerCertificateErrorDetected(s10, &tk);
+            s10->Release();
+            wv14->Release();
+            Blog("cert err hook ok");
+        } else {
+            Blog("cert err hook unavailable (kernel too old)");
+        }
+
+        Blog("ctl ready, navigate to %s", W2A(g_sh.lastInput).c_str());
+        // 截图相册用虚拟主机直读本地 PNG（file:// 子资源会被 Chromium 拦掉）
+        {
+            std::wstring sd = BrowserShotDir();
+            HRESULT mhr = MapShotHost(sd);
+            Blog("shots mapping hr=0x%08x dir=%s", (unsigned)mhr, W2A(sd).c_str());
+        }
+
+        if (!g_pendingBuiltin.empty()) {
+            std::wstring b = g_pendingBuiltin; g_pendingBuiltin.clear();
+            if (b == L"agentperm") BrowserAgentPermPage();
+            else if (b == L"ailocal") AiLocalPage();
+            else if (b == L"aids") BrowserAiSettings();
+            else if (g_sh.lastInput.empty()) GoHome();
+            else NavToUrl(g_sh.lastInput);
+        } else if (g_sh.lastInput.empty()) GoHome();
+        else NavToUrl(g_sh.lastInput);
+        return S_OK;
+    }
+};
+
+struct EnvHandler : Cb<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler> {
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, ICoreWebView2Environment* e) override {
+        if (FAILED(hr) || !e) {
+            Blog("env failed hr=0x%08lX", (unsigned long)hr);
+            g_sh.failed = true;
+            if (g_sh.host) InvalidateRect(g_sh.host, nullptr, TRUE);
+            return S_OK;
+        }
+        if (g_sh.env) g_sh.env->Release();
+        g_sh.env = e;
+        e->AddRef();
+        Blog("env ready");
+        if (g_sh.host) StartBrowser();
+        return S_OK;
+    }
+};
+
+static void EnsureEnvironment() {
+    if (g_sh.env || g_sh.ctlPending) return;
+    if (!g_comInit) {
+        HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        if (hrCom == S_OK || hrCom == S_FALSE) g_comInit = true;
+        else Blog("com init hr=0x%08lX", (unsigned long)hrCom);
+    }
+    HMODULE ld = LoadLoader();
+    if (!ld) {
+        g_sh.failed = true;
+        g_sh.err = L"内核文件缺失：WebView2Loader.dll 未找到 · 点一下重试";
+        Blog("loader missing");
+        if (g_sh.host) InvalidateRect(g_sh.host, nullptr, TRUE);
+        return;
+    }
+    if (!g_pCreateEnv) {
+        g_pCreateEnv = (PFN_CreateEnv)GetProcAddress(ld, "CreateCoreWebView2EnvironmentWithOptions");
+        if (!g_pCreateEnv) {
+            g_sh.failed = true;
+            g_sh.err = L"内核文件不完整：缺少 CreateCoreWebView2EnvironmentWithOptions · 点一下重试";
+            Blog("env entry missing");
+            if (g_sh.host) InvalidateRect(g_sh.host, nullptr, TRUE);
+            return;
+        }
+    }
+    std::wstring ud = DataDir();
+    bool proxy = HasSystemProxy();
+    EnvOptions* opt = proxy ? new EnvOptions() : nullptr;   // 无代理时传 nullptr 最稳
+    auto* h = new EnvHandler();
+    HRESULT hr = g_pCreateEnv(nullptr, ud.c_str(), opt, h);
+    h->Release();
+    if (opt) opt->Release();
+    Blog("createEnv hr=0x%08lX proxy=%d", (unsigned long)hr, proxy ? 1 : 0);
+    if (FAILED(hr)) {
+        // 失败即终止，不再往下走（原来只写日志继续执行，必然再次失败，界面永远是同一句笼统提示）
+        g_sh.failed = true;
+        if ((unsigned long)hr == 0x80010106UL)
+            g_sh.err = L"内核启动失败：套间模式冲突(0x80010106) · 点一下重试";
+        else if ((unsigned long)hr == 0x80070005UL || (unsigned long)hr == 0x80070002UL)
+            g_sh.err = L"内核启动失败：数据目录不可写或不可用 · 点一下重试";
+        else {
+            wchar_t buf[64] = {};
+            swprintf(buf, 64, L"内核启动失败(0x%08lX) · 点一下重试", (unsigned long)hr);
+            g_sh.err = buf;
+        }
+        Blog("env failed hr=0x%08lX (classified)", (unsigned long)hr);
+        if (g_sh.host) InvalidateRect(g_sh.host, nullptr, TRUE);
+    }
+}
+
+static void StartBrowser() {
+    if (!g_sh.env || !g_sh.host || g_sh.ctl || g_sh.ctlPending) return;
+    g_sh.ctlPending = true;
+    auto* h = new CtlHandler();
+    HRESULT hr = g_sh.env->CreateCoreWebView2Controller(g_sh.host, h);
+    h->Release();
+    Blog("createCtl hr=0x%08lX", (unsigned long)hr);
+    if (FAILED(hr)) {
+        g_sh.ctlPending = false;
+        g_sh.failed = true;
+        if (g_sh.host) InvalidateRect(g_sh.host, nullptr, TRUE);
+    }
+}
+
+// 导航去重节流：同一地址 1 秒内重复下发直接忽略，避免页面脚本/事件/回车双触发
+// 反复新建渲染进程（本次实测同一搜索 URL 被每秒重复导航多次，最终堆积上千内核进程）。
+static bool ShouldThrottleNav(const std::wstring& u) {
+    DWORD now = GetTickCount();
+    if (!g_sh.lastNavUrl.empty() && g_sh.lastNavUrl == u) {
+        if (g_sh.loading) return true;                       // 同地址上一次导航还没结束 → 直接忽略（原来只按 1 秒窗口，每秒仍放行一次真实导航）
+        if (now - g_sh.lastNavTick < 2000) return true;      // 同地址 2 秒内重复下发也忽略
+    }
+    g_sh.lastNavUrl = u;
+    g_sh.lastNavTick = now;
+    return false;
+}
+
+// ---------------------------------------------------------------- 导航
+static void GoHome() {
+    LoadConfig();   // 必须放在 wv 判空之前：面板刚打开、内核还没就绪时若提前 return，
+                    // 这次配置读取就被跳过 → 书签栏拿不到收藏数（favs=0）而不显示、设置项也全是默认值
+    if (!g_sh.wv) { g_sh.lastInput.clear(); return; }
+    LoadConfig();
+    g_sh.lastInput.clear();
+    g_sh.fallback.clear();
+    g_sh.triedFallback = false;
+    g_sh.lastNavUrl.clear();   // 回首页后允许立即再导航到任意地址
+    g_sh.navFrozen = false;    // 回首页解除熔断
+    g_sh.failStreak = 0;
+    g_sh.failFirstTick = 0;
+    // 起始页选择已取消：新建标签固定回到大橘首页
+    g_sh.url.clear();   // 首页地址必须为空串：外壳据此清空地址栏（写中文占位会让地址栏一直残留上一页网址）
+    g_sh.title = L"大橘浏览器";
+    g_curKind = L"home";
+    NavBuiltin(HomeHtml());
+}
+
+static void NavToUrl(const std::wstring& raw) {
+    std::wstring fb;
+    std::wstring u = ResolveUrlInput(raw, &fb);
+    g_sh.lastInput = raw;
+    g_sh.fallback = fb;
+    g_sh.triedFallback = false;
+    g_sh.navFrozen = false;      // 用户主动导航：解除熔断
+    g_sh.failStreak = 0;
+    g_sh.failFirstTick = 0;
+    if (u.empty()) {
+        // 首页搜索框已取消：地址栏里不像网址的输入（单词 / 中文 / 带空格）直接当搜索词交给搜索引擎，
+        // 不再甩“这不像可访问的网址”的提示页——这也是常规浏览器的行为。
+        NavToSearch(raw);
+        return;
+    }
+    if (!SecAllowNav(u)) return;       // build26：http 明文页先过一道安全提示（HTTPS 直接放行）
+    if (!CertGate(u)) return;              // build26：https 自签/不可信 → 全屏警告
+    g_sh.url = u;
+    g_curKind.clear();                 // 真实网页：不再是内置页
+    if (!g_sh.wv) return;                 // 内核还没好，等 ready 后再跳
+    if (ShouldThrottleNav(u)) return;     // 同一地址 1 秒内不重复下发
+    Blog("nav %s", W2A(u).c_str());
+    g_sh.wv->Navigate(u.c_str());
+}
+
+static void NavToSearch(const std::wstring& raw) {
+    std::wstring u = ResolveSearchInput(raw);
+    g_sh.lastInput = raw;
+    g_sh.fallback.clear();
+    g_sh.triedFallback = false;
+    g_sh.navFrozen = false;      // 用户主动搜索：解除熔断
+    g_sh.failStreak = 0;
+    g_sh.failFirstTick = 0;
+    if (u.empty()) { GoHome(); return; }
+    g_sh.url = u;
+    g_curKind.clear();                 // 搜索结果页：内置视图状态复位
+    if (!g_sh.wv) return;
+    if (ShouldThrottleNav(u)) return;
+    Blog("search %s", W2A(u).c_str());
+    g_sh.wv->Navigate(u.c_str());
+}
+
+// 截图完成回调：把流里的 PNG 落到「图片\大橘截图」
+struct CapHandler : ICoreWebView2CapturePreviewCompletedHandler {
+    LONG ref = 1;
+    IStream* st = nullptr;
+    std::wstring path;
+    STDMETHODIMP QueryInterface(REFIID, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = static_cast<ICoreWebView2CapturePreviewCompletedHandler*>(this);
+        AddRef();
+        return S_OK;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return (ULONG)InterlockedIncrement(&ref); }
+    STDMETHODIMP_(ULONG) Release() override {
+        LONG r = InterlockedDecrement(&ref);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    STDMETHODIMP Invoke(HRESULT res) override {
+        bool ok = false;
+        Blog("capture invoke res=0x%08x", (unsigned)res);
+        if (SUCCEEDED(res) && st) {
+            HGLOBAL hg = nullptr;
+            if (SUCCEEDED(GetHGlobalFromStream(st, &hg)) && hg) {
+                const void* data = GlobalLock(hg);
+                SIZE_T n = GlobalSize(hg);
+                if (data && n > 0) {
+                    FILE* f = _wfopen(path.c_str(), L"wb");
+                    if (f) { fwrite(data, 1, n, f); fclose(f); ok = true; }
+                }
+                GlobalUnlock(hg);
+            }
+        }
+        if (st) { st->Release(); st = nullptr; }
+        if (ok) {
+            PageToast(L"截图存好了，在「我的截图」里能看到喵");
+            std::wstring p = path;
+            if (OpenClipboard(nullptr)) {   // 顺手把图片路径塞进剪贴板，方便粘到聊天里
+                EmptyClipboard();
+                HGLOBAL htxt = GlobalAlloc(GMEM_MOVEABLE, (p.size() + 1) * sizeof(wchar_t));
+                if (htxt) {
+                    void* dst = GlobalLock(htxt);
+                    if (dst) memcpy(dst, p.c_str(), (p.size() + 1) * sizeof(wchar_t));
+                    GlobalUnlock(htxt);
+                    SetClipboardData(CF_UNICODETEXT, htxt);
+                }
+                CloseClipboard();
+            }
+            Blog("capture saved %s", W2A(p).c_str());
+        } else {
+            PageToast(L"截图失败：内核没返回画面");
+        }
+        return S_OK;
+    }
+};
+
+// 虚拟主机映射在 ICoreWebView2_3 上：基础 ICoreWebView2 没有这个方法，必须 QueryInterface
+static HRESULT MapShotHost(const std::wstring& dir) {
+    if (!g_sh.wv) return E_FAIL;
+    ICoreWebView2_3* w3 = nullptr;
+    HRESULT hr = g_sh.wv->QueryInterface(IID_ICoreWebView2_3, (void**)&w3);
+    if (FAILED(hr) || !w3) return FAILED(hr) ? hr : E_NOINTERFACE;
+    hr = w3->SetVirtualHostNameToFolderMapping(L"daju-shots", dir.c_str(),
+            COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+    w3->Release();
+    return hr;
+}
+
+// 截图目录：build26 起跟着 exe 走（装到哪就在哪），不再写死 C:\\DesktopPet。
+// 候选顺序：<exe 目录>\\browser → %LOCALAPPDATA%\\DajuPet\\browser，先试写再定。
+static std::wstring ShotExeDir() {
+    wchar_t p[MAX_PATH] = {};
+    if (!GetModuleFileNameW(nullptr, p, MAX_PATH)) return L"";
+    std::wstring s = p;
+    size_t sl = s.find_last_of(L"\\/");
+    return (sl == std::wstring::npos) ? L"" : s.substr(0, sl);
+}
+std::wstring BrowserShotDir() {
+    static std::wstring cached;
+    if (!cached.empty()) return cached;
+    std::vector<std::wstring> cands;
+    std::wstring ed = ShotExeDir();
+    if (!ed.empty()) cands.push_back(ed + L"\\browser");
+    wchar_t* la = _wgetenv(L"LOCALAPPDATA");
+    if (la) cands.push_back(std::wstring(la) + L"\\DajuPet\\browser");
+    for (size_t i = 0; i < cands.size(); ++i) {
+        CreateDirectoryW(cands[i].c_str(), nullptr);
+        std::wstring probe = cands[i] + L"\\.write_probe";
+        FILE* pf = _wfopen(probe.c_str(), L"wb");
+        if (pf) {
+            fclose(pf);
+            DeleteFileW(probe.c_str());
+            cached = cands[i];
+            return cached;
+        }
+    }
+    cached = cands.back();   // 都不可写：退回 LOCALAPPDATA（若连它都没有则用它兜底）
+    CreateDirectoryW(cached.c_str(), nullptr);
+    return cached;
+}
+
+// 我的截图：内置相册页（缩略图直读本地 PNG，可点开原图 / 打开文件夹 / 删掉）
+static void ShotsDelete(const std::wstring& nm) {
+    bool safe = nm.size() > 9 && nm.rfind(L"shot_", 0) == 0 &&
+                nm.substr(nm.size() - 4) == L".png" &&
+                nm.find_first_of(L"\\/:*?\"<>|") == std::wstring::npos;
+    if (!safe) return;
+    std::wstring fp = BrowserShotDir() + L"\\" + nm;
+    if (DeleteFileW(fp.c_str())) Blog("shots del %s", W2A(nm).c_str());
+    else Blog("shots del failed %s", W2A(nm).c_str());
+}
+
+// 相册里点图：面板内看大图（不跳出应用；系统默认看图程序不一定有，会弹“用什么打开”挡页面）
+static void BrowserViewShot(const std::wstring& nm) {
+    bool safe = nm.size() > 9 && nm.rfind(L"shot_", 0) == 0 &&
+                nm.substr(nm.size() - 4) == L".png" &&
+                nm.find_first_of(L"\\/:*?\"<>|") == std::wstring::npos;
+    if (!safe) return;
+    std::wstring html;
+    html += L"<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'><title>查看截图</title><style>";
+    html += L"body{margin:0;padding:18px 22px 30px;background:#1f1a15;font-family:'Microsoft YaHei',sans-serif;color:#e9e1d5}";
+    html += L"h1{font-size:16px;margin:0 0 12px;font-weight:400;color:#c9bcab}";
+    html += L"button{font:13px sans-serif;padding:8px 14px;border:0;border-radius:9px;background:#f2913d;color:#fff;cursor:pointer;margin-right:8px}";
+    html += L"button.ghost{background:#3a3128;color:#d9cebd}";
+    html += L".wrap{text-align:center}";
+    html += L".wrap img{max-width:100%;max-height:calc(100vh - 130px);border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.5);background:#fff}";
+    html += L"</style></head><body><h1>" + nm + L"</h1>";
+    html += L"<div style='margin-bottom:14px'>";
+    html += L"<button onclick=\"chrome.webview.postMessage('shots:back')\">回到我的截图</button>";
+    html += L"<button class='ghost' onclick=\"chrome.webview.postMessage('shots:open')\">打开这个文件夹</button>";
+    html += L"</div><div class='wrap'><img src='https://daju-shots/" + nm + L"'></div>";
+    html += L"</body></html>";
+    g_sh.url.clear();
+    g_sh.lastInput.clear();
+    g_curKind = L"shots";
+    g_sh.title = L"查看截图";
+    NavBuiltin(html);
+    Blog("shots view %s", W2A(nm).c_str());
+}
+
+// 自检通道（WM_APP+126）：删掉最新一张，验证删除链路本身
+void BrowserShotsDelNewest() {
+    std::wstring dir = BrowserShotDir();
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileW((dir + L"\\shot_*.png").c_str(), &fd);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    std::wstring best = fd.cFileName;
+    while (FindNextFileW(hf, &fd)) {
+        if (fd.cFileName > best) best = fd.cFileName;
+    }
+    FindClose(hf);
+    ShotsDelete(best);
+    BrowserShowShots();
+}
+
+void BrowserShowShots() {
+    if (!g_sh.wv) return;
+    std::wstring dir = BrowserShotDir();
+    CreateDirectoryW(dir.c_str(), nullptr);
+    MapShotHost(dir);
+    std::vector<std::wstring> names;
+    WIN32_FIND_DATAW fd;
+    std::wstring pat = dir + L"\\shot_*.png";
+    HANDLE hf = FindFirstFileW(pat.c_str(), &fd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(fd.cFileName);
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+    std::sort(names.begin(), names.end());
+    std::reverse(names.begin(), names.end());   // 文件名带时间戳，倒序即最新在前
+
+    std::wstring html;
+    html += L"<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'><title>我的截图</title><style>";
+    html += L"body{margin:0;padding:26px 30px 60px;background:#f7efe2;font-family:'Microsoft YaHei',sans-serif;font-size:14px;line-height:1.6;color:#4a4037}";
+    html += L"h1{font-size:22px;margin:0 0 2px}.sub{color:#8b7c6b;margin-bottom:16px}";
+    html += L".bar{display:flex;gap:10px;align-items:center;margin-bottom:14px;flex-wrap:wrap}";
+    html += L"button{font:14px sans-serif;padding:9px 16px;border:0;border-radius:10px;background:#f2913d;color:#fff;cursor:pointer}";
+    html += L"button.ghost{background:#fff;color:#8b7c6b;border:1px solid #eadfd0}";
+    html += L".path{color:#a3947f;font-size:12px;word-break:break-all;margin-bottom:22px}";
+    html += L".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:16px}";
+    html += L".card{background:#fff;border-radius:14px;overflow:hidden;box-shadow:0 2px 10px rgba(120,90,50,.08)}";
+    html += L".card img{width:100%;height:200px;object-fit:contain;display:block;background:#faf7f1;cursor:zoom-in}";
+    html += L".meta{display:flex;align-items:center;gap:8px;padding:9px 12px;font-size:12px;color:#8b7c6b}";
+    html += L".meta .fn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}";
+    html += L".meta button{padding:5px 10px;font-size:12px}";
+    html += L".empty{color:#a3947f;padding:40px 0}";
+    html += L"</style></head><body><h1>我的截图</h1>";
+    html += L"<div class='sub'>共 " + std::to_wstring(names.size()) + L" 张 · 点图片看原图</div>";
+    html += L"<div class='bar'><button onclick=\"chrome.webview.postMessage('shots:open')\">打开这个文件夹</button>";
+    html += L"<button class='ghost' onclick='location.reload()'>刷新</button></div>";
+    html += L"<div class='path'>" + dir + L"</div>";
+    if (names.empty()) {
+        html += L"<div class='empty'>还没有截图喵。在网页上点「…」→ 截图，就会出现在这里。</div>";
+    } else {
+        html += L"<div class='grid'>";
+        int cap = 0;
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (++cap > 240) break;
+            const std::wstring& nm = names[i];
+            html += L"<div class='card'><img loading='lazy' class='shot' src='https://daju-shots/" + nm + L"'"
+                    L" onclick=\"chrome.webview.postMessage('shots:view:" + nm + L"')\">";
+            html += L"<div class='meta'><span class='fn'>" + nm + L"</span>";
+            html += L"<button class='ghost' onclick=\"chrome.webview.postMessage('shots:del:" + nm + L"')\">删掉</button></div></div>";
+        }
+        html += L"</div>";
+    }
+    html += L"</body></html>";
+
+    std::wstring album = dir + L"\\album.html";
+    FILE* af = _wfopen(album.c_str(), L"wb");
+    if (!af) { PageToast(L"截图目录打不开喵"); return; }
+    std::string u8 = W2AAll(html);
+    fwrite(u8.data(), 1, u8.size(), af);
+    fclose(af);
+
+    g_sh.url.clear();           // 相册是内置页，地址栏不挂任何地址
+    g_sh.lastInput.clear();
+    g_curKind = L"shots";
+    g_sh.title = L"我的截图";
+    NavBuiltin(html);
+    Blog("shots page n=%d dir=%s", (int)names.size(), W2A(dir).c_str());
+}
+
+bool BrowserCapturePage() {
+    if (!g_sh.wv) { PageToast(L"浏览器还没起来喵"); return false; }
+    std::wstring dir = BrowserShotDir();
+    CreateDirectoryW(dir.c_str(), nullptr);
+    if (dir.empty()) { PageToast(L"截图失败：找不到能写的目录"); return false; }
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t ts[64];
+    // 注意：MinGW 下 %s 是窄字符指针，这里只用数字格式，避免宽的路径被截断
+    swprintf(ts, 64, L"%04d%02d%02d_%02d%02d%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::wstring name = dir + L"\\shot_" + ts + L".png";
+    IStream* s = nullptr;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &s)) || !s) { PageToast(L"截图失败：建流失败"); return false; }
+    CapHandler* cb = new CapHandler();
+    cb->st = s;
+    cb->path = name;
+    HRESULT hr = g_sh.wv->CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, s, cb);
+    cb->Release();
+    Blog("capture called hr=0x%08x path=%s", (unsigned)hr, W2A(name).c_str());
+    if (FAILED(hr)) { s->Release(); PageToast(L"截图失败：内核拒绝（先让页面加载完）"); return false; }
+    return true;
+}
+
+
+static LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+        case WM_APP + 102: {         // AI 回复回到 UI 线程再注入浮窗
+            if (g_aiThread.joinable()) g_aiThread.join();
+            g_aiBusy = false;
+            std::wstring out = g_aiOut;
+            if (out.empty()) out = std::wstring(L"AI 没回复：") + (g_aiErr.empty() ? L"没拿到内容" : g_aiErr);
+            std::wstring js = L"window.__djAiReply(" + JsQuote(out) + L");";
+            if (g_sh.wv) g_sh.wv->ExecuteScript(js.c_str(), nullptr);
+            return 0;
+        }
+        case WM_APP + 101: {         // 翻译结果回到 UI 线程再注入页面
+            if (g_trThread.joinable()) g_trThread.join();
+            g_trBusy = false;
+            std::wstring out = g_trOut;
+            if (out.empty()) {
+                if (g_sh.wv) g_sh.wv->ExecuteScript(L"window.__djtBusy=0;", nullptr);
+                PageToast(std::wstring(L"翻译失败：") + (g_trErr.empty() ? L"没拿到回复" : g_trErr));
+                return 0;
+            }
+            // 按单独的 “|||” 行切段
+            std::vector<std::wstring> parts;
+            size_t pos = 0;
+            while (true) {
+                size_t q = out.find(L"|||", pos);
+                if (q == std::wstring::npos) { parts.push_back(out.substr(pos)); break; }
+                parts.push_back(out.substr(pos, q - pos));
+                pos = q + 3;
+            }
+            std::wstring js = L"window.__djtApply([";
+            bool first = true;
+            for (auto& s : parts) {
+                std::wstring t = Trim(s);
+                // 去掉模型可能加的行号 “12. ”
+                size_t i = 0;
+                while (i < t.size() && iswdigit(t[i])) ++i;
+                if (i > 0 && i < t.size() && (t[i] == L'.' || t[i] == L'、')) {
+                    size_t j = i + 1;
+                    while (j < t.size() && t[j] == L' ') ++j;
+                    t = t.substr(j);
+                }
+                if (t.empty()) continue;
+                if (!first) js += L",";
+                js += JsQuote(t);
+                first = false;
+            }
+            js += L"]);";
+            if (g_sh.wv) g_sh.wv->ExecuteScript(js.c_str(), nullptr);
+            PageToast(L"已翻译本页（代码块保持原文）");
+            Blog("translate applied parts=%d", (int)parts.size());
+            return 0;
+        }
+        case WM_APP + 103: {         // 内核证书被拒：改由大橘全屏警告页接管（不在微软原生页上停留）
+            CertShowPendingWarn();
+            return 0;
+        }
+        case WM_SIZE:
+            UpdateBounds();
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;      // 交给 WM_PAINT / WebView2，避免闪白
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(h, &ps);
+            RECT rc; GetClientRect(h, &rc);
+            if (!g_sh.ready) {
+                // 底色与大橘面板兜底暖白一致（RGB 253,250,247），避免冷死白；
+                // 提示色对齐本体：失败用强调橙 #EB783C，启动中用中灰。
+                // 启动期 WM_PAINT 会被反复触发，画刷/字体只建一次（原来每帧 CreateFont + CreateSolidBrush 再删，纯 GDI churn）
+                static HBRUSH s_bgBrush = nullptr;
+                static HFONT  s_loadFont = nullptr;
+                static HFONT  s_failFont = nullptr;
+                if (!s_bgBrush) s_bgBrush = CreateSolidBrush(RGB(253, 250, 247));
+                if (!s_loadFont) s_loadFont = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                        DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+                if (!s_failFont) s_failFont = CreateFontW(-15, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
+                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                        DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+                FillRect(dc, &rc, s_bgBrush);
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, g_sh.failed ? RGB(235, 120, 60) : RGB(140, 140, 140));
+                HGDIOBJ old = SelectObject(dc, g_sh.failed ? s_failFont : s_loadFont);
+                const wchar_t* t = L"正在启动大橘浏览器…";
+                std::wstring failLine;   // 失败按原因分型：缺文件 / 数据目录不可写 / 套间冲突 / 其它
+                if (g_sh.failed) {
+                    failLine = g_sh.err.empty() ? L"浏览器内核没起来 · 点一下重试" : g_sh.err;
+                    t = failLine.c_str();
+                }
+                DrawTextW(dc, t, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(dc, old);
+            }
+            EndPaint(h, &ps);
+            return 0;
+        }
+        case WM_LBUTTONUP:
+            if (g_sh.failed && !g_sh.ready) {       // 点击重试
+                // 先摘掉可能残留的失效控制器 / 网页引用，避免在已退出内核上再次创建
+                if (g_sh.wv) { g_sh.wv->Release(); g_sh.wv = nullptr; }
+                if (g_sh.ctl) { g_sh.ctl->Close(); g_sh.ctl->Release(); g_sh.ctl = nullptr; }
+                g_sh.failed = false;
+                g_sh.ctlPending = false;
+                g_sh.lastNavUrl.clear();
+                InvalidateRect(h, nullptr, TRUE);
+                EnsureEnvironment();
+                if (g_sh.env) StartBrowser();
+                if (!g_sh.timer) g_sh.timer = SetTimer(h, 1, 20000, nullptr);
+            }
+            return 0;
+        case WM_TIMER:
+            if (w == 1 && !g_sh.ready) {
+                // 环境已建 / 控制器创建中 = 内核在推进，继续等，绝不中途翻失败弹提示。
+                // 只有环境和控制器都没起来，才由看门狗兜底标 failed。
+                if (g_sh.env || g_sh.ctlPending) return 0;
+                if (!g_sh.failed) Blog("watchdog: still not ready");
+                g_sh.failed = true;
+                InvalidateRect(h, nullptr, TRUE);
+            }
+            return 0;
+        case WM_DESTROY:
+            return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void RegisterHostClass() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    WNDCLASSEXW wc{ sizeof(wc) };
+    wc.lpfnWndProc = HostProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"DajuBrowserHost";
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    static HBRUSH s_hostBg = nullptr;
+    if (!s_hostBg) s_hostBg = CreateSolidBrush(RGB(253, 250, 247));   // 只建一次，类注册反复调用也不泄漏
+    wc.hbrBackground = s_hostBg;  // 导航间隙不透明兜底，不透桌面
+    wc.style = CS_DBLCLKS;
+    RegisterClassExW(&wc);
+}
+
+// ---------------------------------------------------------------- 对外接口
+HWND CreateBrowserSheet(HWND parent, RECT contentRect) {
+    if (!parent || !IsWindow(parent)) return nullptr;
+    if (g_sh.host && IsWindow(g_sh.host)) DestroyBrowserSheet();
+    RegisterHostClass();
+
+    // 任务栏显隐由本体 main.cpp 统一决定（APPWINDOW / TOOLWINDOW），这里不再强制改写父窗扩展样式。
+
+    int w = contentRect.right - contentRect.left;
+    int hgt = contentRect.bottom - contentRect.top;
+    if (w < 1) w = 1;
+    if (hgt < 1) hgt = 1;
+
+    HWND host = CreateWindowExW(0, L"DajuBrowserHost", L"",
+                                WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                                contentRect.left, contentRect.top, w, hgt,
+                                parent, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!host) { Blog("create host failed"); return nullptr; }
+
+    g_sh.host = host;
+    g_sh.parent = parent;
+    g_sh.ready = false;
+    g_sh.failed = false;
+    g_sh.ctlPending = false;
+    g_sh.title = L"大橘浏览器";
+    g_sh.timer = SetTimer(host, 1, 20000, nullptr);   // 20 秒看门狗，绝不无限白屏
+
+    EnsureEnvironment();
+    if (g_sh.env) StartBrowser();
+    Blog("sheet created %dx%d", w, hgt);
+    return host;
+}
+
+void DestroyBrowserSheet() {
+    if (g_sh.timer && g_sh.host) { KillTimer(g_sh.host, 1); g_sh.timer = 0; }
+    if (g_sh.wv) {
+        g_sh.wv->Release();
+        g_sh.wv = nullptr;
+    }
+    if (g_sh.ctl) {
+        g_sh.ctl->put_IsVisible(FALSE);   // 先隐藏，销毁瞬间不再往窗口上贴帧
+        g_sh.ctl->Close();
+        g_sh.ctl->Release();
+        g_sh.ctl = nullptr;
+    }
+    // 环境保持常驻、这里不释放：WebView2 的 env->Release() 会在 UI 线程上等内核收尾，
+    // 实测点关闭钮时能把消息循环卡住数秒，Windows 直接弹“Microsoft Windows 结束程序”窗口。
+    // 常驻环境同时也让下次开面板秒起（不再是 createEnv 63 次那种反复重建）。
+    if (g_sh.host) {
+        HWND h = g_sh.host;
+        g_sh.host = nullptr;
+        DestroyWindow(h);
+    }
+    g_sh.parent = nullptr;
+    g_sh.ready = false;
+    g_sh.failed = false;
+    g_sh.ctlPending = false;
+    g_sh.loading = false;
+    g_sh.url.clear();
+    g_sh.lastInput.clear();
+    g_sh.fallback.clear();
+    g_sh.lastNavUrl.clear();
+    g_sh.lastNavTick = 0;
+    Blog("sheet destroyed");
+}
+
+bool BrowserSheetAlive() { return g_sh.host && IsWindow(g_sh.host); }
+
+void BrowserLayout(RECT contentRect) {
+    if (!g_sh.host) return;
+    SetWindowPos(g_sh.host, nullptr, contentRect.left, contentRect.top,
+                  contentRect.right - contentRect.left, contentRect.bottom - contentRect.top,
+                  SWP_NOZORDER | SWP_NOACTIVATE);
+    UpdateBounds();
+}
+bool BrowserSheetReady() { return g_sh.ready; }
+bool BrowserIsLoading() { return g_sh.loading; }
+void BrowserSetKeyHook(BrKeyFn fn, void* ctx) { g_keyFn = fn; g_keyCtx = ctx; }
+
+// 页内查找：在页面 DOM 里插一个浮层（不导航、不动页面状态），回车/下一个用 window.find 跳
+const wchar_t* kFindJs =
+    L"(function(){var o=document.getElementById('__djf');if(o)o.remove();"
+    L"var b=document.createElement('div');b.id='__djf';"
+    L"b.style.cssText='position:fixed;top:10px;right:14px;z-index:2147483647;background:#fffdf9;"
+    L"border:1px solid #D9B79A;border-radius:12px;padding:6px 8px;box-shadow:0 6px 18px rgba(90,60,30,.18);"
+    L"font:13px \"Microsoft YaHei UI\",sans-serif;display:flex;gap:6px;align-items:center';"
+    L"b.innerHTML='<input id=\"__djfq\" placeholder=\"页内查找\" style=\"width:180px;border:1px solid #E3CCB6;"
+    L"border-radius:9px;padding:4px 9px;outline:0\"><button id=\"__djfn\" style=\"border:0;background:#F4E3D3;"
+    L"border-radius:9px;padding:5px 10px;cursor:pointer\">下一个</button><button id=\"__djfx\" style=\"border:0;"
+    L"background:#F4E3D3;border-radius:9px;padding:5px 9px;cursor:pointer\">×</button>';"
+    L"document.body.appendChild(b);var q=document.getElementById('__djfq');q.focus();"
+    L"function nx(){if(q.value)window.find(q.value,false,false,true,false,false,false);}"
+    L"q.onkeydown=function(e){if(e.key==='Enter'){e.preventDefault();nx();}else if(e.key==='Escape'){b.remove();}};"
+    L"document.getElementById('__djfn').onclick=nx;"
+    L"document.getElementById('__djfx').onclick=function(){b.remove();};})();";
+
+bool BrowserFindStart() {
+    if (!g_sh.wv || !g_sh.ready) return false;
+    g_sh.wv->ExecuteScript(kFindJs, nullptr);
+    return true;
+}
+
+// ---------------------------------------------------------------- 页面翻译
+// 走本体同一套 ai_engine（DeepSeek / 任意 OpenAI 兼容端点），不另接一家。
+// 采集时跳过 code/pre/script/style 等节点，所以代码块、命令、变量名原样保留。
+static const wchar_t* kTransJs = L"(function(){try{"
+    L"window.__djtApply=function(list){try{for(var i=0;i<list.length&&i<(window.__djtNodes||[]).length;i++){"
+    L"window.__djtNodes[i].nodeValue=list[i];}window.__djtBusy=0;}catch(e){window.__djtBusy=0;}};"
+    L"if(window.__djtBusy)return;"
+    L"var skip=/^(SCRIPT|STYLE|CODE|PRE|TEXTAREA|INPUT|KBD|SAMP|VAR|SVG|CANVAS)$/;"
+    L"var nodes=[];var w=document.createTreeWalker(document.body||document.documentElement,4,null);var n;"
+    L"while((n=w.nextNode())){var t=n.nodeValue;if(!t)continue;var p=n.parentNode;if(!p||skip.test(p.nodeName))continue;"
+    L"var s=t.replace(/\\s+/g,' ').trim();if(s.length<2)continue;if(!/[A-Za-z\\u4e00-\\u9fa5]/.test(s))continue;"
+    L"nodes.push(n);if(nodes.length>=60)break;}"
+    L"var all=nodes.map(function(x){return x.nodeValue}).join(' ');"
+    L"var lat=(all.match(/[A-Za-z]/g)||[]).length,han=(all.match(/[\\u4e00-\\u9fa5]/g)||[]).length;"
+    L"if(!window.__djForce&&!(lat>150&&han<(lat*0.1+5)))return;"
+    L"if(!nodes.length)return;window.__djtNodes=nodes;window.__djtBusy=1;"
+    L"var arr=nodes.map(function(x){return x.nodeValue.replace(/\\s+/g,' ').trim();});"
+    L"chrome.webview.postMessage('trans:collect:'+arr.join('\\u0001'));"
+    L"}catch(e){window.__djtBusy=0;}})();";
+
+static std::wstring JsQuote(const std::wstring& s) {
+    std::wstring o = L"\"";
+    for (wchar_t c : s) {
+        if (c == L'\\' ) o += L"\\\\";
+        else if (c == L'"') o += L"\\\"";
+        else if (c == L'\n') o += L"\\n";
+        else if (c == L'\r') continue;
+        else o += c;
+    }
+    o += L"\"";
+    return o;
+}
+
+static void StartAiAsk(const std::wstring& q) {
+    if (g_aiBusy) { PageToast(L"大橘还在想上一句喵"); return; }
+    AiCfgLoad();
+    AiConfig cfg = AiLoadConfig();          // 继承本体的云端/本地开关与默认值
+    const AiProf* pr = (g_aiActive >= 0 && g_aiActive < (int)g_aiProf.size()) ? &g_aiProf[g_aiActive] : nullptr;
+    if (pr) {                               // 选中的接口优先：一律按 OpenAI 兼容的云端接口发
+        cfg.engine = 0;
+        if (!pr->url.empty()) cfg.baseUrl = pr->url;
+        if (!pr->key.empty()) cfg.apiKey = pr->key;
+        if (!pr->model.empty()) cfg.model = pr->model;
+    }
+    if (cfg.engine == 0 && cfg.apiKey.empty()) { PageToast(L"AI 还没配 Key：去「…」→ AI 设置里填喵"); return; }
+    g_aiBusy = true;
+    g_aiOut.clear(); g_aiErr.clear();
+    if (g_aiThread.joinable()) g_aiThread.join();
+    g_aiThread = std::thread([q, cfg]() {
+        std::wstring err;
+        g_aiOut = AiChat(cfg,
+            L"你是「大橘浏览器」的内置助手。回答用中文，简洁分点，涉及操作给具体步骤；不确定就直说不确定。",
+            q, err);
+        g_aiErr = err;
+        if (g_trHost) PostMessageW(g_trHost, WM_APP + 102, 0, 0);
+    });
+}
+
+// 页面内 AI 浮窗（注入一次即可，重复点只是聚焦）
+static const wchar_t* kAiJs = LR"JS(
+(function(){
+  if (window.__djAiBox) { window.__djAiBox.style.display='block'; return; }
+  var d=document.createElement('div'); d.id='djAiBox'; window.__djAiBox=d;
+  d.style.cssText='position:fixed;left:18px;bottom:18px;width:340px;background:#fffdfa;border:1px solid #e8c9a8;border-radius:14px;box-shadow:0 8px 28px rgba(90,60,30,.22);font:13px "Microsoft YaHei UI","Microsoft YaHei",sans-serif;z-index:2147483000;overflow:hidden;color:#2d2318';
+  d.innerHTML='<div style="padding:8px 10px;background:#fff3e6;font-weight:600">大橘 AI'+
+    '<span id="djAiX" style="float:right;cursor:pointer;color:#b08968">✕</span></div>'+
+    '<div id="djAiOut" style="max-height:220px;overflow:auto;padding:8px 10px;white-space:pre-wrap;line-height:1.5;color:#4a3a2a">问点什么吧～</div>'+
+    '<div style="display:flex;gap:6px;padding:8px 10px;border-top:1px solid #f0e2d2">'+
+    '<textarea id="djAiIn" rows="2" placeholder="输入问题，Ctrl+Enter 发送" style="flex:1;resize:none;border:1px solid #e3d3c1;border-radius:8px;padding:6px;font:13px inherit;outline:none"></textarea>'+
+    '<button id="djAiGo" style="border:0;border-radius:8px;background:#eb783c;color:#fff;padding:0 12px;cursor:pointer">发送</button></div>';
+  document.documentElement.appendChild(d);
+  window.__djAiReply=function(t){
+    var o=document.getElementById('djAiOut');
+    o.textContent=t; o.scrollTop=0;
+    var b=document.getElementById('djAiGo'); if(b){b.disabled=false;b.textContent='发送';}
+  };
+  document.getElementById('djAiX').onclick=function(){ d.style.display='none'; };
+  function send(){
+    var v=document.getElementById('djAiIn'); var t=(v.value||'').trim(); if(!t) return;
+    var o=document.getElementById('djAiOut'); o.textContent='大橘想想…';
+    var b=document.getElementById('djAiGo'); if(b){b.disabled=true;b.textContent='…';}
+    chrome.webview.postMessage('ai:ask:'+t);
+  }
+  document.getElementById('djAiGo').onclick=send;
+  document.getElementById('djAiIn').addEventListener('keydown',function(e){
+    if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){ e.preventDefault(); send(); }
+  });
+})();
+)JS";
+
+void BrowserAiPanel() {
+    if (!g_sh.wv) return;
+    g_sh.wv->ExecuteScript(kAiJs, nullptr);
+}
+
+static void StartTranslate(const std::wstring& payload) {
+    if (g_trBusy.exchange(true)) return;                 // 同类请求正在进行
+    AiConfig cfg = AiLoadConfig();
+    if (cfg.engine == 0 && cfg.apiKey.empty()) {         // 云端必须有 key；本地引擎不用
+        g_trBusy = false;
+        PageToast(L"翻译要先在设置里填 DeepSeek API Key 喵");
+        return;
+    }
+    std::vector<std::wstring> lines = SplitW(payload, (wchar_t)1);
+    if (lines.empty()) { g_trBusy = false; return; }
+    g_trOut.clear(); g_trErr.clear();
+    g_trHost = g_sh.host;
+    if (g_trThread.joinable()) g_trThread.join();
+    g_trThread = std::thread([lines, cfg]() {
+        std::wstring sys = L"你是网页翻译器。输入是若干段网页文本，每段一行。请逐段翻译成简体中文："
+                           L"只输出译文，段与段之间用单独一行 ||| 分隔，段数与输入严格一致，不要解释、不要编号；"
+                           L"代码、命令、变量名、URL、专有名词保持原文不变。";
+        std::wstring user;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (i) user += L"\n";
+            user += lines[i];
+        }
+        std::wstring err;
+        g_trOut = AiChat(cfg, sys, user, err);
+        g_trErr = err;
+        if (g_trHost) PostMessageW(g_trHost, WM_APP + 101, 0, 0);
+    });
+}
+
+bool BrowserTranslatePage() {
+    if (!g_sh.wv || !g_sh.ready) return false;
+    g_sh.wv->ExecuteScript(L"window.__djForce=1;", nullptr);
+    g_sh.wv->ExecuteScript(kTransJs, nullptr);
+    return true;
+}
+
+// 英文页自动翻译：调用同一段采集脚本，force=0 时只有“拉丁字母多、汉字几乎没有”才动手
+static void AutoTranslateIfEnglish() {
+    if (!g_sh.wv || !g_sh.ready) return;
+    AiConfig cfg = AiLoadConfig();
+    if (cfg.engine == 0 && cfg.apiKey.empty()) return;
+    g_sh.wv->ExecuteScript(L"window.__djForce=0;", nullptr);
+    g_sh.wv->ExecuteScript(kTransJs, nullptr);
+}
+
+bool BrowserNavigate(const wchar_t* url) {
+    Blog("BrowserNavigate host=%p wv=%p url=%s", (void*)g_sh.host, (void*)g_sh.wv,
+         url && url[0] ? W2A(url).c_str() : "(empty)");
+    if (!g_sh.host) return false;
+    if (!url || !url[0]) { GoHome(); return true; }
+    NavToUrl(url);
+    return true;
+}
+
+bool BrowserSearch(const wchar_t* query) {
+    if (!g_sh.host) return false;
+    if (!query || !query[0]) { GoHome(); return true; }
+    NavToSearch(query);
+    return true;
+}
+
+// 网址框专用入口：只认网址。ResolveUrlInput 返回空串＝这串字不像地址（单词/中文/带空格），
+// 此时明确返回 false，让外壳提示用户去右侧搜索框，而不是像 BrowserNavigate 那样兜底成搜索。
+bool BrowserGotoUrlOnly(const wchar_t* input) {
+    if (!g_sh.host) return true;
+    std::wstring in = Trim(input ? input : L"");
+    if (in.empty()) { GoHome(); return true; }
+    std::wstring fb;
+    std::wstring u = ResolveUrlInput(in, &fb);
+    if (u.empty()) return false;
+    NavToUrl(in);
+    return true;
+}
+
+// 搜索框专用入口：不解析成网址，直接走默认引擎
+bool BrowserSearchKeyword(const wchar_t* kw) {
+    if (!g_sh.host) return false;
+    std::wstring q = Trim(kw ? kw : L"");
+    if (q.empty()) return false;
+    NavToSearch(q);
+    return true;
+}
+
+void BrowserOpenSettings() {
+    if (!g_sh.wv) return;
+    g_sh.lastInput.clear();
+    g_curKind = L"settings";
+    NavBuiltin(SettingsHtml());
+}
+
+void BrowserShowBuiltin(const wchar_t* kind) {
+    if (!g_sh.wv || !kind || !kind[0]) return;
+    DWORD t0 = GetTickCount();
+    std::wstring k = kind;
+    g_sh.lastInput.clear();
+    g_sh.fallback.clear();
+    g_sh.triedFallback = false;
+    g_sh.url = k;
+    g_sh.title = k;
+    Blog("builtin page: %s", W2A(k).c_str());
+    g_curKind = k;
+    NavBuiltin(BuiltinHtml(k));
+    Blog("builtin %s built in %lu ms", W2A(k).c_str(), (unsigned long)(GetTickCount() - t0));
+}
+
+// 外壳面板快捷键入口（内核加速器仅在网页拥有焦点时触发，外壳层补一层兜底）
+void BrowserGoBack()    { if (g_sh.wv) g_sh.wv->GoBack(); }
+void BrowserGoForward()  { if (g_sh.wv) g_sh.wv->GoForward(); }
+void BrowserReload() {
+    // 内置页（首页/设置/收藏/下载/历史/工作区）不能用内核 Reload：
+    // NavigateToString 的文档重载后会变空白，表现为“点刷新变成一页新的空白/首页”。
+    // 这里按当前页种类重新渲染，页面内容原样保留。
+    if (g_curKind == L"shots") { BrowserShowShots(); return; }
+    if (g_curKind == L"home") { GoHome(); return; }
+    if (g_curKind == L"settings") { BrowserOpenSettings(); return; }
+    if (!g_curKind.empty()) { BrowserShowBuiltin(g_curKind.c_str()); return; }
+    if (!g_sh.wv) return;
+    std::wstring u = g_sh.url;
+    if (u.find(L"://") == std::wstring::npos) {          // about:blank 之类：按上次输入重导航
+        if (!g_sh.lastInput.empty()) NavToUrl(g_sh.lastInput);
+        else GoHome();
+        return;
+    }
+    Blog("reload %s", W2A(u).c_str());
+    g_sh.wv->Reload();
+}
+void BrowserGoHome()    { GoHome(); }
+
+bool BrowserCanGoBack() {
+    BOOL b = FALSE;
+    if (g_sh.wv && SUCCEEDED(g_sh.wv->get_CanGoBack(&b))) return b != FALSE;
+    return false;
+}
+bool BrowserCanGoForward() {
+    BOOL b = FALSE;
+    if (g_sh.wv && SUCCEEDED(g_sh.wv->get_CanGoForward(&b))) return b != FALSE;
+    return false;
+}
+
+bool BrowserAddFavoriteCurrent() {
+    if (g_curPageUrl.find(L"://") == std::wstring::npos) return false;
+    for (const auto& f : g_cfg.favs) if (f.url == g_curPageUrl) return false;   // 已在收藏夹
+    std::wstring name = g_curPageTitle.empty() ? ShortHost(g_curPageUrl) : g_curPageTitle;
+    g_cfg.favs.push_back({ name, g_curPageUrl });
+    SaveConfig();
+    PageToast(L"已收藏：" + name);
+    Blog("fav added %s", W2A(g_curPageUrl).c_str());
+    return true;
+}
+
+// 一键导入：从 Edge / Chrome 的 Bookmarks 文件里抓 url+name，合并进大橘收藏夹（去重）
+static bool ImportFromBookmarksFile(const std::wstring& path, int& addedOut) {
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return false;
+    std::string raw;
+    char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) raw.append(buf, n);
+    fclose(f);
+    if (raw.empty()) return false;
+    std::wstring w;
+    w.resize(raw.size() * 2);
+    int wn = MultiByteToWideChar(CP_UTF8, 0, raw.c_str(), (int)raw.size(), (w.data()), (int)w.size());
+    if (wn <= 0) return false;
+    w.resize(wn);
+
+    auto unesc = [](std::wstring s) {
+        std::wstring o;
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == L'\\' && i + 1 < s.size()) { o += s[i + 1]; ++i; }
+            else o += s[i];
+        }
+        return o;
+    };
+    size_t pos = 0;
+    while ((pos = w.find(L"\"url\": \"", pos)) != std::wstring::npos) {
+        size_t u0 = pos + 8;
+        size_t u1 = w.find(L'"', u0);
+        if (u1 == std::wstring::npos) break;
+        std::wstring url = unesc(w.substr(u0, u1 - u0));
+        // 往前找最近的 "name":
+        size_t np = w.rfind(L"\"name\": \"", pos);
+        std::wstring name;
+        if (np != std::wstring::npos) {
+            size_t n0 = np + 9, n1 = w.find(L'"', n0);
+            if (n1 != std::wstring::npos) name = unesc(w.substr(n0, n1 - n0));
+        }
+        if (url.find(L"http") == 0) {
+            if (name.empty()) name = ShortHost(url);
+            bool dup = false;
+            for (const auto& fv : g_cfg.favs) if (fv.url == url) { dup = true; break; }
+            if (!dup) { g_cfg.favs.push_back({ name, url }); ++addedOut; }
+        }
+        pos = u1;
+    }
+    return true;
+}
+
+bool BrowserFavImport() {
+    std::wstring local;
+    wchar_t* la = _wgetenv(L"LOCALAPPDATA");
+    if (la) local = la;
+    int added = 0;
+    std::wstring paths[2] = {
+        local + L"\\Microsoft\\Edge\\User Data\\Default\\Bookmarks",
+        local + L"\\Google\\Chrome\\User Data\\Default\\Bookmarks"
+    };
+    bool any = false;
+    for (int i = 0; i < 2; ++i) if (ImportFromBookmarksFile(paths[i], added)) any = true;
+    if (!any) { PageToast(L"没找到 Edge / Chrome 的书签文件，导入不了喵"); return false; }
+    SaveConfig();
+    PageToast(added > 0 ? (L"已导入 " + std::to_wstring(added) + L" 条书签") : L"没有新书签可导入");
+    Blog("fav import added=%d", added);
+    return true;
+}
+
+// ================= 密码保险箱（主密码 + 加盐 SHA-256 校验 + 条目密钥加密）=================
+static const unsigned int K256[64] = {
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2 };
+
+static inline unsigned int RR(unsigned int x, int n) { return (x >> n) | (x << (32 - n)); }
+
+static void Sha256(const unsigned char* data, size_t len, unsigned char out[32]) {
+    unsigned int h[8] = { 0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19 };
+    std::vector<unsigned char> msg(data, data + len);
+    size_t bits = len * 8;
+    msg.push_back(0x80);
+    while (msg.size() % 64 != 56) msg.push_back(0);
+    for (int i = 7; i >= 0; --i) msg.push_back((unsigned char)((bits >> (i * 8)) & 0xFF));
+    for (size_t off = 0; off < msg.size(); off += 64) {
+        unsigned int w[64];
+        for (int i = 0; i < 16; ++i)
+            w[i] = (msg[off + i * 4] << 24) | (msg[off + i * 4 + 1] << 16) | (msg[off + i * 4 + 2] << 8) | msg[off + i * 4 + 3];
+        for (int i = 16; i < 64; ++i) {
+            unsigned int s0 = RR(w[i - 15], 7) ^ RR(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            unsigned int s1 = RR(w[i - 2], 17) ^ RR(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        unsigned int a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], gg = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            unsigned int S1 = RR(e, 6) ^ RR(e, 11) ^ RR(e, 25);
+            unsigned int ch = (e & f) ^ (~e & gg);
+            unsigned int t1 = hh + S1 + ch + K256[i] + w[i];
+            unsigned int S0 = RR(a, 2) ^ RR(a, 13) ^ RR(a, 22);
+            unsigned int mj = (a & b) ^ (a & c) ^ (b & c);
+            unsigned int t2 = S0 + mj;
+            hh = gg; gg = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += gg; h[7] += hh;
+    }
+    for (int i = 0; i < 8; ++i) { out[i * 4] = (unsigned char)(h[i] >> 24); out[i * 4 + 1] = (unsigned char)(h[i] >> 16); out[i * 4 + 2] = (unsigned char)(h[i] >> 8); out[i * 4 + 3] = (unsigned char)h[i]; }
+}
+
+static std::wstring HexOf(const unsigned char* d, int n) {
+    std::wstring s; wchar_t b[8];
+    for (int i = 0; i < n; ++i) { swprintf(b, 8, L"%02x", d[i]); s += b; }
+    return s;
+}
+static std::wstring Sha256Hex(const std::wstring& s) {
+    unsigned char out[32];
+    Sha256((const unsigned char*)s.c_str(), s.size() * sizeof(wchar_t), out);
+    return HexOf(out, 32);
+}
+
+// 密钥流加密：key = SHA256(主密码)，第 i 段用 SHA256(key||i) 异或，返回 hex（便于存文本）
+static std::wstring CryptText(const std::wstring& plain, const std::wstring& keyHex, bool decrypt) {
+    if (keyHex.empty()) return L"";
+    unsigned char key[32];
+    for (int i = 0; i < 32; ++i) key[i] = (unsigned char)wcstoul(keyHex.substr(i * 2, 2).c_str(), nullptr, 16);
+    if (decrypt) {
+        std::wstring out;
+        size_t n = plain.size();
+        for (size_t i = 0; i < n; i += 3) {
+            std::wstring h = plain.substr(i, 3);
+            unsigned char iv[33]; memcpy(iv, key, 32); iv[32] = (unsigned char)(i / 3);
+            unsigned char k[32]; Sha256(iv, 33, k);
+            wchar_t ch = (wchar_t)(wcstoul(h.c_str(), nullptr, 16) ^ k[0]);
+            if (ch == 0) break;
+            out += ch;
+        }
+        return out;
+    }
+    std::wstring out;
+    for (size_t i = 0; i < plain.size(); ++i) {
+        unsigned char iv[33]; memcpy(iv, key, 32); iv[32] = (unsigned char)i;
+        unsigned char k[32]; Sha256(iv, 33, k);
+        wchar_t b[8]; swprintf(b, 8, L"%03x", (unsigned int)(plain[i] ^ k[0]));
+        out += b;
+    }
+    return out;
+}
+
+struct VaultEnt { std::wstring site, user, enc; };
+static std::vector<VaultEnt> g_vault;
+static std::wstring g_vaultMasterHex;   // 主密码哈希（只用于校验，不还原密码）
+static std::wstring g_vaultQ, g_vaultQaHex;
+static std::wstring g_vaultKey;         // 解锁后派生出的密钥（=主密码哈希，仅内存）
+static bool g_vaultUnlocked = false;
+
+static std::wstring VaultDir() {
+    wchar_t* la = _wgetenv(L"LOCALAPPDATA");
+    std::wstring d = std::wstring(la ? la : L"C:\\") + L"\\DajuPet";
+    CreateDirectoryW(d.c_str(), nullptr);
+    return d;
+}
+static std::wstring VaultPath() { return VaultDir() + L"\\vault.dat"; }
+
+// 关于“密码框被微软拼音灌中文”这件事：不要再用 ImmAssociateContext 这条路。
+// WebView2 内部是 Chromium，输入走 TSF 管线，IMM32 的 HIMC 对它没有约束力；宿主窗口线程的
+// GetFocus() 也只能拿到 Chrome_WidgetWin_1，不是网页里的 input。实测 ImmGetContext 恒为 0，
+// 那种“摘掉输入法成功了”的判断是假证据。真正有效的拦截写在网页层（kPwJs / 保险箱页脚本）。
+
+static void VaultSave() {
+    // 先写临时文件再原子替换：退出/断电被打断时，旧文件仍在，不会写坏
+    std::wstring tmp = VaultPath() + L".tmp";
+    FILE* f = _wfopen(tmp.c_str(), L"wb");
+    if (!f) return;
+    std::string head = "M|" + std::string(W2A(g_vaultMasterHex)) + "|" + std::string(W2A(g_vaultQ)) + "|" + std::string(W2A(g_vaultQaHex)) + "\n";
+    fwrite(head.data(), 1, head.size(), f);
+    for (auto& e : g_vault) {
+        std::string line = "E|" + std::string(W2A(e.site)) + "|" + std::string(W2A(e.user)) + "|" + std::string(W2A(e.enc)) + "\n";
+        fwrite(line.data(), 1, line.size(), f);
+    }
+    fflush(f);
+    fclose(f);
+    MoveFileExW(tmp.c_str(), VaultPath().c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+static void VaultLoad() {
+    g_vault.clear(); g_vaultMasterHex.clear(); g_vaultQ.clear(); g_vaultQaHex.clear();
+    FILE* f = _wfopen(VaultPath().c_str(), L"rb");
+    if (!f) return;
+    std::string raw; char buf[4096]; size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) raw.append(buf, n);
+    fclose(f);
+    std::wstring w; w.resize(raw.size() * 2 + 2);
+    int wn = MultiByteToWideChar(CP_UTF8, 0, raw.c_str(), (int)raw.size(), w.data(), (int)w.size());
+    if (wn <= 0) return;
+    w.resize(wn);
+    std::vector<std::wstring> lines = SplitW(w, L'\n');
+    for (auto& line : lines) {
+        auto p = SplitW(line, L'|');
+        if (p.size() < 2) continue;
+        if (p[0] == L"M" && p.size() >= 2) {
+            g_vaultMasterHex = p[1];
+            if (p.size() >= 3) g_vaultQ = p[2];
+            if (p.size() >= 4) g_vaultQaHex = p[3];
+        } else if (p[0] == L"E" && p.size() >= 4) {
+            g_vault.push_back({ p[1], p[2], p[3] });
+        }
+    }
+}
+
+bool BrowserVaultHasMaster() { if (g_vault.empty() && g_vaultMasterHex.empty()) VaultLoad(); return !g_vaultMasterHex.empty(); }
+bool BrowserVaultUnlocked() { return g_vaultUnlocked; }
+
+void BrowserVaultSetup(const std::wstring& pw, const std::wstring& q, const std::wstring& a) {
+    g_vaultMasterHex = Sha256Hex(L"daju::" + pw);     // 加固定盐
+    g_vaultKey = g_vaultMasterHex;
+    g_vaultQ = q;
+    g_vaultQaHex = a.empty() ? L"" : Sha256Hex(L"dajuqa::" + a);
+    g_vaultUnlocked = true;
+    VaultSave();
+    Blog("vault created");
+}
+bool BrowserVaultUnlock(const std::wstring& pw) {
+    if (g_vaultMasterHex.empty()) VaultLoad();
+    if (g_vaultMasterHex.empty()) return false;
+    g_vaultUnlocked = (Sha256Hex(L"daju::" + pw) == g_vaultMasterHex);
+    if (g_vaultUnlocked) g_vaultKey = g_vaultMasterHex;
+    return g_vaultUnlocked;
+}
+void BrowserVaultLock() { g_vaultUnlocked = false; g_vaultKey.clear(); }
+// 忘记密码这条路：密保答案对得上才放行重设；重设会换密钥，旧条目只能清掉
+static bool BrowserVaultQaMatch(const std::wstring& a) {
+    if (g_vaultMasterHex.empty()) VaultLoad();
+    if (g_vaultQaHex.empty() || a.empty()) return false;
+    return Sha256Hex(L"dajuqa::" + a) == g_vaultQaHex;
+}
+static bool BrowserVaultResetMaster(const std::wstring& newpw) {
+    if (newpw.size() < 6) return false;
+    if (g_vaultMasterHex.empty()) VaultLoad();
+    g_vaultMasterHex = Sha256Hex(L"daju::" + newpw);
+    g_vaultKey = g_vaultMasterHex;
+    g_vault.clear();          // 密钥变了，旧条目解不回来，按提示清空
+    g_vaultUnlocked = true;
+    VaultSave();
+    Blog("vault reset by qa entries=0");
+    return true;
+}
+void BrowserVaultAdd(const std::wstring& site, const std::wstring& user, const std::wstring& pass) {
+    if (!g_vaultUnlocked) return;
+    g_vault.push_back({ site, user, CryptText(pass, g_vaultKey, false) });
+    VaultSave();
+    PageToast(L"已保存一条密码");
+}
+void BrowserVaultDel(int idx) {
+    if (idx >= 0 && idx < (int)g_vault.size()) { g_vault.erase(g_vault.begin() + idx); VaultSave(); }
+}
+int BrowserVaultCount() { return (int)g_vault.size(); }
+std::wstring BrowserVaultSite(int i) { return i >= 0 && i < (int)g_vault.size() ? g_vault[i].site : L""; }
+std::wstring BrowserVaultUser(int i) { return i >= 0 && i < (int)g_vault.size() ? g_vault[i].user : L""; }
+std::wstring BrowserVaultPass(int i) {
+    if (i < 0 || i >= (int)g_vault.size() || !g_vaultUnlocked) return L"";
+    return CryptText(g_vault[i].enc, g_vaultKey, true);
+}
+
+// 从 "https://192.168.1.1:8765/path" 或 "192.168.1.1" 提取纯 hostname（去协议/路径/端口，小写）
+static std::wstring SiteHost(const std::wstring& s) {
+    std::wstring t = s;
+    size_t p = t.find(L"://");
+    if (p != std::wstring::npos) t = t.substr(p + 3);
+    p = t.find(L'/');
+    if (p != std::wstring::npos) t = t.substr(0, p);
+    p = t.find(L':');
+    if (p != std::wstring::npos) t = t.substr(0, p);
+    for (auto& c : t) if (c >= L'A' && c <= L'Z') c += 32;
+    return t;
+}
+static int FindVaultByHost(const std::wstring& host) {
+    if (host.empty()) return -1;
+    std::wstring h = host;
+    for (auto& c : h) if (c >= L'A' && c <= L'Z') c += 32;
+    for (int i = 0; i < (int)g_vault.size(); ++i)
+        if (SiteHost(g_vault[i].site) == h) return i;
+    return -1;
+}
+static void BrowserVaultEdit(int idx, const std::wstring& site, const std::wstring& user, const std::wstring& pass) {
+    if (idx < 0 || idx >= (int)g_vault.size() || !g_vaultUnlocked) return;
+    g_vault[idx].site = site;
+    g_vault[idx].user = user;
+    g_vault[idx].enc = CryptText(pass, g_vaultKey, false);
+    VaultSave();
+}
+
+// ---------------------------------------------------------------------------
+//  build26：改主密码 / 改密保问题
+//  两者都要"再验一遍旧主密码"，验不过一律拒改——否则谁拿到这台机子就能
+//  直接改掉主密码，保险箱等于没有锁。
+//  改主密码不动条目：用旧密钥解密、用新密钥重加密，一条都不丢；
+//  （旧实现只能走"密保回答 → 重设并清空条目"，那是最后手段，不是日常改密码。）
+// ---------------------------------------------------------------------------
+static bool VaultVerifyOld(const std::wstring& oldpw) {
+    if (g_vaultMasterHex.empty()) VaultLoad();
+    if (g_vaultMasterHex.empty() || oldpw.empty()) return false;
+    return Sha256Hex(L"daju::" + oldpw) == g_vaultMasterHex;
+}
+
+// 返回码：0 成功 / 1 旧密码不对 / 2 新密码太短 / 3 新旧相同 / 4 未解锁
+static int BrowserVaultChangeMaster(const std::wstring& oldpw, const std::wstring& newpw) {
+    if (g_vaultMasterHex.empty()) VaultLoad();
+    if (!VaultVerifyOld(oldpw)) return 1;
+    if (newpw.size() < 6) return 2;
+    if (newpw == oldpw) return 3;
+    std::wstring oldKey = g_vaultMasterHex;
+    std::wstring newKey = Sha256Hex(L"daju::" + newpw);
+    for (auto& e : g_vault) {
+        std::wstring plain = CryptText(e.enc, oldKey, true);
+        e.enc = CryptText(plain, newKey, false);
+    }
+    g_vaultMasterHex = newKey;
+    g_vaultKey = newKey;
+    g_vaultUnlocked = true;
+    VaultSave();
+    Blog("vault master changed, entries=%d", (int)g_vault.size());
+    return 0;
+}
+
+// 改密保：同样先用旧主密码复核；问题与答案必须成对给出
+static bool BrowserVaultChangeQa(const std::wstring& oldpw, const std::wstring& q, const std::wstring& a) {
+    if (g_vaultMasterHex.empty()) VaultLoad();
+    if (!VaultVerifyOld(oldpw)) return false;
+    if (q.empty() || a.empty()) return false;
+    g_vaultQ = q;
+    g_vaultQaHex = Sha256Hex(L"dajuqa::" + a);
+    VaultSave();
+    Blog("vault qa changed");
+    return true;
+}
+
+// 退出前固化：正常关掉大橘时把保险箱和浏览器配置都落一次盘（原子替换，不写坏旧文件）
+void BrowserFlushAll() {
+    // 只把内存里的真实状态写回：保险箱在锁态/没加载过时不碰磁盘（避免空状态把已有 vault.dat 覆盖掉）
+    if (!g_vaultMasterHex.empty() || !g_vault.empty()) {
+        VaultSave();
+        Blog("flush on exit vault=%d master=1", (int)g_vault.size());
+    } else {
+        Blog("flush on exit skip vault (locked/empty)");
+    }
+    SaveConfig();
+}
+
+// 打开密码页：未设主密码 → 设密码表单；未解锁 → 解锁表单；已解锁 → 列表 + 新增
+void BrowserShowPasswords() {
+    DWORD t0 = GetTickCount();
+    if (g_vaultMasterHex.empty()) VaultLoad();
+    std::wstring html;
+    std::wstring css = L"<style>body{font:14px 'Microsoft YaHei UI','Microsoft YaHei',sans-serif;background:#fffaf4;color:#2d2318;margin:0;padding:28px}"
+        L".card{max-width:760px;margin:0 auto;background:#fff;border:1px solid #f0dfcb;border-radius:16px;padding:20px}"
+        L"h2{font-size:18px;margin:0 0 14px}input,textarea{font:14px inherit;border:1px solid #e6d5c1;border-radius:9px;padding:9px 11px;width:100%;box-sizing:border-box;margin:6px 0;outline:none}"
+        L"button{font:14px inherit;border:0;border-radius:9px;background:#eb783c;color:#fff;padding:9px 16px;cursor:pointer}"
+        L".ghost{background:#f6eee4;color:#8a6a4f}.row{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px dashed #f0e2d2}"
+        L".row .t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.row .u{color:#8a7a6a;font-size:12px}"
+        L".hint{color:#a08a75;font-size:12px;margin:6px 0}</style>";
+    html = L"<!doctype html><meta charset='utf-8'>" + css + L"<div class='card'>";
+    if (g_vaultMasterHex.empty()) {
+        html += L"<h2>设置密码保险箱</h2><div class='hint'>大橘只保存主密码的 SHA-256 哈希用于校验；条目密码用主密码派生密钥加密存储，不是明文。</div>"
+                L"<input id='p' type='password' placeholder='主密码（至少 6 位）'>"
+                L"<input id='q' placeholder='密保问题（可不填）'>"
+                L"<input id='a' placeholder='密保答案（可不填）'>"
+                L"<button onclick='setup()'>创建保险箱</button>"
+                L"<script>function setup(){var p=document.getElementById('p').value,q=document.getElementById('q').value,a=document.getElementById('a').value;"
+                L"if(p.length<6){alert('主密码至少 6 位');return;}chrome.webview.postMessage('pw:setup:'+p+'|'+q+'|'+a);}</script>";
+    } else if (!g_vaultUnlocked && g_qaOk) {
+        html += L"<h2>重设主密码</h2><div class='hint'>密保问题验证通过。新主密码会换掉旧的加密密钥，<b>旧条目会被清空</b>（清空后按新密码重新录）。</div>"
+                L"<input id='np' type='password' placeholder='新主密码（至少 6 位）'>"
+                L"<button onclick='doReset()'>重设并解锁</button>"
+                L"<script>function doReset(){var p=document.getElementById('np').value;"
+                L"if(p.length<6){alert('主密码至少 6 位');return;}chrome.webview.postMessage('pw:reset:'+p);}</script>";
+    } else if (!g_vaultUnlocked) {
+        html += L"<h2>解锁密码保险箱</h2>";
+        if (!g_vaultQ.empty()) html += L"<div class='hint'>密保问题：" + g_vaultQ + L"</div>";
+        html += L"<input id='p' type='password' placeholder='输入主密码'>"
+                L"<button onclick='unlock()'>解锁</button>";
+        if (!g_vaultQaHex.empty())
+            html += L" <button class='ghost' onclick='showForgot()'>忘记密码</button>"
+                    L"<div id='fgt' style='display:none;margin-top:14px'>"
+                    L"<div class='hint'>答对密保问题就能重设主密码（重设会清空旧条目）</div>"
+                    L"<input id='fa' placeholder='密保答案'>"
+                    L"<button onclick='fgtNext()'>验证答案</button></div>";
+        else
+            html += L"<div class='hint'>建保险箱时没填密保问题，所以没有「忘记密码」这条路。</div>";
+        html += L"<script>function unlock(){var p=document.getElementById('p').value;chrome.webview.postMessage('pw:unlock:'+p);}"
+                L"document.getElementById('p').addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();unlock();}});"
+                L"function showForgot(){var f=document.getElementById('fgt');f.style.display='block';document.getElementById('fa').focus();}"
+                L"function fgtNext(){var a=document.getElementById('fa').value;chrome.webview.postMessage('pw:qa:'+a);}</script>";
+    } else {
+        html += L"<h2>密码保险箱（已解锁）</h2>";
+        for (int i = 0; i < (int)g_vault.size(); ++i) {
+            html += L"<div class='row' id='vr" + std::to_wstring(i) + L"'><div class='t'>" + g_vault[i].site + L"<div class='u'>" + g_vault[i].user + L"</div></div>"
+                    L"<button class='ghost' onclick=\"chrome.webview.postMessage('pw:open:" + std::to_wstring(i) + L"')\">打开并填充</button>"
+                    L"<button class='ghost' onclick=\"editVault(" + std::to_wstring(i) + L")\">修改</button>"
+                    L"<button class='ghost' onclick=\"chrome.webview.postMessage('pw:del:" + std::to_wstring(i) + L"')\">删除</button></div>";
+        }
+        if (g_vault.empty()) html += L"<div class='hint'>还没有条目，往下加一条。</div>";
+        html += L"<div style='margin-top:18px;padding-top:14px;border-top:1px dashed #f0e2d2'>"
+                L"<div class='hint' style='margin-bottom:6px'>账户安全（改之前都要再输一遍旧主密码）</div>"
+                L"<button class='ghost' onclick='chpwShow()'>改主密码</button> "
+                L"<button class='ghost' onclick='chqaShow()'>改密保问题</button>"
+                L"<div id='chpw' style='display:none;margin-top:10px'>"
+                L"<input id='op' type='password' placeholder='旧主密码'>"
+                L"<input id='npw' type='password' placeholder='新主密码（至少 6 位）'>"
+                L"<button onclick='chpwGo()'>确认修改</button></div>"
+                L"<div id='chqa' style='display:none;margin-top:10px'>"
+                L"<input id='oq' type='password' placeholder='旧主密码（复核）'>"
+                L"<input id='nq' placeholder='新密保问题'>"
+                L"<input id='na' placeholder='新密保答案'>"
+                L"<button onclick='chqaGo()'>确认修改</button></div>"
+                L"<div class='hint'>改主密码不会清空已保存的密码条目（旧密钥解密后立刻用新密钥重新加密）。</div></div>"
+                L"<script>"
+                L"function chpwShow(){document.getElementById('chpw').style.display='block';document.getElementById('op').focus();}"
+                L"function chqaShow(){document.getElementById('chqa').style.display='block';document.getElementById('oq').focus();}"
+                L"function chpwGo(){var o=document.getElementById('op').value,n=document.getElementById('npw').value;"
+                L"if(!o){alert('先填旧主密码');return;}if(n.length<6){alert('新主密码至少 6 位');return;}"
+                L"chrome.webview.postMessage('pw:chpw:'+o+'|'+n);}"
+                L"function chqaGo(){var o=document.getElementById('oq').value,q=document.getElementById('nq').value,a=document.getElementById('na').value;"
+                L"if(!o){alert('先填旧主密码');return;}if(!q||!a){alert('问题和答案都要填');return;}"
+                L"chrome.webview.postMessage('pw:chqa:'+o+'|'+q+'|'+a);}</script>";
+        html += L"<div style='margin-top:14px'><input id='s' placeholder='网址（如 https://example.com）'>"
+                L"<input id='u' placeholder='用户名'>"
+                L"<input id='w' type='password' placeholder='密码'>"
+                L"<button onclick='add()'>保存</button> "
+                L"<button class='ghost' onclick=\"chrome.webview.postMessage('pw:lock')\">锁定</button></div>"
+                L"<div class='hint'>保存后会记进保险箱；下次打开同一站点可从这里点“打开并填充”。</div>"
+                L"<script>function add(){var s=document.getElementById('s').value.trim(),u=document.getElementById('u').value,w=document.getElementById('w').value;"
+                L"if(!s||!w){alert('网址和密码必填');return;}chrome.webview.postMessage('pw:add:'+s+'|'+u+'|'+w);}</script>"
+                L"<script>window.__vault=[";
+        std::wstring vaultArr;
+        for (int i = 0; i < (int)g_vault.size(); ++i) {
+            if (i) vaultArr += L",";
+            vaultArr += L"[" + JsQuote(g_vault[i].site) + L"," + JsQuote(g_vault[i].user) + L"," + JsQuote(BrowserVaultPass(i)) + L"]";
+        }
+        html += vaultArr;
+        html += L"];</script><script>" + std::wstring(kVaultEditJs) + L"</script>";
+    }
+    html += L"</div>";
+    // 保险箱页：只有 type=password（主密码 / 新条目密码）强制英文，其余框不动。
+    // 宿主侧 IMM 对 Chromium 无效（见 kPwJs 注释），所以这里同样在网页层拦组字。
+    html += L"<script>(function(){"
+            L"function fw(s){var o='';for(var i=0;i<s.length;i++){var c=s.charCodeAt(i);"
+            L"if(c>=0xFF01&&c<=0xFF5E)o+=String.fromCharCode(c-0xFEE0);else if(c===0x3000)o+=' ';"
+            L"else if(c>=0x20&&c<=0x7E)o+=s.charAt(i);}return o;}"
+            L"function tip(msg){if(!document.body)return;var t=document.getElementById('__djTipBox');"
+            L"if(!t){t=document.createElement('div');t.id='__djTipBox';t.style.cssText='position:fixed;right:18px;bottom:18px;z-index:2147483647;background:#f08a2e;color:#fff;font-size:14px;line-height:1.6;padding:8px 14px;border-radius:12px;box-shadow:0 6px 18px rgba(0,0,0,.25);opacity:0;transition:opacity .25s;pointer-events:none;max-width:340px';document.body.appendChild(t);}"
+            L"t.textContent=msg;t.style.opacity='1';clearTimeout(window.__djTipT);window.__djTipT=setTimeout(function(){t.style.opacity='0';},2600);}"
+            L"function ins(el,s){try{el.setRangeText(s,el.selectionStart,el.selectionEnd,'end');el.dispatchEvent(new Event('input',{bubbles:true}));}catch(e){}}"
+            L"function clean(el){if(!/[^\\x20-\\x7E]/.test(el.value))return;var p=el.selectionStart;"
+            L"el.value=el.value.replace(/[^\\x20-\\x7E]/g,'');try{el.setSelectionRange(p,p);}catch(e){}}"
+            L"function guard(el){if(!el||el.__djA)return;el.__djA=1;"
+            L"try{el.setAttribute('inputmode','latin');el.setAttribute('autocapitalize','off');el.setAttribute('spellcheck','false');}catch(e){}"
+            L"el.addEventListener('keydown',function(e){"
+            L"if(e.ctrlKey||e.metaKey||e.altKey)return;"
+            L"if(e.key==='Process'||e.isComposing){e.preventDefault();tip('密码框只认英文字母、数字和符号喵（把输入法切到英文再打）');return;}"
+            L"if(e.key&&e.key.length===1&&!/[\\x20-\\x7E]/.test(e.key)){e.preventDefault();var fw1=fw(e.key);if(fw1)ins(el,fw1);else tip('密码框只认英文字母、数字和符号喵（把输入法切到英文再打）');return;}},true);"
+            L"el.addEventListener('beforeinput',function(e){"
+            L"if(e.isComposing||e.inputType==='insertCompositionText'){e.preventDefault();return;}"
+            L"if(e.data&&/[^\\x20-\\x7E]/.test(e.data))e.preventDefault();},true);"
+            L"el.addEventListener('compositionend',function(){clean(el);},true);"
+            L"el.addEventListener('input',function(){clean(el);},true);"
+            L"el.addEventListener('paste',function(e){var dt=e.clipboardData||window.clipboardData;"
+            L"var t=dt?(dt.getData('text')||''):'';if(!/[^\\x20-\\x7E]/.test(t))return;e.preventDefault();"
+            L"var s=fw(t),p=el.selectionStart,q=el.selectionEnd;"
+            L"el.value=el.value.slice(0,p)+s+el.value.slice(q);"
+            L"try{el.setSelectionRange(p+s.length,p+s.length);}catch(x){}"
+            L"el.dispatchEvent(new Event('input',{bubbles:true}));},true);}"
+            L"function scan(){document.querySelectorAll('input[type=password]').forEach(guard);}"
+            L"scan();try{new MutationObserver(scan).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}"
+            L"})();</script>";
+    if (g_sh.wv) g_sh.wv->NavigateToString(html.c_str());
+    Blog("pw page gen %lu ms entries=%d unlocked=%d", (unsigned long)(GetTickCount() - t0),
+         (int)g_vault.size(), (int)g_vaultUnlocked);
+}
+
+static void AutoFillIfPending() {
+    if (g_fillPass.empty() || !g_sh.wv) return;
+    std::wstring js =
+        L"(function(u,p){try{var list=document.querySelectorAll('input[type=password]');"
+        L"if(!list.length)return;var pw=list[0];"
+        L"var prev=null,n=pw;for(var i=0;i<6&&n;i++){n=n.previousElementSibling;"
+        L"if(n&&(n.tagName==='INPUT'||n.tagName==='TEXTAREA')){var t=(n.type||'').toLowerCase();"
+        L"if(t==='text'||t==='email'||t===''){prev=n;break;}}}"
+        L"if(prev&&u){prev.value=u;prev.dispatchEvent(new Event('input',{bubbles:true}));"
+        L"prev.dispatchEvent(new Event('change',{bubbles:true}));}"
+        L"pw.value=p;pw.dispatchEvent(new Event('input',{bubbles:true}));pw.dispatchEvent(new Event('change',{bubbles:true}));"
+        L"}catch(e){}})(" +
+        JsQuote(g_fillUser) + L"," + JsQuote(g_fillPass) + L");";
+    g_sh.wv->ExecuteScript(js.c_str(), nullptr);
+    g_fillUser.clear(); g_fillPass.clear();
+    g_justAutofilled = true;   // 紧接着的 djhost 上报是本次填充自身，跳过询问
+    PageToast(L"已尝试自动填充账号密码");
+}
+
+// 供大橘菜单的 AI 面板调用：把选中的那份接口盖上去，实现「同一套配置」
+bool BrowserAiProfileFill(AiConfig& cfg) {
+    AiCfgLoad();
+    if (g_aiActive < 0 || g_aiActive >= (int)g_aiProf.size()) return false;
+    const AiProf& pr = g_aiProf[g_aiActive];
+    cfg.engine = 0;                       // 一律按 OpenAI 兼容的云端接口发
+    if (!pr.url.empty()) cfg.baseUrl = pr.url;
+    if (!pr.key.empty()) cfg.apiKey = pr.key;
+    if (!pr.model.empty()) cfg.model = pr.model;
+    return !pr.key.empty();
+}
+
+// build26.6：本体 AI 面板要显示「现在用的是哪一份接口」
+static std::wstring g_aiLabelBuf;
+const wchar_t* BrowserAiActiveLabel() {
+    AiCfgLoad();
+    if (g_aiActive >= 0 && g_aiActive < (int)g_aiProf.size()) {
+        const AiProf& pr = g_aiProf[g_aiActive];
+        bool local = (pr.url.find(L"127.0.0.1") != std::wstring::npos ||
+                      pr.url.find(L"localhost") != std::wstring::npos);
+        g_aiLabelBuf = std::wstring(local ? L"本地" : L"云端") + L" · " + pr.name;
+        if (!pr.model.empty()) g_aiLabelBuf += L" / " + pr.model;
+        return g_aiLabelBuf.c_str();
+    }
+    return L"未配置接口";
+}
+bool BrowserAiIsCloud() {
+    AiCfgLoad();
+    if (g_aiActive < 0 || g_aiActive >= (int)g_aiProf.size()) return true;   // 没配 → 按云端处理（不跑本地探测）
+    const AiProf& pr = g_aiProf[g_aiActive];
+    return !(pr.url.find(L"127.0.0.1") != std::wstring::npos ||
+             pr.url.find(L"localhost") != std::wstring::npos);
+}
+
+// 自检专用：把密码监听脚本挂上，并直接调一次「要保存密码吗」卡片（用户不可见，只有 WM_APP+123 能触发）
+void BrowserPwPromptTest() {
+    if (!g_sh.wv) return;
+    g_sh.wv->ExecuteScript(kPwJs, nullptr);
+    g_sh.wv->ExecuteScript(L"window.__djPwAsk && window.__djPwAsk('demo.example','tester')", nullptr);
+    Blog("pw prompt selftest fired");
+}
+
+// ================= 浏览器 AI 的多份 API 配置（OpenAI 兼容，如 DeepSeek）=================
+static std::wstring AiCfgPath() { return VaultDir() + L"\\ai2.ini"; }
+
+static void AiCfgLoad() {
+    if (!g_aiProf.empty()) return;
+    FILE* f = _wfopen(AiCfgPath().c_str(), L"rb");
+    if (f) {
+        std::string raw; char buf[4096]; size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) raw.append(buf, n);
+        fclose(f);
+        std::wstring w; w.resize(raw.size() * 2 + 2);
+        int wn = MultiByteToWideChar(CP_UTF8, 0, raw.c_str(), (int)raw.size(), w.data(), (int)w.size());
+        if (wn > 0) {
+            w.resize(wn);
+            for (auto& line : SplitW(w, L'\n')) {
+                auto p = SplitW(line, L'|');
+                if (p.size() < 2) continue;
+                if (p[0] == L"A" && p.size() >= 2) g_aiActive = _wtoi(p[1].c_str());
+                else if (p[0] == L"P" && p.size() >= 6) g_aiProf.push_back({ p[2], p[3], p[4], p[5] });
+            }
+        }
+    }
+    if (g_aiProf.empty()) {           // 首次：把本体已有的 DeepSeek 配置搬过来
+        AiConfig base = AiLoadConfig();
+        g_aiProf.push_back({ L"DeepSeek", base.baseUrl.empty() ? L"https://api.deepseek.com" : base.baseUrl,
+                             base.apiKey, base.model.empty() ? L"deepseek-chat" : base.model });
+        g_aiActive = 0;
+    }
+    if (g_aiActive < 0 || g_aiActive >= (int)g_aiProf.size()) g_aiActive = 0;
+}
+static void AiCfgSave() {
+    FILE* f = _wfopen(AiCfgPath().c_str(), L"wb");
+    if (!f) return;
+    std::string s = "A|" + std::to_string(g_aiActive) + "\n";
+    for (size_t i = 0; i < g_aiProf.size(); ++i) {
+        s += "P|" + std::to_string(i) + "|" + std::string(W2A(g_aiProf[i].name)) + "|" +
+             std::string(W2A(g_aiProf[i].url)) + "|" + std::string(W2A(g_aiProf[i].key)) + "|" +
+             std::string(W2A(g_aiProf[i].model)) + "\n";
+    }
+    fwrite(s.data(), 1, s.size(), f);
+    fclose(f);
+}
+
+void BrowserAiSettings() {
+    AiCfgLoad();
+    std::wstring css = L"<style>body{font:14px 'Microsoft YaHei UI','Microsoft YaHei',sans-serif;background:#fffaf4;color:#2d2318;margin:0;padding:26px}"
+        L".card{max-width:820px;margin:0 auto;background:#fff;border:1px solid #f0dfcb;border-radius:16px;padding:20px}"
+        L"h2{font-size:18px;margin:0 0 6px}p.h{color:#a08a75;font-size:12px;margin:0 0 16px}"
+        L".blk{border:1px solid #f0e2d2;border-radius:12px;padding:12px 14px;margin-bottom:12px}"
+        L".blk.on{border-color:#f0a878;background:#fff8f2}input{font:14px inherit;border:1px solid #e6d5c1;border-radius:9px;padding:9px 11px;width:100%;box-sizing:border-box;margin:5px 0;outline:none}"
+        L"button{font:14px inherit;border:0;border-radius:9px;background:#eb783c;color:#fff;padding:8px 14px;cursor:pointer}"
+        L".g{background:#f6eee4;color:#8a6a4f}</style>";
+    std::wstring html = L"<!doctype html><meta charset='utf-8'>" + css + L"<div class='card'>"
+        L"<h2>大橘 AI 的接口设置</h2><p class='h'>可以配无数份接口，全部走 <b>OpenAI 兼容</b>格式（DeepSeek / OpenAI / Moonshot / 硅基流动 / 中转站 / 本地 Ollama 都算）。点「用它」立刻切换，本体 AI 面板和浏览器 AI 同时生效。</p>";
+    html += L"<div class='blk'><div style='font-weight:600;margin-bottom:6px'>快速添加</div>"
+        L"<button class='g' onclick=\"chrome.webview.postMessage('ai:addp:DeepSeek|https://api.deepseek.com|deepseek-chat')\">DeepSeek</button> "
+        L"<button class='g' onclick=\"chrome.webview.postMessage('ai:addp:OpenAI|https://api.openai.com/v1|gpt-4o-mini')\">OpenAI</button> "
+        L"<button class='g' onclick=\"chrome.webview.postMessage('ai:addp:Moonshot|https://api.moonshot.cn/v1|moonshot-v1-8k')\">Moonshot</button> "
+        L"<button class='g' onclick=\"chrome.webview.postMessage('ai:addp:硅基流动|https://api.siliconflow.cn/v1|deepseek-ai/DeepSeek-V3')\">硅基流动</button> "
+        L"<button class='g' onclick=\"chrome.webview.postMessage('ai:addp:自定义本地|http://127.0.0.1:11434|qwen2.5:7b')\">自定义 / 本地</button>"
+        L"<div style='margin-top:6px;color:#a08a75;font-size:12px'>添加后自动切到新那份，填上 API Key 再点「保存这一份」即可。</div></div>";
+    for (int i = 0; i < (int)g_aiProf.size(); ++i) {
+        std::wstring it = std::to_wstring(i);
+        bool on = (i == g_aiActive);
+        html += L"<div class='blk" + std::wstring(on ? L" on" : L"") + L"'>";
+        html += L"<div style='font-weight:600;margin-bottom:6px'>接口 " + it +
+                (on ? L"　<span style='color:#eb783c;font-size:12px'>使用中</span>" : L"") + L"</div>";
+        html += L"<input id='n" + it + L"' placeholder='名称（如 DeepSeek）' value='" + g_aiProf[i].name + L"'>";
+        html += L"<input id='u" + it + L"' placeholder='接口地址（如 https://api.deepseek.com）' value='" + g_aiProf[i].url + L"'>";
+        html += L"<input id='k" + it + L"' placeholder='API Key' value='" + g_aiProf[i].key + L"'>";
+        html += L"<input id='m" + it + L"' placeholder='模型名（如 deepseek-chat / deepseek-reasoner）' value='" + g_aiProf[i].model + L"'>";
+        html += L"<button onclick=\"save(" + it + L")\">保存这一份</button> "
+                L"<button class='g' onclick=\"chrome.webview.postMessage('ai:active:" + it + L"')\">用它</button>";
+        if (g_aiProf.size() > 1)
+            html += L" <button class='g' onclick=\"chrome.webview.postMessage('ai:del:" + it + L"')\">删掉</button>";
+        html += L"</div>";
+    }
+    html += L"<button onclick=\"chrome.webview.postMessage('ai:add')\">＋ 新增一份接口</button>";
+    html += L"<div style='margin-top:6px;color:#a08a75;font-size:12px'>浏览器里的「AI 助手」用的就是这里选中的那份，和大橘菜单的 AI 是同一套接口配置。</div></div>";
+    html += L"<script>function save(i){var v=function(id){var e=document.getElementById(id);return e?e.value:'';};"
+            L"chrome.webview.postMessage('ai:cfg:'+i+':'+v('n'+i)+'|'+v('u'+i)+'|'+v('k'+i)+'|'+v('m'+i));}</script>";
+    if (g_sh.wv) g_sh.wv->NavigateToString(html.c_str());
+}
+
+bool BrowserIncognitoOn() { return g_cfg.incognito; }
+
+
+
+void BrowserClearData() {
+    g_cfg.favs.clear();
+    g_cfg.dls.clear();
+    g_cfg.hist.clear();
+    SaveConfig();
+    PageToast(L"已清空收藏、下载记录与历史");
+    Blog("clear data");
+}
+
+void BrowserSetIncognito(bool on) {
+    g_cfg.incognito = on;
+    SaveConfig();
+    PageToast(on ? L"已开启无痕模式：不再记录历史与下载" : L"已关闭无痕模式");
+}
+
+void BrowserSetTabHost(BrTabRowsFn rows, BrTabActFn act, void* ctx) {
+    g_tabRowsFn = rows; g_tabActFn = act; g_tabCtx = ctx;
+}
+
+void BrowserSetNewTabHook(BrNewTabFn fn, void* ctx) {
+    g_newTabFn = fn; g_newTabCtx = ctx;
+}
+
+void BrowserSetMeowHook(BrMeowFn fn, void* ctx) {
+    g_meowFn = fn; g_meowCtx = ctx;
+}
+
+int  BrowserFavCount() { return (int)g_cfg.favs.size(); }
+const wchar_t* BrowserFavName(int i) {
+    if (i < 0 || i >= (int)g_cfg.favs.size()) return L"";
+    return g_cfg.favs[i].name.c_str();
+}
+const wchar_t* BrowserFavUrl(int i) {
+    if (i < 0 || i >= (int)g_cfg.favs.size()) return L"";
+    return g_cfg.favs[i].url.c_str();
+}
+bool BrowserFavBarVisible() { return g_cfg.favbar; }
+void BrowserSetFavBar(bool on) { g_cfg.favbar = on; SaveConfig(); }
+
+// 历史 / 收藏按“从新到旧”对外开一个只读窗口，外壳据此做地址栏下拉补全
+int BrowserHistCount() { return (int)g_cfg.hist.size(); }
+const wchar_t* BrowserHistUrl(int i) {
+    int k = (int)g_cfg.hist.size() - 1 - i;           // i=0 是最近一条
+    if (k < 0 || k >= (int)g_cfg.hist.size()) return L"";
+    auto parts = SplitW(g_cfg.hist[k], L'|');
+    return parts.empty() ? L"" : parts[0].c_str();
+}
+static std::wstring g_histTitleTmp;
+const wchar_t* BrowserHistTitle(int i) {
+    int k = (int)g_cfg.hist.size() - 1 - i;
+    if (k < 0 || k >= (int)g_cfg.hist.size()) return L"";
+    auto parts = SplitW(g_cfg.hist[k], L'|');
+    g_histTitleTmp = (parts.size() >= 2) ? parts[1] : L"";
+    return g_histTitleTmp.c_str();
+}
+
+bool BrowserSessionOn() { return g_cfg.sessionOn; }
+void BrowserSetSessionOn(bool on) { g_cfg.sessionOn = on; SaveConfig(); }
+void BrowserSaveSession(const wchar_t* lines) {
+    g_cfg.sess.clear();
+    if (lines && lines[0]) {
+        std::wstring all = lines;
+        size_t p = 0;
+        while (p <= all.size()) {
+            size_t e = all.find(L'\n', p);
+            std::wstring row = all.substr(p, (e == std::wstring::npos ? all.size() : e) - p);
+            if (!row.empty() && row.back() == L'\r') row.pop_back();
+            if (!row.empty()) g_cfg.sess.push_back(row);
+            if (e == std::wstring::npos) break;
+            p = e + 1;
+        }
+    }
+    SaveConfig();
+}
+int BrowserSessionCount() { return (int)g_cfg.sess.size(); }
+const wchar_t* BrowserSessionAt(int i) {
+    if (i < 0 || i >= (int)g_cfg.sess.size()) return L"";
+    return g_cfg.sess[i].c_str();
+}
+
+static void ApplyZoom(double z) {
+    if (z < 0.25) z = 0.25;
+    if (z > 3.0)  z = 3.0;
+    g_zoom = z;
+    g_cfg.zoom = z;
+    SaveConfig();                       // 缩放比例记进配置：下次打开还是这个比例
+    if (g_sh.ctl && SUCCEEDED(g_sh.ctl->put_ZoomFactor(z))) {
+        PageToast(L"缩放 " + std::to_wstring((int)(z * 100)) + L"%");
+    }
+}
+
+void BrowserZoomIn()  { ApplyZoom(g_zoom + 0.1); }
+void BrowserZoomOut() { ApplyZoom(g_zoom - 0.1); }
+void BrowserZoomReset() { ApplyZoom(1.0); }
+
+void BrowserStopLoading() {
+    if (g_sh.wv) { g_sh.wv->Stop(); }
+}
+
+// 打印当前页（Ctrl+P）：走内核自带打印预览，可打印也可“另存为 PDF”
+bool BrowserShowPrint() {
+    if (!g_sh.wv) return false;
+    ICoreWebView2_16* v16 = nullptr;
+    if (SUCCEEDED(g_sh.wv->QueryInterface(IID_ICoreWebView2_16, (void**)&v16)) && v16) {
+        HRESULT hr = v16->ShowPrintUI(COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER);
+        v16->Release();
+        return SUCCEEDED(hr);
+    }
+    return false;
+}
+
+const wchar_t* BrowserSheetTitle() {
+    return g_sh.title.empty() ? L"大橘浏览器" : g_sh.title.c_str();
+}
+const wchar_t* BrowserSheetUrl() {
+    return g_sh.url.c_str();
+}
+const wchar_t* BrowserVersion() { return L"browser v1.0"; }
+
+// ============================================================================
+//  build26 · 安全层
+// ---------------------------------------------------------------------------
+//  1) http 明文页先拦一道：域名走 http 时给提示页，用户点"继续"才真的去；
+//     本机 / 127.0.0.1 / ::1 / localhost（大橘常用内网）不拦。
+//  2) 证书检查：用 WinINet 真连一次目标站，取系统校验过的证书主体 / 颁发者 /
+//     有效期 / 协议与密钥位数，把结果画成内置页。这条路不依赖 WebView2 版本
+//     （ServerCertificateErrorDetected 要高版本内核，本机不一定有）。
+// ============================================================================
+static std::wstring LowerW(std::wstring s) { for (auto& c : s) c = (wchar_t)towlower(c); return s; }
+
+static std::wstring UrlHostOf(const std::wstring& u) {
+    std::wstring s = LowerW(u);
+    size_t p = s.find(L"://");
+    std::wstring h = (p == std::wstring::npos) ? s : s.substr(p + 3);
+    size_t sl = h.find_first_of(L"/?#");
+    if (sl != std::wstring::npos) h = h.substr(0, sl);
+    size_t at = h.rfind(L'@');
+    if (at != std::wstring::npos) h = h.substr(at + 1);
+    size_t co = h.find(L':');
+    if (co != std::wstring::npos && h.find(L']') == std::wstring::npos) h = h.substr(0, co);
+    return h;
+}
+
+static std::wstring SecPageCss() {
+    return L"<style>body{font:14px 'Microsoft YaHei UI','Microsoft YaHei',sans-serif;background:#fffaf4;color:#2d2318;margin:0;padding:28px}"
+           L".card{max-width:720px;margin:0 auto;background:#fff;border:1px solid #f0dfcb;border-radius:16px;padding:22px}"
+           L"h2{font-size:18px;margin:0 0 10px}.warn{color:#b3541e;font-weight:600;margin:8px 0}.ok{color:#2f7a4f;font-weight:600;margin:8px 0}"
+           L"button{font:14px inherit;border:0;border-radius:9px;background:#eb783c;color:#fff;padding:9px 16px;cursor:pointer;margin-right:8px}"
+           L".ghost{background:#f6eee4;color:#8a6a4f}.kv{color:#6a5a48;font-size:13px;line-height:1.9}"
+           L".kv b{color:#2d2318}.u{word-break:break-all;color:#8a7a6a;font-size:12px}</style>";
+}
+
+static void SecWarnPage(const std::wstring& u) {
+    if (!g_sh.wv) return;
+    std::wstring h = L"<!doctype html><meta charset='utf-8'>" + SecPageCss() +
+        L"<div class='card'><h2>这个网站不是 HTTPS</h2>"
+        L"<div class='warn'>明文 http 传输：网页内容和你在这个网站上输入的内容，中途都能被同一网络里的人看到或改掉。</div>"
+        L"<div class='kv'>站点：<b>" + u + L"</b></div>"
+        L"<div class='kv'>内网自建站（192.168.x.x / 10.x / 127.0.0.1 / localhost）本来就没有证书，这类地址大橘不拦；"
+        L"拦的是公网域名走 http。</div><br>"
+        L"<button onclick=\"chrome.webview.postMessage('sec:go')\">继续访问（不安全）</button>"
+        L"<button class='ghost' onclick=\"chrome.webview.postMessage('sec:home')\">回首页</button></div>";
+    g_curKind = L"sec";
+    g_sh.title = L"安全提示";
+    NavBuiltin(h);
+}
+
+static bool SecAllowNav(const std::wstring& u) {
+    std::wstring s = LowerW(u);
+    if (s.compare(0, 7, L"http://") != 0) return true;      // https / file / about 等不拦
+    if (u == g_secOkUrl) return true;                        // 用户已点过"继续"
+    std::wstring h = UrlHostOf(u);
+    if (h.compare(0, 9, L"localhost") == 0) return true;
+    if (h.compare(0, 7, L"127.0.0") == 0) return true;
+    if (h == L"[::1]" || h.compare(0, 4, L"::1") == 0) return true;
+    g_secPending = u;
+    Blog("sec warn http %s", W2A(u).c_str());
+    SecWarnPage(u);
+    return false;
+}
+
+// ---- 通用 GET（AI 联网搜索用）：只收文本，上限 512KB ----
+static std::wstring BytesToW(const std::string& b) {
+    if (b.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, b.c_str(), (int)b.size(), nullptr, 0);
+    std::wstring w(n > 0 ? n : 0, L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, b.c_str(), (int)b.size(), &w[0], n);
+    return w;
+}
+
+static bool HttpGetBody(const std::wstring& url, std::wstring& body) {
+    // 走 WinHTTP（不用 WinINet：这台的 wininet.h 与 winhttp.h 的 HTTP_VERSION_INFO 冲突）
+    body.clear();
+    std::wstring low = url;
+    for (auto& c : low) c = (wchar_t)towlower(c);
+    bool secure = (low.compare(0, 8, L"https://") == 0);
+    size_t p = low.find(L"://");
+    if (p == std::wstring::npos) return false;
+    std::wstring rest = url.substr(p + 3);
+    size_t sl = rest.find_first_of(L"/?#");
+    std::wstring hostpart = (sl == std::wstring::npos) ? rest : rest.substr(0, sl);
+    std::wstring path = (sl == std::wstring::npos) ? L"/" : rest.substr(sl);
+    if (path.empty() || path[0] != L'/') path = L"/" + path;
+    size_t co = hostpart.find(L':');
+    std::wstring host = (co == std::wstring::npos) ? hostpart : hostpart.substr(0, co);
+    INTERNET_PORT port = (co == std::wstring::npos) ? (secure ? 443 : 80) : (INTERNET_PORT)_wtoi(hostpart.substr(co + 1).c_str());
+    if (host.empty()) return false;
+
+    HINTERNET ses = WinHttpOpen(L"DajuWebFetch/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) return false;
+    HINTERNET con = WinHttpConnect(ses, host.c_str(), port, 0);
+    if (!con) { WinHttpCloseHandle(ses); return false; }
+    HINTERNET req = WinHttpOpenRequest(con, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                       WINHTTP_DEFAULT_ACCEPT_TYPES, secure ? WINHTTP_FLAG_SECURE : 0);
+    if (!req) { WinHttpCloseHandle(con); WinHttpCloseHandle(ses); return false; }
+    std::string all;
+    if (WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(req, nullptr)) {
+        DWORD rd = 0;
+        char buf[8192];
+        while (WinHttpReadData(req, buf, sizeof(buf), &rd) && rd > 0) {
+            all.append(buf, rd);
+            if (all.size() > 512 * 1024) break;
+        }
+    }
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
+    body = BytesToW(all);
+    return !body.empty();
+}
+
+static std::wstring StripHtml(const std::wstring& s) {
+    std::wstring o; bool in = false; int sp = 0;
+    for (wchar_t c : s) {
+        if (c == L'<') { in = true; continue; }
+        if (c == L'>') { in = false; o += L' '; continue; }
+        if (in) continue;
+        if (c == L'&') { o += L' '; continue; }              // 实体统一降成空格，够 AI 读
+        o += c;
+    }
+    // 压空白
+    std::wstring r; bool lastSp = true;
+    for (wchar_t c : o) {
+        bool sp2 = (c == L' ' || c == L'\t' || c == L'\r' || c == L'\n');
+        if (sp2) { if (!lastSp) r += L' '; lastSp = true; }
+        else { r += c; lastSp = false; }
+    }
+    return Trim(r);
+}
+
+// ---- 证书检查（build26 修正：改用 WinHTTP 探测，内网设备也能查）----
+//  上一版走 WinINet + INTERNET_FLAG_NO_UI：自签证书在内网设备上根本握不了手，
+//  结果只能是"没证书可查"，等于内网站点永远查不到。这一版：
+//    1) 用 WinHTTP 直连，先带 IGNORE_UNKNOWN_CA 之类的标志拿到证书本体（仅探测用），
+//    2) 再本地跑 CertGetCertificateChain + SSL 策略做真实校验，把"可信/自签/过期/
+//       域名不符"分开报；
+//    3) 当前页是 http 的内网地址时，自动去探它的 443（以及同端口 https）——
+//       很多 NAS / 路由器 / 打印机 http 页面也能用 https 打开。
+struct CertProbe {
+    bool reached = false;       // 握手成功、拿到了证书
+    bool trusted = false;       // 系统证书链校验通过
+    bool selfSigned = false;
+    bool hostOk = false;
+    std::wstring err;
+    std::wstring subject, issuer, valid, bits, host, url;
+    INTERNET_PORT port = 0;
+};
+
+static std::wstring CertNameOf(PCCERT_CONTEXT c, DWORD type) {
+    if (!c) return L"";
+    wchar_t buf[512] = {};
+    if (CertGetNameStringW(c, type, 0, nullptr, buf, 512) > 1) return buf;
+    return L"";
+}
+
+static std::wstring TimeOf(const FILETIME& ft) {
+    SYSTEMTIME st; wchar_t b[64] = {};
+    if (FileTimeToSystemTime(&ft, &st)) swprintf(b, 64, L"%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
+    return b;
+}
+
+static bool ParseUrlParts(const std::wstring& u, std::wstring& scheme, std::wstring& host,
+                          INTERNET_PORT& port, bool& hasPort) {
+    std::wstring s2 = LowerW(u);
+    size_t p = s2.find(L"://");
+    if (p == std::wstring::npos) return false;
+    scheme = s2.substr(0, p);
+    std::wstring rest = u.substr(p + 3);
+    size_t sl = rest.find_first_of(L"/?#");
+    std::wstring hostpart = (sl == std::wstring::npos) ? rest : rest.substr(0, sl);
+    size_t at = hostpart.rfind(L'@');
+    if (at != std::wstring::npos) hostpart = hostpart.substr(at + 1);
+    hasPort = false; port = 0;
+    if (!hostpart.empty() && hostpart[0] == L'[') {
+        size_t rb = hostpart.find(L']');
+        if (rb == std::wstring::npos) return false;
+        host = hostpart.substr(1, rb - 1);
+        if (rb + 1 < hostpart.size() && hostpart[rb + 1] == L':') {
+            port = (INTERNET_PORT)_wtoi(hostpart.substr(rb + 2).c_str()); hasPort = true;
+        }
+    } else {
+        size_t co = hostpart.find(L':');
+        if (co != std::wstring::npos) { host = hostpart.substr(0, co); port = (INTERNET_PORT)_wtoi(hostpart.substr(co + 1).c_str()); hasPort = true; }
+        else host = hostpart;
+    }
+    return !host.empty();
+}
+
+// 只要拿到证书就算 reached；trusted 另算。flags0 = 探测时放宽的位
+static void ProbeCertOnce(const std::wstring& host, INTERNET_PORT port, CertProbe& cp) {
+    cp.host = host; cp.port = port; cp.reached = false; cp.trusted = false;
+    HINTERNET ses = WinHttpOpen(L"DajuCertCheck/1.0",
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) { cp.err = L"打不开网络会话"; return; }
+    // 内网直连：先不带系统代理再试一次；公网站点才用默认代理
+    HINTERNET con = WinHttpConnect(ses, host.c_str(), port, 0);
+    if (!con) {
+        WinHttpCloseHandle(ses);
+        ses = WinHttpOpen(L"DajuCertCheck/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        con = ses ? WinHttpConnect(ses, host.c_str(), port, 0) : nullptr;
+    }
+    if (!con) {
+        DWORD e = GetLastError();
+        wchar_t b[160] = {};
+        swprintf(b, 160, L"连不上这个主机（错误码 %lu），端口可能没开或设备不在线", (unsigned long)e);
+        cp.err = b;
+        if (ses) WinHttpCloseHandle(ses);
+        return;
+    }
+    HINTERNET req = WinHttpOpenRequest(con, L"GET", L"/", nullptr, WINHTTP_NO_REFERER,
+                                       WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!req) { cp.err = L"建不了请求"; WinHttpCloseHandle(con); WinHttpCloseHandle(ses); return; }
+    // 只探测：放宽这三类错误，先把证书拿下来再本地判
+    DWORD relax = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                  SECURITY_FLAG_IGNORE_CERT_DATE_INVALID | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+    WinHttpSetOption(req, WINHTTP_OPTION_SECURITY_FLAGS, &relax, sizeof(relax));
+    WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+    WinHttpReceiveResponse(req, nullptr);
+
+    PCCERT_CONTEXT cert = nullptr;
+    DWORD csz = sizeof(cert);
+    if (WinHttpQueryOption(req, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert, &csz) && cert) {
+        cp.reached = true;
+        cp.subject = CertNameOf(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE);
+        // 颁发者不能用 SIMPLE|ISSUER_FLAG 组合（实测返回的还是主体名），改用整串 X500
+        {
+            wchar_t ib[512] = {};
+            if (cert->pCertInfo && CertNameToStrW(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                                                  &cert->pCertInfo->Issuer, CERT_X500_NAME_STR, ib, 512) > 1)
+                cp.issuer = ib;
+        }
+        // 自签 = 主体与颁发者的编码字节完全相同（靠名字字符串比会误判公网站）
+        if (cert->pCertInfo && cert->pCertInfo->Subject.cbData == cert->pCertInfo->Issuer.cbData &&
+            cert->pCertInfo->Subject.cbData > 0 &&
+            memcmp(cert->pCertInfo->Subject.pbData, cert->pCertInfo->Issuer.pbData,
+                   cert->pCertInfo->Subject.cbData) == 0)
+            cp.selfSigned = true;
+        if (cert->pCertInfo) {
+            cp.valid = TimeOf(cert->pCertInfo->NotBefore) + L" ~ " + TimeOf(cert->pCertInfo->NotAfter);
+            DWORD bits = cert->pCertInfo->SubjectPublicKeyInfo.PublicKey.cbData * 8;
+            wchar_t bb[32] = {};
+            if (bits) swprintf(bb, 32, L"约 %lu bit", (unsigned long)bits);
+            cp.bits = bb;
+        }
+        // 真实校验：系统证书链 + SSL 策略（含域名匹配）
+        CERT_CHAIN_PARA ccp; ZeroMemory(&ccp, sizeof(ccp)); ccp.cbSize = sizeof(ccp);
+        PCCERT_CHAIN_CONTEXT chain = nullptr;
+        if (CertGetCertificateChain(nullptr, cert, nullptr, nullptr, &ccp, 0, nullptr, &chain) && chain) {
+            SSL_EXTRA_CERT_CHAIN_POLICY_PARA extra; ZeroMemory(&extra, sizeof(extra));
+            extra.cbSize = sizeof(extra);
+            extra.dwAuthType = AUTHTYPE_SERVER;
+            extra.pwszServerName = (LPWSTR)host.c_str();
+            CERT_CHAIN_POLICY_PARA pp; ZeroMemory(&pp, sizeof(pp));
+            pp.cbSize = sizeof(pp); pp.dwFlags = 0; pp.pvExtraPolicyPara = &extra;
+            CERT_CHAIN_POLICY_STATUS st; ZeroMemory(&st, sizeof(st));
+            st.cbSize = sizeof(st);
+            CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, chain, &pp, &st);
+            cp.trusted = (st.dwError == 0);
+            cp.hostOk = (st.dwError != (DWORD)CERT_E_CN_NO_MATCH);
+            if (st.dwError == (DWORD)CRYPT_E_EXISTS || st.dwError == (DWORD)CERT_E_UNTRUSTEDROOT)
+                cp.err = L"证书链到不了受信任的根（自签 / 私有 CA）";
+            else if (st.dwError == (DWORD)CERT_E_CN_NO_MATCH)
+                cp.err = L"证书里的域名和这个地址不匹配";
+            else if (st.dwError == (DWORD)CERT_E_EXPIRED)
+                cp.err = L"证书已过期";
+            else if (st.dwError != 0) {
+                wchar_t b[128] = {};
+                swprintf(b, 128, L"证书链校验没过（0x%08lX）", (unsigned long)st.dwError);
+                cp.err = b;
+            }
+            CertFreeCertificateChain(chain);
+        }
+        CertFreeCertificateContext(cert);
+    } else {
+        DWORD e = GetLastError();
+        wchar_t b[160] = {};
+        swprintf(b, 160, L"没有拿到证书（错误码 %lu）——这台设备可能没开 HTTPS", (unsigned long)e);
+        cp.err = b;
+    }
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
+}
+
+static std::map<std::wstring, CertProbe> g_certCache;
+
+// 自签 / 不可信证书的全屏警告页：必须点「确定访问」才放行
+static void CertWarnPage(const CertProbe& cp, const std::wstring& u) {
+    if (!g_sh.wv) return;
+    std::wstring why = cp.selfSigned
+        ? L"这个站点用的是自签证书（证书主体和颁发者是同一个），Windows 不认它。"
+        : (cp.err.empty() ? L"证书链校验没有通过。" : cp.err);
+    std::wstring h = L"<!doctype html><meta charset='utf-8'>" + SecPageCss() +
+        L"<div class='card'><div class='warn' style='font-size:18px'><b>证书不安全</b></div>"
+        L"<div class='kv' style='font-size:15px'>" + why + L"</div>"
+        L"<div class='kv'>站点：<b class='u'>" + u + L"</b></div>";
+    if (!cp.subject.empty()) h += L"<div class='kv'>主体：<b>" + cp.subject + L"</b></div>";
+    if (!cp.issuer.empty())  h += L"<div class='kv'>颁发者：<b>" + cp.issuer + L"</b></div>";
+    if (!cp.valid.empty())   h += L"<div class='kv'>有效期：<b>" + cp.valid + L"</b></div>";
+    h += L"<div class='kv' style='margin-top:12px'>如果你很清楚自己在访问什么（例如自家的 NAS / 路由器 / 打印机），"
+         L"可以点「确定访问」继续；不确定就点「回首页」。</div><br>"
+         L"<button onclick=\"chrome.webview.postMessage('cert:go')\">确定访问</button>"
+         L"<button class='ghost' onclick=\"chrome.webview.postMessage('cert:home')\">回首页</button></div>";
+    g_curKind = L"certwarn";
+    g_sh.title = L"证书警告";
+    NavBuiltin(h);
+}
+
+// https 导航闸门：先探一次证书，可信放行；自签 / 不可信 → 全屏警告
+static bool CertGate(const std::wstring& u) {
+    std::wstring scheme, host, path; INTERNET_PORT port = 0; bool hasPort = false;
+    if (!ParseUrlParts(u, scheme, host, port, hasPort)) return true;
+    if (scheme != L"https") return true;
+    if (!hasPort) port = 443;
+    std::wstring key = host + L":" + std::to_wstring((int)port);
+    if (g_certAllow.count(key)) return true;         // 已点过「确定访问」
+    CertProbe cp;
+    auto it = g_certCache.find(key);
+    if (it != g_certCache.end()) cp = it->second;
+    else { ProbeCertOnce(host, port, cp); g_certCache[key] = cp; }
+    if (!cp.reached) return true;                    // 连不上 / 没证书：交给内核报错
+    if (cp.trusted) return true;                     // 可信：放行
+    g_certPending = u; g_certPendingKey = key;
+    Blog("cert warn %s selfsigned=%d", W2A(u).c_str(), (int)cp.selfSigned);
+    CertWarnPage(cp, u);
+    return false;
+}
+
+// ---- 内核证书错误自管：决策 / 换页 / 兜底 ----
+static int CertKernelDecide(const std::wstring& uri) {
+    std::wstring scheme, host, path; INTERNET_PORT port = 0; bool hasPort = false;
+    if (!ParseUrlParts(uri, scheme, host, port, hasPort)) return 0;
+    if (scheme != L"https") return 0;
+    if (!hasPort) port = 443;
+    std::wstring key = host + L":" + std::to_wstring((int)port);
+    if (g_certAllow.count(key)) return 1;        // 用户点过「确定访问」→ 放行
+    CertProbe cp;
+    auto it = g_certCache.find(key);
+    if (it != g_certCache.end()) cp = it->second;
+    else { ProbeCertOnce(host, port, cp); g_certCache[key] = cp; }
+    if (!cp.reached) return 0;                   // 连不上：交给内核报网络错误，别冒充证书问题
+    if (cp.trusted) return 0;                    // 系统信任：内核链路本来就正常
+    if (g_certPending.empty() || g_certPendingKey != key) { g_certPending = uri; g_certPendingKey = key; }
+    Blog("cert err cancel %s selfsigned=%d", W2A(uri).c_str(), (int)cp.selfSigned);
+    return 2;
+}
+
+static void CertShowPendingWarn() {
+    if (g_certPending.empty()) return;
+    CertProbe cp;
+    auto it = g_certCache.find(g_certPendingKey);
+    if (it != g_certCache.end()) cp = it->second;
+    Blog("cert warn page %s selfsigned=%d", W2A(g_certPending).c_str(), (int)cp.selfSigned);
+    CertWarnPage(cp, g_certPending);
+}
+
+// 导航完成时兜底：内核已经报证书错误（这时可能闪出过微软原生页），立刻换成大橘警告页
+static bool CertErrFallback(const std::wstring& url) {
+    std::wstring scheme, host, path; INTERNET_PORT port = 0; bool hasPort = false;
+    if (!ParseUrlParts(url, scheme, host, port, hasPort)) return false;
+    if (scheme != L"https") return false;
+    if (!hasPort) port = 443;
+    std::wstring key = host + L":" + std::to_wstring((int)port);
+    if (g_certAllow.count(key)) return false;    // 已放行：真出问题就走普通错误页
+    CertProbe cp;
+    auto it = g_certCache.find(key);
+    if (it != g_certCache.end()) cp = it->second;
+    else { ProbeCertOnce(host, port, cp); g_certCache[key] = cp; }
+    if (!cp.reached || cp.trusted) return false;
+    g_certPending = url; g_certPendingKey = key;
+    CertWarnPage(cp, url);
+    Blog("cert warn %s selfsigned=%d (nav done)", W2A(url).c_str(), (int)cp.selfSigned);
+    return true;
+}
+
+static std::wstring CertBlockHtml(const CertProbe& cp) {
+    std::wstring h;
+    if (!cp.reached) {
+        h += L"<div class='kv'>探测 https://" + cp.host + L":" + std::to_wstring((int)cp.port) + L" → <b>没有 HTTPS</b></div>"
+             L"<div class='kv' style='color:#8a7a6a'>" + (cp.err.empty() ? std::wstring(L"（无回应）") : cp.err) + L"</div>";
+        return h;
+    }
+    if (cp.trusted)
+        h += L"<div class='ok'>证书可信：系统证书链校验通过（" + cp.host + L":" + std::to_wstring((int)cp.port) + L"）</div>";
+    else if (cp.selfSigned)
+        h += L"<div class='warn'>自签证书（内网设备常见，正常现象）：主体与颁发者是同一个</div>";
+    else
+        h += L"<div class='warn'>证书不可信：" + (cp.err.empty() ? std::wstring(L"系统证书链不认") : cp.err) + L"</div>";
+    h += L"<div class='kv'>主体：<b>" + cp.subject + L"</b></div>";
+    h += L"<div class='kv'>颁发者：<b>" + cp.issuer + L"</b></div>";
+    if (!cp.valid.empty()) h += L"<div class='kv'>有效期：<b>" + cp.valid + L"</b></div>";
+    if (!cp.bits.empty())  h += L"<div class='kv'>公钥：<b>" + cp.bits + L"</b>　域名匹配：<b>" +
+        (cp.hostOk ? std::wstring(L"是") : std::wstring(L"否")) + L"</b></div>";
+    return h;
+}
+
+// 自检用：直接导航（不查 Agent 权限位，只给自检通道用）
+void BrowserNavSelfTest(const wchar_t* url) {
+    if (!g_sh.wv || !url || !*url) return;
+    Blog("selftest nav %s", W2A(url).c_str());
+    NavToUrl(url);
+}
+
+void BrowserCheckCertCurrent() {
+    if (!g_sh.wv) { PageToast(L"浏览器还没起来喵"); return; }
+    std::wstring u = g_sh.url;
+    std::wstring h = L"<!doctype html><meta charset='utf-8'>" + SecPageCss() + L"<div class='card'><h2>证书检查</h2>";
+    if (u.empty()) {
+        h += L"<div class='warn'>当前是首页 / 内置页，没有站点可查。先进一个网站，再点「…」→ 证书检查。</div>";
+    } else {
+        std::wstring scheme, host, path; INTERNET_PORT port = 0; bool hasPort = false;
+        if (!ParseUrlParts(u, scheme, host, port, hasPort)) {
+            h += L"<div class='warn'>地址解析不出来：<b class='u'>" + u + L"</b></div>";
+        } else {
+            CertProbe best; bool got = false;
+            if (scheme == L"https") {
+                ProbeCertOnce(host, hasPort ? port : 443, best);
+                got = best.reached;
+            } else {
+                // http 内网页：探 443，再探同端口的 https
+                std::vector<INTERNET_PORT> ports;
+                ports.push_back(443);
+                if (hasPort && port != 443) ports.push_back(port);
+                for (size_t i = 0; i < ports.size(); ++i) {
+                    CertProbe cp;
+                    ProbeCertOnce(host, ports[i], cp);
+                    if (cp.reached) { best = cp; got = true; break; }
+                    if (i == 0) best = cp;      // 留住第一条失败原因
+                }
+            }
+            h += L"<div class='kv'>当前地址：<b class='u'>" + u + L"</b></div>";
+            if (scheme != L"https")
+                h += L"<div class='kv' style='color:#b3541e'>这页走的是明文 http；下面查的是同一台设备能不能上 https。</div>";
+            h += CertBlockHtml(best);
+            if (!got && scheme != L"https")
+                h += L"<div class='kv' style='margin-top:8px'>这台设备没有可用 HTTPS：网页内容和输入的东西在局域网里可被看到。"
+                     L"能用网线/内网单独信任的话，给它装个自签证书或改用厂商 App。</div>";
+            else if (got && scheme != L"https")
+                h += L"<div class='kv' style='margin-top:8px'>建议在地址栏把 http 改成 https 再进（自签证书首次会提示，大橘会记一行日志）。</div>";
+        }
+    }
+    h += L"<br><button class='ghost' onclick=\"chrome.webview.postMessage('sec:home')\">回首页</button></div>";
+    g_curKind = L"cert";
+    g_sh.title = L"证书检查";
+    NavBuiltin(h);
+    Blog("cert check %s", W2A(u).c_str());
+}
+
+// 自检 / 外部入口：请求打开浏览器后直接落到 Agent 权限设置页
+void BrowserOpenAgentPerm() {
+    g_pendingBuiltin = L"agentperm";
+    if (g_sh.ready) { g_pendingBuiltin.clear(); BrowserAgentPermPage(); }
+}
+
+// ---- build26.5：AI 面板两个副菜单（本地 AI 模型 / DeepSeek API）----
+static void AiLocalPage() {
+    AiCfgLoad();
+    const AiProf* pr = (g_aiActive >= 0 && g_aiActive < (int)g_aiProf.size()) ? &g_aiProf[g_aiActive] : nullptr;
+    std::wstring cur = pr ? (pr->name + L" · " + pr->url + L" · " + pr->model) : L"（还没配）";
+    std::wstring h = L"<!doctype html><meta charset='utf-8'>" + SecPageCss() +
+        L"<div class='card'><h2>本地 AI 模型</h2>"
+        L"<div class='kv'>大橘优先用本机模型，离线也能用。支持两种后端：<br>"
+        L"1) Ollama：默认 http://127.0.0.1:11434，模型名如 qwen2.5:7b<br>"
+        L"2) llama.cpp server：默认 http://127.0.0.1:8080<br>"
+        L"启动其中一个，再回大橘 AI 面板点「检测本地 AI 服务」。</div>"
+        L"<div class='kv' style='margin-top:12px'><b>当前生效接口：</b>" + cur + L"</div><br>"
+        L"<button onclick='useLocal()'>用本地接口（127.0.0.1:11434）</button>"
+        L"<button class='ghost' onclick=\"chrome.webview.postMessage('ai:settings')\">多接口配置</button>"
+        L"<script>function useLocal(){chrome.webview.postMessage('ai:uselocal');}</script></div>";
+    g_curKind = L"ai";
+    g_sh.title = L"本地 AI 模型";
+    NavBuiltin(h);
+    Blog("ai local page");
+}
+
+void BrowserOpenAiLocal() {
+    g_pendingBuiltin = L"ailocal";
+    if (g_sh.ready) { g_pendingBuiltin.clear(); AiLocalPage(); }
+}
+
+void BrowserOpenAiDeepSeek() {
+    g_pendingBuiltin = L"aids";
+    if (g_sh.ready) { g_pendingBuiltin.clear(); BrowserAiSettings(); }
+}
+
+// ============================================================================
+//  build26 · 给大橘 AI 的联网搜索接口
+// ---------------------------------------------------------------------------
+//  本地 AI / 浏览器 AI 都能调：拿一段关键词，返回"标题 + 摘要 + 链接"的纯文本，
+//  直接塞进提示词当外部资料。走 Bing 的搜索结果页（https），只取正文文字。
+// ============================================================================
+bool BrowserWebSearch(const wchar_t* query, std::wstring& out) {
+    out.clear();
+    if (!query || !*query) return false;
+    std::wstring u = L"https://www.bing.com/search?q=" + UrlEncode(std::wstring(query)) + L"&setlang=zh-Hans&count=10";
+    std::wstring body;
+    if (!HttpGetBody(u, body)) { Blog("websearch fail %s", W2A(std::wstring(query)).c_str()); return false; }
+
+    // 结果块：<li class="b_algo">…<h2><a …>标题</a></h2>…<p …>摘要</p>
+    int n = 0;
+    size_t pos = 0;
+    std::wstring res;
+    while (n < 8) {
+        size_t blk = body.find(L"b_algo", pos);
+        if (blk == std::wstring::npos) break;
+        size_t endp = body.find(L"</li>", blk);
+        std::wstring blk2 = body.substr(blk, (endp == std::wstring::npos ? 3000 : endp - blk));
+        pos = (endp == std::wstring::npos ? blk + 1 : endp + 5);
+
+        std::wstring title, snip, link;
+        size_t h2 = blk2.find(L"<h2");
+        if (h2 != std::wstring::npos) {
+            size_t ae = blk2.find(L">", h2);
+            size_t te = blk2.find(L"</h2>", ae);
+            if (ae != std::wstring::npos && te != std::wstring::npos) {
+                std::wstring t2 = blk2.substr(ae + 1, te - ae - 1);
+                title = StripHtml(t2);
+                size_t hp = t2.find(L"href=\"");
+                if (hp != std::wstring::npos) {
+                    size_t q = t2.find(L"\"", hp + 6);
+                    if (q != std::wstring::npos) link = t2.substr(hp + 6, q - hp - 6);
+                }
+            }
+        }
+        size_t p1 = blk2.find(L"<p");
+        if (p1 != std::wstring::npos) {
+            size_t ae = blk2.find(L">", p1);
+            size_t pe = blk2.find(L"</p>", ae);
+            if (ae != std::wstring::npos && pe != std::wstring::npos)
+                snip = StripHtml(blk2.substr(ae + 1, pe - ae - 1));
+        }
+        if (title.empty() && snip.empty()) continue;
+        n++;
+        res += std::to_wstring(n) + L". " + title + L"\n   " + snip + L"\n";
+        if (!link.empty() && LowerW(link).compare(0, 4, L"http") == 0 && link.find(L"bing.com") == std::wstring::npos)
+            res += L"   " + link + L"\n";
+    }
+    if (res.empty()) { Blog("websearch empty %s", W2A(std::wstring(query)).c_str()); return false; }
+    out = L"【联网搜索：" + std::wstring(query) + L"】\n" + res;
+    Blog("websearch ok n=%d chars=%d", n, (int)out.size());
+    return true;
+}
+
+// ============================================================================
+//  build26.5 · Agent 权限：三档模式 + 危险动作确认 + 记忆
+// ---------------------------------------------------------------------------
+//  模式 0 始终询问：任何动作都先弹大橘确认框，点「允许一次」才执行
+//       1 始终同意：常规动作直接放行；改系统 / 需要管理员权限的一律拦下（不提权）
+//       2 自动询问：只有危险动作（写本地文件 / 跑 PowerShell·cmd·代码 / 改系统）才问，
+//                   选「同意」或「绝对不允许」会被记住，下次不再问
+//  细项位（仅约束浏览器页内动作）：1 读页面 / 2 点击 / 4 填表 / 8 打开地址 / 16 截图
+// ============================================================================
+#define AGP_READ  1u
+#define AGP_CLICK 2u
+#define AGP_TYPE  4u
+#define AGP_OPEN  8u
+#define AGP_SHOT  16u
+
+enum AgentAct {
+    AA_NAV = 0, AA_READ = 1, AA_CLICK = 2, AA_TYPE = 3, AA_SHOT = 4,
+    AA_FS_WRITE = 5, AA_SHELL = 6, AA_SYS = 7,
+    AA_FS_READ = 8      // build26.6：读本地文件（常规级，不弹危险确认）
+};
+
+static const wchar_t* AgentActName(int a) {
+    switch (a) {
+        case AA_NAV:      return L"访问网站";
+        case AA_READ:     return L"读取页面/文件内容";
+        case AA_CLICK:    return L"点击页面元素";
+        case AA_TYPE:     return L"填写表单";
+        case AA_SHOT:     return L"截取当前页面";
+        case AA_FS_WRITE: return L"写本地文件";
+        case AA_SHELL:    return L"执行命令（PowerShell / cmd / 代码）";
+        case AA_SYS:      return L"修改系统设置";
+        case AA_FS_READ:  return L"读本地文件";
+    }
+    return L"操作";
+}
+// 危险级只认写文件/跑命令/改系统；读文件与页内动作用同一条常规规则
+static bool AgentActDangerous(int a) {
+    return a == AA_FS_WRITE || a == AA_SHELL || a == AA_SYS;
+}
+
+static DWORD AgentLoadPerm() {
+    DWORD v = 31;   // 默认细项全开（三档模式才是总闸）
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        DWORD sz = sizeof(v), ty = 0;
+        if (RegQueryValueExW(k, L"AgentPerm", nullptr, &ty, (LPBYTE)&v, &sz) != ERROR_SUCCESS) v = 31;
+        RegCloseKey(k);
+    }
+    return v;
+}
+
+static void AgentSavePerm(DWORD mask) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
+        RegSetValueExW(k, L"AgentPerm", 0, REG_DWORD, (LPBYTE)&mask, sizeof(mask));
+        RegCloseKey(k);
+    }
+}
+
+static bool AgentPerm(DWORD bit) { return (AgentLoadPerm() & bit) != 0; }
+
+static DWORD AgentLoadMode() {
+    DWORD v = AGM_AUTO;
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        DWORD sz = sizeof(v), ty = 0;
+        if (RegQueryValueExW(k, L"AgentMode", nullptr, &ty, (LPBYTE)&v, &sz) != ERROR_SUCCESS) v = AGM_AUTO;
+        if (v > AGM_AUTO) v = AGM_AUTO;
+        RegCloseKey(k);
+    }
+    return v;
+}
+
+static void AgentSaveMode(DWORD m) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
+        RegSetValueExW(k, L"AgentMode", 0, REG_DWORD, (LPBYTE)&m, sizeof(m));
+        RegCloseKey(k);
+    }
+}
+
+// 记忆文件：data\agentmem.ini，宽字符按行存 "act|detail|1"，1=同意 0=绝对不允许
+// 记忆文件：%LOCALAPPDATA%\DajuPet\agentmem.ini，宽字符按行存 "act|detail|1"，1=同意 0=绝对不允许
+static std::wstring AgentMemPath() {
+    std::wstring d = DataDir();                        // ...\DajuPet\BrowserData
+    size_t p = d.rfind(L'\\');
+    if (p != std::wstring::npos) d = d.substr(0, p);   // 提到 ...\DajuPet
+    return d + L"\\agentmem.ini";
+}
+
+static std::vector<std::wstring> AgentMemLines() {
+    std::vector<std::wstring> out;
+    FILE* f = _wfopen(AgentMemPath().c_str(), L"rb");
+    if (!f) return out;
+    std::wstring all;
+    wchar_t buf[512];
+    size_t n = 0;
+    while ((n = fread(buf, sizeof(wchar_t), 512, f)) > 0) all.append(buf, n);
+    fclose(f);
+    size_t pos = 0;
+    while (pos <= all.size()) {
+        size_t e = all.find(L'\n', pos);
+        std::wstring line = (e == std::wstring::npos) ? all.substr(pos) : all.substr(pos, e - pos);
+        while (!line.empty() && line.back() == L'\r') line.pop_back();
+        if (!line.empty()) out.push_back(line);
+        if (e == std::wstring::npos) break;
+        pos = e + 1;
+    }
+    return out;
+}
+
+static void AgentMemSaveLines(const std::vector<std::wstring>& lines) {
+    FILE* f = _wfopen(AgentMemPath().c_str(), L"wb");
+    if (!f) return;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        fwrite(lines[i].c_str(), sizeof(wchar_t), lines[i].size(), f);
+        fwrite(L"\r\n", sizeof(wchar_t), 2, f);
+    }
+    fclose(f);
+}
+
+static std::wstring AgentMemKey(int a, const std::wstring& d) {
+    std::wstring det = d;
+    ReplaceAll(det, L"|", L"/");
+    ReplaceAll(det, L"\r", L" ");
+    ReplaceAll(det, L"\n", L" ");
+    return std::to_wstring(a) + L"|" + det;
+}
+
+static int AgentMemGet(int a, const std::wstring& d) {
+    std::wstring key = AgentMemKey(a, d);
+    std::vector<std::wstring> ls = AgentMemLines();
+    for (size_t i = 0; i < ls.size(); ++i) {
+        std::vector<std::wstring> p = SplitW(ls[i], L'|');
+        if (p.size() >= 3) {
+            std::wstring k2 = p[0] + L"|";
+            std::wstring det = ls[i].substr(0, ls[i].rfind(L'|'));
+            if (det == key) return _wtoi(p[p.size() - 1].c_str()) ? 1 : 0;
+        }
+    }
+    return -1;
+}
+
+static void AgentMemSet(int a, const std::wstring& d, int val) {
+    if (a < 0) return;
+    std::wstring key = AgentMemKey(a, d);
+    std::vector<std::wstring> ls = AgentMemLines();
+    std::wstring newLine = key + L"|" + (val ? L"1" : L"0");
+    bool done = false;
+    for (size_t i = 0; i < ls.size(); ++i) {
+        size_t lastSep = ls[i].rfind(L'|');
+        if (lastSep == std::wstring::npos) continue;
+        if (ls[i].substr(0, lastSep) == key) { ls[i] = newLine; done = true; break; }
+    }
+    if (!done) ls.push_back(newLine);
+    AgentMemSaveLines(ls);
+}
+
+// 决策：1=放行 0=拒绝 -1=需要用户确认
+static int AgentDecide(int a, const std::wstring& d) {
+    if (a == AA_SYS) return 0;                    // 改系统一律拦，不提权（任何模式）
+    DWORD mode = AgentLoadMode();
+    if (mode == AGM_ALLOW) return 1;              // 始终同意：常规+命令都放，系统类已在上面拦掉
+    // 需要询问的档（自动询问 / 始终询问）都先认记忆：
+    // 只有这样才能让授权框里「绝对不允许并记住」在「始终询问」档下也真的生效
+    int mem = AgentMemGet(a, d);
+    if (mem >= 0) return mem;
+    if (mode == AGM_ASK) return -1;               // 始终询问：没记过的一律问
+    if (!AgentActDangerous(a)) return 1;          // 自动询问：常规级直接放
+    return -1;
+}
+
+// 外壳授权确认回调（由 main.cpp 弹大橘确认面板）
+typedef void (*BrAgentAskFn)(int act, const wchar_t* name, const wchar_t* detail, void* ctx);
+static BrAgentAskFn g_agentAskFn = nullptr;
+static void* g_agentAskCtx = nullptr;
+static std::function<void()> g_agentPendingDo;
+static int g_agentPendingAct = -1;
+static std::wstring g_agentPendingDetail;
+
+void BrowserSetAgentAskHook(BrAgentAskFn fn, void* ctx) {
+    g_agentAskFn = fn;
+    g_agentAskCtx = ctx;
+}
+
+bool AgentGuard(int a, const std::wstring& d, const std::function<void()>& doIt) {
+    int r = AgentDecide(a, d);
+    if (r == 1) {
+        if (doIt) doIt();
+        Blog("agent allow %d %s", a, W2A(d).c_str());
+        return true;
+    }
+    if (r == 0) {
+        PageToast(std::wstring(L"大橘不允许这次「") + AgentActName(a) + L"」");
+        Blog("agent deny %d %s", a, W2A(d).c_str());
+        return false;
+    }
+    g_agentPendingDo = doIt;
+    g_agentPendingAct = a;
+    g_agentPendingDetail = d;
+    Blog("agent ask %d %s", a, W2A(d).c_str());
+    if (g_agentAskFn) g_agentAskFn(a, AgentActName(a), d.c_str(), g_agentAskCtx);
+    else PageToast(L"等待授权：请到大橘菜单里确认");
+    return false;
+}
+
+// 外壳点了「允许一次 / 一直允许 / 绝对不允许」后回调
+void BrowserAgentAnswer(int allow, int remember) {
+    int a = g_agentPendingAct;
+    std::wstring d = g_agentPendingDetail;
+    std::function<void()> doIt = g_agentPendingDo;
+    g_agentPendingDo = nullptr;
+    g_agentPendingAct = -1;
+    g_agentPendingDetail.clear();
+    if (allow) {
+        if (remember) AgentMemSet(a, d, 1);
+        Blog("agent granted %d %s remember=%d", a, W2A(d).c_str(), remember);
+        if (doIt) doIt();
+    } else {
+        if (remember) AgentMemSet(a, d, 0);
+        Blog("agent refused %d %s remember=%d", a, W2A(d).c_str(), remember);
+        PageToast(L"已拒绝这次操作");
+    }
+}
+
+void BrowserAgentPermPage() {
+    DWORD m = AgentLoadPerm();
+    DWORD mode = AgentLoadMode();
+    auto rdo = [&](DWORD v, const wchar_t* id, const wchar_t* title, const wchar_t* desc) {
+        return std::wstring(L"<label style='display:block;padding:12px 0;border-bottom:1px dashed #f0e2d2'>"
+            L"<input type='radio' name='m' id='") + id + L"' style='width:auto;margin-right:8px'>"
+            L"<b>" + title + L"</b><div class='kv' style='margin-left:26px'>" + desc + L"</div></label>";
+    };
+    auto cb = [&](DWORD bit, const wchar_t* id, const wchar_t* title, const wchar_t* desc) {
+        return std::wstring(L"<label style='display:block;padding:8px 0'>"
+            L"<input type='checkbox' id='") + id + L"' style='width:auto;margin-right:8px'>"
+            L"<b>" + title + L"</b><div class='kv' style='margin-left:26px'>" + desc + L"</div></label>";
+    };
+    std::wstring h = L"<!doctype html><meta charset='utf-8'>" + SecPageCss() +
+        L"<div class='card'><h2>大橘 Agent · 权限设置</h2>"
+        L"<div class='kv'>选一个总档位，决定大橘 AI 动手前要不要先问你。</div><br>";
+    h += rdo(AGM_ASK,   L"m0", L"始终询问",   L"任何动作都先弹确认框：访问网站、读页面、点击、填表、读写本地文件、跑命令。点「允许一次」才执行；选过「同意/绝对不允许并记住」的同类操作，以后按记忆走、不再弹框。");
+    h += rdo(AGM_ALLOW, L"m1", L"始终同意",   L"常规动作直接放行：访问互联网、改本地文件、跑 PowerShell / cmd / 代码。改系统设置、需要管理员权限的一律拦下（大橘不会去申请提权）。");
+    h += rdo(AGM_AUTO,  L"m2", L"自动询问",   L"只有危险动作才问：写本地文件、跑命令、改系统。选「同意」或「绝对不允许」会被记住，下次同类操作不再打扰。");
+    h += L"<div class='kv' style='margin-top:14px'><b>页内动作细项</b>（只约束大橘浏览器自己的页面）</div>";
+    h += cb(AGP_READ,  L"p1", L"读页面正文",   L"允许 AI 取当前页文字当资料（页面里的私密内容会进模型上下文）");
+    h += cb(AGP_CLICK, L"p2", L"点击页面元素", L"允许按可见文字找按钮/链接并点击（不点系统弹窗）");
+    h += cb(AGP_TYPE,  L"p3", L"填表单",       L"允许按输入框提示文字填值；密码框只在保险箱填充流程里动");
+    h += cb(AGP_OPEN,  L"p4", L"打开新地址",   L"允许 AI 直接在面板里导航到某个网址（仍走证书/明文检查）");
+    h += cb(AGP_SHOT,  L"p5", L"截图",         L"允许 AI 截当前页面存进 browser 目录");
+    h += L"<div class='kv' style='margin-top:10px;color:#8a7a6a'>已记住的允许/拒绝：" + std::to_wstring((int)AgentMemLines().size()) +
+         L" 条　<button class='ghost' onclick=\"chrome.webview.postMessage('agent:memclear')\">清空记忆</button></div>";
+    h += L"<br><button onclick='save()'>保存权限</button>"
+         L"<button class='ghost' onclick=\"chrome.webview.postMessage('home')\">返回首页</button>"
+         L"<script>function save(){var m=0;"
+         L"if(document.getElementById('p1').checked)m|=1;if(document.getElementById('p2').checked)m|=2;"
+         L"if(document.getElementById('p3').checked)m|=4;if(document.getElementById('p4').checked)m|=8;"
+         L"if(document.getElementById('p5').checked)m|=16;"
+         L"var mode=document.getElementById('m0').checked?0:(document.getElementById('m1').checked?1:2);"
+         L"chrome.webview.postMessage('agent:save:'+mode+':'+m);}"
+         // 状态回填用 JS 赋值（HTML 里写 checked 属性在部分内核版本下不生效）
+         L"document.getElementById('p1').checked=!!(" + std::to_wstring(m) + L"&1);"
+         L"document.getElementById('p2').checked=!!(" + std::to_wstring(m) + L"&2);"
+         L"document.getElementById('p3').checked=!!(" + std::to_wstring(m) + L"&4);"
+         L"document.getElementById('p4').checked=!!(" + std::to_wstring(m) + L"&8);"
+         L"document.getElementById('p5').checked=!!(" + std::to_wstring(m) + L"&16);"
+         L"document.getElementById('m" + std::to_wstring(mode) + L"').checked=true;"
+         L"</script></div>";
+    g_curKind = L"agent";
+    g_sh.title = L"Agent 权限";
+    NavBuiltin(h);
+    Blog("agent perm page mode=%lu mask=%lu", (unsigned long)mode, (unsigned long)m);
+}
+
+static bool AgentScript(const std::wstring& js) {
+    if (!g_sh.wv) { PageToast(L"浏览器还没起来喵"); return false; }
+    g_sh.wv->ExecuteScript(js.c_str(), nullptr);
+    return true;
+}
+
+bool BrowserAgentClickText(const wchar_t* text) {
+    if (!g_sh.wv) return false;
+    if (!AgentPerm(AGP_CLICK)) { PageToast(L"Agent 的「点击」权限没开"); Blog("agent click denied"); return false; }
+    std::wstring t = text ? text : L"";
+    return AgentGuard(AA_CLICK, L"点击「" + t + L"」", [t]() {
+        std::wstring js = L"(function(){var t=" + JsQuote(t) + L";if(!t)return;"
+            L"var all=document.querySelectorAll('a,button,[role=button],input[type=submit],input[type=button],li,div,span');"
+            L"var best=null,bes=1e9;"
+            L"for(var i=0;i<all.length;i++){var e=all[i];var s=(e.innerText||e.value||'').trim();"
+            L"if(!s||s.length>60)continue;if(s.indexOf(t)<0)continue;"
+            L"var sz=(e.offsetWidth||0)*(e.offsetHeight||0);if(sz>0&&sz<bes){bes=sz;best=e;}}"
+            L"if(best){best.scrollIntoView({block:'center'});var r=best.getBoundingClientRect();"
+            L"var x=r.left+r.width/2,y=r.top+r.height/2;var o={bubbles:true,cancelable:true,clientX:x,clientY:y,view:window};"
+            L"try{best.dispatchEvent(new MouseEvent('mousedown',o));best.dispatchEvent(new MouseEvent('mouseup',o));"
+            L"best.dispatchEvent(new MouseEvent('click',o));}catch(e){try{best.click();}catch(x){}}"
+            L"chrome.webview.postMessage('agent:act:click|'+(best.innerText||'').trim().slice(0,30));}"
+            L"else{chrome.webview.postMessage('agent:act:click|NOTFOUND');}})();";
+        AgentScript(js);
+    });
+}
+
+bool BrowserAgentTypeText(const wchar_t* label, const wchar_t* text) {
+    if (!g_sh.wv) return false;
+    if (!AgentPerm(AGP_TYPE)) { PageToast(L"Agent 的「填表」权限没开"); Blog("agent type denied"); return false; }
+    std::wstring lb = label ? label : L"", tv = text ? text : L"";
+    return AgentGuard(AA_TYPE, L"在「" + lb + L"」里填 " + tv, [lb, tv]() {
+        std::wstring js = L"(function(){var L=" + JsQuote(lb) + L",V=" + JsQuote(tv) + L";"
+            L"var ins=document.querySelectorAll('input,textarea,select');var hit=null;"
+            L"for(var i=0;i<ins.length;i++){var e=ins[i];if(e.type==='password')continue;"
+            L"var tag=((e.placeholder||'')+' '+(e.name||'')+' '+(e.id||'')+' '+(e.getAttribute('aria-label')||'')).toLowerCase();"
+            L"if(L&&tag.indexOf(L.toLowerCase())<0)continue;hit=e;break;}"
+            L"if(hit){hit.focus();hit.value=V;hit.dispatchEvent(new Event('input',{bubbles:true}));"
+            L"hit.dispatchEvent(new Event('change',{bubbles:true}));"
+            L"chrome.webview.postMessage('agent:act:type|ok');}else{chrome.webview.postMessage('agent:act:type|NOTFOUND');}})();";
+        AgentScript(js);
+    });
+}
+
+bool BrowserAgentOpenUrl(const wchar_t* url) {
+    if (!AgentPerm(AGP_OPEN)) { PageToast(L"Agent 的「打开新地址」权限没开"); Blog("agent open denied"); return false; }
+    if (!url || !*url) return false;
+    std::wstring u = url;
+    return AgentGuard(AA_NAV, L"访问 " + u, [u]() { NavToUrl(u); });
+}
+
+bool BrowserAgentReadPage() {
+    if (!g_sh.wv) return false;
+    if (!AgentPerm(AGP_READ)) { PageToast(L"Agent 的「读页面」权限没开"); Blog("agent read denied"); return false; }
+    std::wstring cur = g_sh.url;
+    return AgentGuard(AA_READ, std::wstring(L"读取当前页内容（") + (cur.empty() ? L"内置页" : cur) + L"）", []() {
+        AgentScript(L"(function(){var t='';(function(){try{t=(document.body&&document.body.innerText)||'';}catch(e){}})();"
+                    L"chrome.webview.postMessage('agent:page:'+t.slice(0,20000));})();");
+    });
+}
+
+std::wstring BrowserAgentPageText() { return g_agentPageText; }
+
+// ============================================================================
+//  build26.6：Agent 真实执行入口
+//  ---------------------------------------------------------------------------
+//  三个动作：跑命令（AA_SHELL）、写文件（AA_FS_WRITE）、读文件（AA_FS_READ）。
+//  全部先过 AgentCmdIsSys / AgentPathIsSys 的系统级判定：命中即 AA_SYS，
+//  AgentDecide 在任何档位都直接返回 0 —— 不弹框、不提权、不模拟 UAC。
+//  真正执行时捕获命令输出（管道 + 30 秒超时强杀），结果经外壳回调回显。
+// ============================================================================
+
+typedef void (*BrAgentExecFn)(const wchar_t* result, void* ctx);
+static BrAgentExecFn g_agentExecFn = nullptr;
+static void*          g_agentExecCtx = nullptr;
+
+void BrowserSetAgentExecHook(BrAgentExecFn fn, void* ctx) {
+    g_agentExecFn = fn;
+    g_agentExecCtx = ctx;
+}
+
+// 执行结果统一出口：有外壳回调就交给外壳（显示到 AI 对话），否则只弹提示
+static void AgentExecReport(const std::wstring& r) {
+    Blog("agent exec: %s", W2A(r.substr(0, 300)).c_str());
+    if (g_agentExecFn) { g_agentExecFn(r.c_str(), g_agentExecCtx); return; }
+    PageToast(r.size() > 260 ? r.substr(0, 260) + L"…" : r);
+}
+
+// ---- 系统级命令识别：命中即 AA_SYS，任何档位直接拒（不改系统、不提权）----
+static bool AgentCmdIsSys(const std::wstring& cmd) {
+    std::wstring s;
+    s.reserve(cmd.size());
+    for (size_t i = 0; i < cmd.size(); ++i) s += (wchar_t)towlower(cmd[i]);
+    static const wchar_t* keys[] = {
+        L"reg add", L"reg delete", L"reg import", L"reg restore",   // 注册表写入
+        L"sc create", L"sc delete", L"sc config", L"sc stop",       // 服务
+        L"schtasks",                                                 // 计划任务
+        L"net user", L"net localgroup", L"net accounts",             // 账户 / 共享
+        L"shutdown", L"bcdedit", L"diskpart", L"format ", L"cipher /w",
+        L"takeown", L"icacls", L"cacls", L"attrib +s",
+        L"runas",                                                    // 任何提权请求
+        L" -verb runas", L"start-process -verb",
+        L"c:\\windows", L"%systemroot%", L"%windir%", L"hkml", L"hklm\\", L"\\system32\\",
+        L"vssadmin", L"wbadmin", L"fsutil", L"mountvol",
+    };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
+        if (s.find(keys[i]) != std::wstring::npos) return true;
+    return false;
+}
+
+// ---- 系统目录写保护：这三个地方写文件一律当改系统处理 ----
+static bool AgentPathIsSys(const std::wstring& path) {
+    std::wstring s;
+    s.reserve(path.size());
+    for (size_t i = 0; i < path.size(); ++i) s += (wchar_t)towlower(path[i]);
+    static const wchar_t* keys[] = {
+        L"\\windows\\", L"\\program files", L"\\programdata\\microsoft",
+        L"\\system32", L"\\syswow64", L"\\driverstore", L"\\windows"
+    };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
+        if (s.find(keys[i]) != std::wstring::npos) return true;
+    return false;
+}
+
+// 把宽字符绝对值化（相对路径按当前目录展开）
+static std::wstring AgentAbsPath(const std::wstring& p) {
+    if (p.empty()) return p;
+    wchar_t buf[MAX_PATH * 2] = { 0 };
+    DWORD n = GetFullPathNameW(p.c_str(), MAX_PATH * 2, buf, nullptr);
+    if (n > 0 && n < MAX_PATH * 2) return std::wstring(buf);
+    return p;
+}
+
+static std::wstring AgentBytesToW(const std::string& b, UINT cp) {
+    if (b.empty()) return std::wstring();
+    int n = MultiByteToWideChar(cp, 0, b.c_str(), (int)b.size(), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(cp, 0, b.c_str(), (int)b.size(), &w[0], n);
+    return w;
+}
+
+// ---- 跑命令：cmd /c + CREATE_NO_WINDOW，管道捕获输出，30 秒超时强杀 ----
+static bool AgentShellRaw(const std::wstring& cmd, std::wstring& out, DWORD timeoutMs = 30000) {
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa); sa.lpSecurityDescriptor = nullptr; sa.bInheritHandle = TRUE;
+    HANDLE rp = nullptr, wp = nullptr;
+    if (!CreatePipe(&rp, &wp, &sa, 0)) { out = L"（创建管道失败）"; return false; }
+    SetHandleInformation(rp, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = wp; si.hStdError = wp; si.hStdInput = nullptr;
+
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    std::wstring line = L"cmd.exe /c " + cmd;
+    BOOL ok = CreateProcessW(nullptr, (LPWSTR)line.data(), nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(wp);
+    if (!ok) {
+        CloseHandle(rp);
+        out = L"（启动命令失败，错误码 " + std::to_wstring(GetLastError()) + L"）";
+        return false;
+    }
+
+    std::string buf;
+    const size_t kMaxBytes = 256 * 1024;      // 输出上限，防模型刷屏 / 内存爆
+    DWORD t0 = GetTickCount();
+    bool timedOut = false;
+    char tmp[4096];
+    while (true) {
+        DWORD avail = 0;
+        if (PeekNamedPipe(rp, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            DWORD want = avail > 4096 ? 4096 : avail;
+            DWORD got = 0;
+            if (ReadFile(rp, tmp, want, &got, nullptr) && got) {
+                if (buf.size() < kMaxBytes) buf.append(tmp, got);
+            }
+            continue;
+        }
+        if (WaitForSingleObject(pi.hProcess, 40) == WAIT_OBJECT_0) {
+            DWORD got = 0;
+            while (ReadFile(rp, tmp, 4096, &got, nullptr) && got) {
+                if (buf.size() < kMaxBytes) buf.append(tmp, got); else break;
+            }
+            break;
+        }
+        if (GetTickCount() - t0 > timeoutMs) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 200);
+            timedOut = true;
+            break;
+        }
+    }
+    CloseHandle(rp);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    out = AgentBytesToW(buf, 936);                       // cmd 输出默认 GBK
+    if (out.empty() && !buf.empty()) out = AgentBytesToW(buf, CP_UTF8);
+    if (buf.size() >= kMaxBytes) out += L"\n…（输出过长已截断）";
+    if (timedOut) out += L"\n（超过 30 秒未结束，大橘已强制结束）";
+    if (out.empty()) out = L"（命令没有任何输出）";
+    return true;
+}
+
+bool BrowserAgentRunCmd(const wchar_t* cmd) {
+    if (!cmd || !*cmd) return false;
+    std::wstring c = cmd;
+    int act = AgentCmdIsSys(c) ? AA_SYS : AA_SHELL;
+    std::wstring detail = c.size() > 120 ? c.substr(0, 120) + L"…" : c;
+    return AgentGuard(act, detail, [c, detail]() {
+        std::wstring out;
+        bool ok = AgentShellRaw(c, out);
+        std::wstring r = L"[大橘执行命令] " + detail + L"\n" + out;
+        if (!ok) r = L"[大橘执行命令失败] " + detail + L"\n" + out;
+        AgentExecReport(r);
+    });
+}
+
+bool BrowserAgentWriteFile(const wchar_t* path, const wchar_t* content) {
+    if (!path || !*path) return false;
+    std::wstring p = AgentAbsPath(path);
+    std::wstring c = content ? content : L"";
+    int act = AgentPathIsSys(p) ? AA_SYS : AA_FS_WRITE;
+    return AgentGuard(act, p, [p, c]() {
+        // 已存在就先留一份带时间戳的备份，改坏了还能回退
+        std::wstring bak;
+        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            SYSTEMTIME st; GetLocalTime(&st);
+            wchar_t suf[64];
+            swprintf(suf, 64, L".bak_%04d%02d%02d_%02d%02d%02d",
+                     (int)st.wYear, (int)st.wMonth, (int)st.wDay,
+                     (int)st.wHour, (int)st.wMinute, (int)st.wSecond);
+            bak = p + suf;
+            if (!CopyFileW(p.c_str(), bak.c_str(), FALSE)) bak.clear();
+        }
+        std::string u8 = W2A(c);                        // 统一 UTF-8，不带 BOM
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            AgentExecReport(L"[大橘写文件失败] " + p + L"\n打不开文件，错误码 " +
+                            std::to_wstring(GetLastError()));
+            return;
+        }
+        DWORD wrote = 0;
+        BOOL bok = WriteFile(h, u8.data(), (DWORD)u8.size(), &wrote, nullptr);
+        CloseHandle(h);
+        std::wstring r = bok
+            ? (L"[大橘写文件] " + p + L"\n已写入 " + std::to_wstring((unsigned long long)wrote) + L" 字节" +
+               (bak.empty() ? std::wstring() : (L"，原文件已备份为 " + bak + L"。")))
+            : (L"[大橘写文件失败] " + p + L"\n写入失败，错误码 " + std::to_wstring(GetLastError()));
+        AgentExecReport(r);
+    });
+}
+
+bool BrowserAgentReadFile(const wchar_t* path) {
+    if (!path || !*path) return false;
+    std::wstring p = AgentAbsPath(path);
+    return AgentGuard(AA_FS_READ, p, [p]() {
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            AgentExecReport(L"[大橘读文件失败] " + p + L"\n打不开文件，错误码 " +
+                            std::to_wstring(GetLastError()));
+            return;
+        }
+        std::string buf;
+        const size_t kMaxBytes = 1024 * 1024;
+        char tmp[4096]; DWORD got = 0;
+        while (ReadFile(h, tmp, 4096, &got, nullptr) && got) {
+            if (buf.size() < kMaxBytes) buf.append(tmp, got); else break;
+        }
+        CloseHandle(h);
+        std::wstring w = AgentBytesToW(buf, CP_UTF8);
+        if (w.empty() && !buf.empty()) w = AgentBytesToW(buf, 936);   // 老 GBK 文本兜底
+        if (w.empty()) w = L"（空文件或无法按文本解读）";
+        AgentExecReport(L"[大橘读文件] " + p + L"\n" + w);
+    });
+}
+
+

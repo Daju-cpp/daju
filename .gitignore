@@ -1,0 +1,8 @@
+# build artifacts produced by build.ps1 / windres
+*.o
+*.obj
+*.pdb
+*.map
+*.log
+*.exe
+*.dll
