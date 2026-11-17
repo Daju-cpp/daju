@@ -4966,7 +4966,7 @@ static const std::vector<GlassCtrl>& AIControls() {
         cfg.push_back({GC::BUTTON, IDC_AI_CLOSE, {368,470,440,500}, L"关闭", NULL});
     }
     if (chat.empty()) {
-        chat.push_back({GC::LABEL, 0, {20,14,300,40}, L"大橘 AI", NULL});
+        chat.push_back({GC::LABEL, 0, {20,14,352,40}, L"大橘 AI", NULL});
         chat.push_back({GC::BUTTON, IDC_AI_RESET, {390,14,442,40}, L"重置", NULL});
         chat.push_back({GC::TEXT, IDC_AI_REPLY, {20,72,440,392}, L"", NULL});        // 回复区（多行自动换行，避开顶部状态行）
         chat.push_back({GC::TEXT, IDC_AI_ATTACHLIST, {20,394,300,422}, L"", NULL});   // 附件文件名列表
@@ -5848,6 +5848,13 @@ static std::wstring ControlText(int id) {
     }
     if (id == IDC_AI_REPLY) {
         if (!g_aiReply.empty()) return g_aiReply;
+        // build26.7：空态文案按通道分支。云端从来没有「本地服务」这回事，
+        // 旧文案会把选好云端的人引去启动 Ollama，直接把「云端用不成」的错觉做实。
+        if (AiModeIsCloud()) {
+            if (g_aiCfg.apiKey.empty())
+                return L"云端接口已经选好，但还没填 API Key。\n点下方「换接口」→ 在那张接口卡片上点「申请 Key」，\n跳到对应平台创建，复制回来粘进 Key 框、点「保存这一份」，\n再回来发送即可。";
+            return L"云端接口已就绪，直接输入问题发送。\n支持发送：文字、图片、Word、Excel。\n（图片 / 文档会先在本机解析成文字再上传。）";
+        }
         // 空态文案跟随真实探测状态，不写死「已连接」，避免与顶部状态行矛盾
         if (g_aiDetecting)
             return L"正在检测本地 AI 服务…\n（Ollama 默认端口 11434，llama.cpp server 默认 8080）";
