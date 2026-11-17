@@ -533,6 +533,11 @@ static bool       g_aiBusy = false;        // 后台请求进行中（防重复�
 static std::wstring g_aiStatus;            // 本地 AI 探测状态提示（面板顶部显示）
 static bool       g_aiStatusOk = false;    // 探测成功为 true（绿），失败为 false（橙）
 static bool       g_aiDetecting = false;   // 探测进行中
+// build26.7：点「大橘 AI」先选通道。-1 未指定（沿用配置判断）；0 本地；1 云端。
+static int        g_aiForceMode = -1;
+static bool AiModeIsCloud() {
+    return g_aiForceMode >= 0 ? (g_aiForceMode == 1) : BrowserAiIsCloud();
+}
 static bool       g_aiReady = false;       // 本地AI配置已就绪（true=打开直达对话页）
 static int        g_aiState = 0;           // 0=配置页  1=对话页
 static std::vector<std::wstring> g_aiAttach;   // 对话页已选附件路径（图片/Word/Excel/文字）
@@ -8930,7 +8935,7 @@ static void AiSend() {
         for (auto& f : g_aiAttach) full += L"\n\n" + AiExtractFile(f);
     if (full.empty()) return;   // 无文字且无附件
     // build26.6：云端接口没填 Key 就别发出去 —— 原来会发一个注定 401 的请求，只回一句"出错了"
-    if (BrowserAiIsCloud() && g_aiCfg.apiKey.empty()) {
+    if (AiModeIsCloud() && g_aiCfg.apiKey.empty()) {
         g_aiStatus = L"当前接口：" + std::wstring(BrowserAiActiveLabel()) + L"，还没填 API Key（点「换接口」填上再发）";
         g_aiStatusOk = false;
         if (g_aiWnd) InvalidateRect(g_aiWnd, NULL, TRUE);
@@ -8967,22 +8972,56 @@ static void AiStartDetect() {
     HANDLE hDet = CreateThread(NULL, 0, AiDetectThreadProc, NULL, 0, NULL);
     if (hDet) CloseHandle(hDet);
 }
+static void CreateAISheet();   // 前置声明：下面的入口菜单要先调用它
+// build26.7：点「大橘 AI」先弹出一个小菜单，选云端还是本地，再进对应面板
+static void AiOpenWithModeMenu() {
+    if (g_aiWnd) { SetForegroundWindow(g_aiWnd); return; }
+    HWND owner = GetForegroundWindow();
+    if (!owner) owner = GetActiveWindow();
+    HMENU m = CreatePopupMenu();
+    if (!m) { g_aiForceMode = 1; CreateAISheet(); return; }
+    AppendMenuW(m, MF_STRING, 1, L"云端 AI（DeepSeek / OpenAI 兼容 · 可多接口）");
+    AppendMenuW(m, MF_STRING, 2, L"本地 AI（Ollama / llama.cpp）");
+    POINT pt; GetCursorPos(&pt);
+    int cmd = 0;
+    if (owner) {
+        SetForegroundWindow(owner);   // 不前置时弹出菜单可能关不掉
+        cmd = (int)TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN,
+                                  pt.x, pt.y, 0, owner, NULL);
+    }
+    DestroyMenu(m);
+    if (cmd == 1)      g_aiForceMode = 1;   // 云端
+    else if (cmd == 2) g_aiForceMode = 0;   // 本地
+    else return;                            // 取消：什么都不做
+    CreateAISheet();
+}
 static void CreateAISheet() {
     if (g_aiWnd) { SetForegroundWindow(g_aiWnd); return; }
     g_aiCfg = AiLoadConfig();          // 打开面板时载入注册表配置
     bool cloudOk = BrowserAiProfileFill(g_aiCfg);     // 再盖一层：用「浏览器 AI 设置」里选中的那份（两边共用一套接口）
+    bool isCloud = AiModeIsCloud();    // build26.7：以入口菜单的选择为准
+    if (!isCloud) {
+        // 本地模式：接口强制指向本机，避免上一次的云端 url/key 混进来
+        g_aiCfg.engine = 0;
+        g_aiCfg.baseUrl = L"http://127.0.0.1:11434";
+        g_aiCfg.model   = L"qwen2.5";
+        g_aiCfg.apiKey.clear();
+        cloudOk = false;
+    }
     g_aiReady = AiLoadReady();         // 已保存过配置 → 直接进对话页；否则进配置页
     g_aiState = g_aiReady ? 1 : 0;
     // build26.6：选中的是云端接口就按云端走，不再无条件探测本地。
-    // 原来一开面板就探 Ollama/llama.cpp，探测失败把状态写成「未检测到本地 AI 服务」，
-    // 已经配好的云端接口被这句话挡住；探测成功还会清掉云端 key。
-    if (g_aiState == 1 && !g_aiDetecting && g_aiStatus.empty()) {
-        if (BrowserAiIsCloud()) {
+    // build26.7：每次进面板都重算状态，否则上一次「未检测到本地 AI 服务」的红字会残留、把云端挡住。
+    g_aiStatus.clear();
+    g_aiStatusOk = true;
+    g_aiDetecting = false;
+    if (g_aiState == 1) {
+        if (isCloud) {
             g_aiStatus = L"当前接口：" + std::wstring(BrowserAiActiveLabel()) +
                          (cloudOk ? L"，可直接对话" : L"，还没填 API Key（点「换接口」去填）");
             g_aiStatusOk = cloudOk;
         } else {
-            AiStartDetect();               // 只选了本地接口才去探 Ollama / llama.cpp
+            AiStartDetect();               // 只有本地模式才去探 Ollama / llama.cpp
         }
     }
     // build23o：高度 510→528。配置页「关闭」矩形 470..500 离面板边只有 10px，和待办/日历同属一类贴边。
@@ -9311,7 +9350,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 if (res) {
                     if (res->ok) {
                         // build26.6：当前选的是云端接口就不回写，否则探测到本地服务会把云端 key 清空、地址顶成本地
-                        if (!BrowserAiIsCloud()) {
+                        if (!AiModeIsCloud()) {
                             g_aiCfg.baseUrl = res->addr; g_aiCfg.model = res->model; g_aiCfg.apiKey.clear();
                             std::wstring kind = (res->addr == L"http://127.0.0.1:11434") ? L"Ollama" : L"llama.cpp";
                             g_aiStatus = L"已检测到本地 AI（" + kind + L" " + res->addr + L"），模型 " + res->model + L"，可直接对话";
@@ -10048,7 +10087,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                         case IDM_TOMATO: CreatePomoSheet(); break;
                         case IDM_TODO: CreateTodoSheet(); break;
                         case IDM_CLIPBOARD: CreateClipSheet(); break;
-                        case IDM_AI: if (IsAIEntryEnabled()) CreateAISheet(); break;
+                        case IDM_AI: if (IsAIEntryEnabled()) AiOpenWithModeMenu(); break;
                         case IDM_AFFECTION: ShowAffection(); break;
                         // build25：今日小结（气泡 + 存一条便签）；大橘口袋（收纳箱面板）
                         case IDM_SUMMARY: ShowTodaySummary(); break;
@@ -10921,7 +10960,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case IDM_TOMATO: CreatePomoSheet(); break;
                 case IDM_TODO: CreateTodoSheet(); break;
                 case IDM_CLIPBOARD: CreateClipSheet(); break;
-                case IDM_AI: if (IsAIEntryEnabled()) CreateAISheet(); break;
+                case IDM_AI: if (IsAIEntryEnabled()) AiOpenWithModeMenu(); break;
                 case IDM_AFFECTION: ShowAffection(); break;
                 case IDM_SUMMARY: ShowTodaySummary(); break;      // build25：今日小结
                 case IDM_EXPORT: ExportBackup(); break;           // build25：真备份
