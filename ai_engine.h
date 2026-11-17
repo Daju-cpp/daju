@@ -38,4 +38,9 @@ void     AiSaveConfig(const AiConfig& cfg);
 // 成功返回 true 并填服务地址 outAddr 与第一个可用模型 outModel；失败返回 false 并写 err。
 bool AiDetectLocal(std::wstring& outAddr, std::wstring& outModel, std::wstring& err);
 
+// 查云端账户状态（DeepSeek 专有 /user/balance 端点）。
+// 支持的接口返回 true：outAvailable = is_available，outText = 可直接显示的一句中文。
+// 接口不支持该端点（OpenAI 等）或没 Key 时返回 false，调用方应保持原状、不提示。
+bool AiCloudBalance(const AiConfig& cfg, bool& outAvailable, std::wstring& outText);
+
 #endif // DAJU_AI_ENGINE_H

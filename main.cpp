@@ -8591,6 +8591,8 @@ static void RenderBrowserSheet(HWND hwnd) {
 // ---------- AI 对话（build17） ----------
 struct AiReq { AiConfig cfg; std::wstring user; };   // 拷贝配置，避免后台线程读共享状态
 struct AiDetectRes { bool ok; std::wstring addr, model; };   // 探测结果经消息传回主线程应用，避免跨线程写共享状态
+struct AiBalReq { AiConfig cfg; };
+struct AiBalRes { bool supported, avail; std::wstring text; };   // build26.7：云端账户状态（余额为 0 时提前拦住）
 
 // ---------- AI 附件 / 文件解析（build18：文字+图片+Word+Excel 离线解析） ----------
 static std::wstring U8W(const std::string& s) {   // UTF-8 字节串 → UTF-16
@@ -8995,6 +8997,20 @@ static void AiStartDetect() {
     HANDLE hDet = CreateThread(NULL, 0, AiDetectThreadProc, NULL, 0, NULL);
     if (hDet) CloseHandle(hDet);
 }
+// build26.7：后台查一次云端账户余额。余额为 0 时 DeepSeek 一律回 402，
+// 直接在面板上写明原因，省得用户以为「云端压根用不成」是程序坏了。
+static DWORD WINAPI AiBalThreadProc(LPVOID p) {
+    AiBalReq* req = (AiBalReq*)p;
+    bool sup = false, avail = true;
+    std::wstring text;
+    sup = AiCloudBalance(req->cfg, avail, text);
+    delete req;
+    AiBalRes* res = new AiBalRes;
+    res->supported = sup; res->avail = avail; res->text = text;
+    if (g_aiWnd) PostMessageW(g_aiWnd, AI_MSG_WM, 3, (LPARAM)res);
+    else delete res;
+    return 0;
+}
 static void CreateAISheet();   // 前置声明：通道选择面板选完要调它
 // build26.7：点「大橘 AI」先开大橘自绘的通道选择面板（云端 / 本地），再进对应对话面板
 static void AiOpenWithModeMenu() {
@@ -9027,6 +9043,11 @@ static void CreateAISheet() {
             g_aiStatus = L"当前接口：" + std::wstring(BrowserAiActiveLabel()) +
                          (cloudOk ? L"，可直接对话" : L"，还没填 API Key（点「换接口」去填）");
             g_aiStatusOk = cloudOk;
+            if (cloudOk) {                 // build26.7：有 Key 就顺手查余额，欠费直接在状态行点明
+                AiBalReq* bq = new AiBalReq; bq->cfg = g_aiCfg;
+                HANDLE hBal = CreateThread(NULL, 0, AiBalThreadProc, (LPVOID)bq, 0, NULL);
+                if (hBal) CloseHandle(hBal); else delete bq;
+            }
         } else {
             AiStartDetect();               // 只有本地模式才去探 Ollama / llama.cpp
         }
@@ -9373,6 +9394,15 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     delete res;
                 }
                 g_aiDetecting = false;
+            } else if (wp == 3) {                   // build26.7：云端账户状态查询完成
+                AiBalRes* res = (AiBalRes*)lp;
+                if (res) {
+                    if (res->supported && !res->avail && AiModeIsCloud()) {
+                        g_aiStatus = L"当前接口：" + std::wstring(BrowserAiActiveLabel()) + L" —— " + res->text;
+                        g_aiStatusOk = false;
+                    }
+                    delete res;
+                }
             }
             if (GetSheetKind(hwnd) == SheetKind::AI) RenderGlassSheet(hwnd);        // AI 回复完成刷新
             return 0;

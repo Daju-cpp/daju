@@ -196,6 +196,73 @@ bool AiDetectLocal(std::wstring& outAddr, std::wstring& outModel, std::wstring& 
     return false;
 }
 
+// ---------- 带 Bearer 鉴权的 GET（查云端账户余额） ----------
+static bool AiHttpGetAuth(const std::wstring& url, const std::wstring& token,
+                          std::string& outBody, DWORD timeoutMs) {
+    AiUrl u;
+    if (!AiParseUrl(url, u)) return false;
+    HINTERNET hNet = InternetOpenW(L"大橘桌宠/1.0 (AI)", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
+    if (!hNet) return false;
+    InternetSetOptionW(hNet, INTERNET_OPTION_CONNECT_TIMEOUT, &timeoutMs, sizeof(timeoutMs));
+    InternetSetOptionW(hNet, INTERNET_OPTION_RECEIVE_TIMEOUT, &timeoutMs, sizeof(timeoutMs));
+    InternetSetOptionW(hNet, INTERNET_OPTION_SEND_TIMEOUT, &timeoutMs, sizeof(timeoutMs));
+    HINTERNET hConn = InternetConnectW(hNet, u.host.c_str(), (INTERNET_PORT)u.port,
+                                       NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    if (!hConn) { InternetCloseHandle(hNet); return false; }
+    DWORD flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_KEEP_CONNECTION;
+    if (u.secure) flags |= INTERNET_FLAG_SECURE;
+    HINTERNET hReq = HttpOpenRequestW(hConn, L"GET", u.path.c_str(), NULL, NULL, NULL, flags, 0);
+    if (!hReq) { InternetCloseHandle(hConn); InternetCloseHandle(hNet); return false; }
+    std::wstring hdr = L"Authorization: Bearer " + token + L"\r\nAccept: application/json\r\n";
+    BOOL ok = HttpSendRequestW(hReq, hdr.c_str(), (DWORD)-1, NULL, 0);
+    bool gotOk = false;
+    if (ok) {
+        DWORD status = 0, slen = sizeof(status);
+        if (!HttpQueryInfoW(hReq, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &slen, NULL)) status = 0;
+        outBody.clear();
+        char rb[2048]; DWORD rd = 0;
+        while (InternetReadFile(hReq, rb, sizeof(rb), &rd) && rd > 0) {
+            outBody.append(rb, rd);
+            if (outBody.size() > 256 * 1024) break;
+        }
+        gotOk = (status == 200 && !outBody.empty());
+    }
+    InternetCloseHandle(hReq); InternetCloseHandle(hConn); InternetCloseHandle(hNet);
+    return gotOk;
+}
+
+// build26.7：进云端面板先查一次账户状态。用户一直以为「云端压根用不成」是程序坏了，
+// 实际多半是余额为 0，DeepSeek 直接回 402。提前说清楚，比让他发消息失败后再猜有用。
+bool AiCloudBalance(const AiConfig& cfg, bool& outAvailable, std::wstring& outText) {
+    outAvailable = true;
+    outText.clear();
+    if (cfg.apiKey.empty()) return false;
+    std::wstring base = cfg.baseUrl;
+    while (!base.empty() && base.back() == L'/') base.pop_back();
+    if (base.empty()) return false;
+    if (base.size() > 3 && base.substr(base.size() - 3) == L"/v1") base = base.substr(0, base.size() - 3);
+    std::string body;
+    if (!AiHttpGetAuth(base + L"/user/balance", cfg.apiKey, body, 6000)) return false;
+    int wn = MultiByteToWideChar(CP_UTF8, 0, body.c_str(), (int)body.size(), NULL, 0);
+    if (wn <= 0) return false;
+    std::wstring wb;
+    wb.resize(wn);
+    MultiByteToWideChar(CP_UTF8, 0, body.c_str(), (int)body.size(), &wb[0], wn);
+    size_t pa = wb.find(L"\"is_available\"");
+    if (pa == std::wstring::npos) return false;      // 不是 DeepSeek 这类接口 → 不提示
+    size_t pt = wb.find(L"true", pa);
+    size_t pf = wb.find(L"false", pa);
+    bool avail = (pt != std::wstring::npos && (pf == std::wstring::npos || pt < pf));
+    std::wstring bal = JsonFindStr(wb, "total_balance", pa);
+    outAvailable = avail;
+    if (avail)
+        outText = bal.empty() ? L"账户可用" : (L"账户可用，余额 " + bal + L" CNY");
+    else
+        outText = bal.empty() ? L"账户余额不足，去 platform.deepseek.com 充值后即可用"
+                              : (L"账户余额不足（" + bal + L" CNY），去 platform.deepseek.com 充值后即可用");
+    return true;
+}
+
 // ---------- 统一对话实现 ----------
 std::wstring AiChat(const AiConfig& cfg,
                     const std::wstring& systemPrompt,
