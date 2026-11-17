@@ -258,8 +258,8 @@ bool AiCloudBalance(const AiConfig& cfg, bool& outAvailable, std::wstring& outTe
     if (avail)
         outText = bal.empty() ? L"账户可用" : (L"账户可用，余额 " + bal + L" CNY");
     else
-        outText = bal.empty() ? L"账户余额不足，去 platform.deepseek.com 充值后即可用"
-                              : (L"账户余额不足（" + bal + L" CNY），去 platform.deepseek.com 充值后即可用");
+        outText = bal.empty() ? L"账户余额不足 · 充值：platform.deepseek.com"
+                              : (L"账户余额不足（" + bal + L" CNY）· 充值：platform.deepseek.com");
     return true;
 }
 
