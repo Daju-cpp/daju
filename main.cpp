@@ -1,7 +1,7 @@
 // ============================================================
-//  大橘 桌面宠物 v8.0 · build26.0 (C++ / Win32 + GDI+)
-//  【版本口径】对外显示统一为 "v8.0 · build26.0"：面板左下角、boot.log 里的
-//  version=v8.0-build25.5 三处一致。下面代码注释里的 build17 / build22 / build24
+//  大橘 桌面宠物 v8.0 · build26.8 (C++ / Win32 + GDI+)
+//  【版本口径】对外显示统一为 "v8.0 · build26.8"：面板左下角、崩溃日志里的
+//  version=v8.0-build26.8 三处一致。下面代码注释里的 build17 / build22 / build24
 //  是"这条改动首次出现在哪一版"的溯源标记，build23h…build23r 是 build23「整治修复版」
 //  批次内的补丁序号 —— 两者都按原样保留，不随对外版本号改写，否则会丢掉改动来源。
 //  - 透明、置顶、无边框窗口；任务栏不显示图标（桌宠本体）
@@ -459,7 +459,7 @@ static int  g_pomoTodayMin = 0;          // 今日累计专注分钟
 static int  g_pomoTodayDate = 0;         // 累计归属日期 yyyymmdd（跨天自动清零）
 static HWND g_pomoWnd = NULL;
 static HWND g_overviewWnd = NULL;        // build26：今日总览面板
-static const wchar_t* kAppVerStr = L"v8.0 · build26.0";   // build26：备份包里的版本号就取这个，导入时校验
+static const wchar_t* kAppVerStr = L"v8.0 · build26.8";   // build26：备份包里的版本号就取这个，导入时校验
 static ULONGLONG g_pomoLastSec = (ULONGLONG)-1;   // 面板倒计时按秒重绘的节流标记
 static void SavePomoCfg();
 static void LoadPomoCfg();
@@ -4321,7 +4321,7 @@ static const std::vector<GlassCtrl>& HomeControls() {
         v.push_back({GC::CHECK, IDC_HOME_QUIET, {20,482,210,510}, L"夜间免打扰", NULL});
         v.push_back({GC::LABEL, 0, {240,484,448,508}, L"安静时段 23:00–07:00", NULL});
         v.push_back({GC::BUTTON, IDC_HOME_CLEANDISK, {20,516,300,546}, L"清理C盘", NULL});
-        v.push_back({GC::LABEL, 0, {150,554,330,580}, L"v8.0 · build26.0", NULL});
+        v.push_back({GC::LABEL, 0, {150,554,330,580}, kAppVerStr, NULL});
         return v;
     }
 
@@ -4461,8 +4461,8 @@ static const std::vector<GlassCtrl>& HomeControls() {
         v.push_back({GC::LABEL, 0, rowRect(cr, 3, 4), L"卡顿时可先清理磁盘缓存", NULL});
     }
 
-    // 版本号：面板左下角
-    v.push_back({GC::LABEL, 0, {padX, H - 42, padX + 320, H - 12}, L"v8.0 · build26.0", NULL});
+    // 版本号：面板左下角（统一取 kAppVerStr，避免以后升版漏改这里）
+    v.push_back({GC::LABEL, 0, {padX, H - 42, padX + 320, H - 12}, kAppVerStr, NULL});
     return v;
 }
 // ---------- build21：大面板键盘层 ----------
@@ -11158,7 +11158,7 @@ static DWORD WINAPI CrashWriterThread(LPVOID) {
     wchar_t line[1024];
 
     line[0] = 0; wcat(line, L"Daju Desktop Pet crash log"); WLineFile(name, line);
-    line[0] = 0; wcat(line, L"version=v8.0-build26.0"); WLineFile(name, line);
+    line[0] = 0; wcat(line, L"version=v8.0-build26.8"); WLineFile(name, line);
 
     line[0] = 0;
     wcat(line, L"time="); wdec(line, st.wYear); wch(line, L'-');
