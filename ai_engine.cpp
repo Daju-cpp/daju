@@ -213,8 +213,8 @@ static bool AiHttpGetAuth(const std::wstring& url, const std::wstring& token,
     if (u.secure) flags |= INTERNET_FLAG_SECURE;
     HINTERNET hReq = HttpOpenRequestW(hConn, L"GET", u.path.c_str(), NULL, NULL, NULL, flags, 0);
     if (!hReq) { InternetCloseHandle(hConn); InternetCloseHandle(hNet); return false; }
-    std::wstring hdr = L"Authorization: Bearer " + token + L"\r\nAccept: application/json\r\n";
-    BOOL ok = HttpSendRequestW(hReq, hdr.c_str(), (DWORD)-1, NULL, 0);
+    std::wstring hdr = L"Authorization: Bearer " + token + L"\r\nAccept: application/json";
+    BOOL ok = HttpSendRequestW(hReq, hdr.c_str(), (DWORD)hdr.size(), NULL, 0);
     bool gotOk = false;
     if (ok) {
         DWORD status = 0, slen = sizeof(status);
