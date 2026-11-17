@@ -9038,16 +9038,13 @@ static void CreateAISheet() {
     g_aiStatus.clear();
     g_aiStatusOk = true;
     g_aiDetecting = false;
+    bool needBal = false;              // build26.7：余额结果要投递给 g_aiWnd，必须等窗口建好再启动线程
     if (g_aiState == 1) {
         if (isCloud) {
             g_aiStatus = L"当前接口：" + std::wstring(BrowserAiActiveLabel()) +
                          (cloudOk ? L"，可直接对话" : L"，还没填 API Key（点「换接口」去填）");
             g_aiStatusOk = cloudOk;
-            if (cloudOk) {                 // build26.7：有 Key 就顺手查余额，欠费直接在状态行点明
-                AiBalReq* bq = new AiBalReq; bq->cfg = g_aiCfg;
-                HANDLE hBal = CreateThread(NULL, 0, AiBalThreadProc, (LPVOID)bq, 0, NULL);
-                if (hBal) CloseHandle(hBal); else delete bq;
-            }
+            if (cloudOk) needBal = true;   // build26.7：有 Key 就顺手查余额，欠费直接在状态行点明
         } else {
             AiStartDetect();               // 只有本地模式才去探 Ollama / llama.cpp
         }
@@ -9059,6 +9056,11 @@ static void CreateAISheet() {
         BrowserSetAgentAskHook(&AgentAskCb, nullptr);
         BrowserSetAgentExecHook(&AgentExecCb, nullptr);
         SetTimer(g_aiWnd, 30, 400, NULL);   // 400ms 定时刷新 → 编辑框光标闪烁
+        if (needBal) {                      // 窗口句柄已就绪，这时查余额结果才能投递回来
+            AiBalReq* bq = new AiBalReq; bq->cfg = g_aiCfg;
+            HANDLE hBal = CreateThread(NULL, 0, AiBalThreadProc, (LPVOID)bq, 0, NULL);
+            if (hBal) CloseHandle(hBal); else delete bq;
+        }
     }
 }
 
