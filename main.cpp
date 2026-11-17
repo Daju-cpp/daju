@@ -539,7 +539,7 @@ static bool       g_aiDetecting = false;   // 探测进行中
 static bool       g_aiBalBlocked = false;  // 余额查询结果：账户不可用（欠费）
 static std::wstring g_aiBalMsg;            // 服务端给出的原因原话（已截断）
 static ULONGLONG  g_aiBalCheckedAt = 0;    // 上次核对余额的 tick，点发送时按它节流重查
-static void AiRecheckBalanceSoon();        // 前置声明：被拦下时顺手再核一次余额
+static bool AiRecheckBalanceSoon();        // 前置声明：被拦下时顺手再核一次余额（返回是否真的发起了查询）
 // build26.7：点「大橘 AI」先选通道。-1 未指定（沿用配置判断）；0 本地；1 云端。
 static int        g_aiForceMode = -1;
 static bool AiModeIsCloud() {
@@ -5867,9 +5867,9 @@ static std::wstring ControlText(int id) {
             if (AiSendDisabled()) {
                 std::wstring why = g_aiBalMsg.empty()
                     ? L"账户余额不足，去 platform.deepseek.com 充值后再发。"
-                    : g_aiBalMsg + L"\n去 platform.deepseek.com 充值后点「发送」即可恢复。";
+                    : g_aiBalMsg;
                 return L"云端接口已选好，但现在发不出去：\n" + why +
-                       L"\n支持发送：文字、图片、Word、Excel。";
+                       L"\n充值到账后点一次「发送」，大橘会重新核对余额并放开。\n支持发送：文字、图片、Word、Excel。";
             }
             return L"云端接口已就绪，直接输入问题发送。\n支持发送：文字、图片、Word、Excel。\n（图片 / 文档会先在本机解析成文字再上传。）";
         }
@@ -8992,11 +8992,13 @@ static void AiSend() {
         std::wstring why = g_aiBalMsg.empty()
             ? L"账户余额不足，去 platform.deepseek.com 充值后再发"
             : g_aiBalMsg;
-        // 状态行给一句短结论，完整原因（含服务端原话）落到对话区，不至于被面板宽度截断
-        g_aiStatus = L"当前接口：" + std::wstring(BrowserAiActiveLabel()) +
-                     L" —— 账户余额不足，发送已暂停（充值后自动恢复）";
+        // 状态行给一句短结论（面板只有 460 宽，长句会被裁掉尾巴），完整原因落到对话区
+        g_aiStatus = L"账户余额不足，发送已暂停（充值后自动恢复）";
         g_aiStatusOk = false;
+        bool rechecking = AiRecheckBalanceSoon();   // 也许刚充完值：顺手再核一次（30 秒内不重复查）
         g_aiReply += L"我：" + q + L"\n大橘AI：这条没发出去 —— " + why + L"\n";
+        if (rechecking)
+            g_aiReply += L"（正在重新核对账户余额：刚充值的话，等 1~2 秒再点一次「发送」就能发出去。）\n";
         AiRecheckBalanceSoon();      // 也许刚充完值：顺手再核一次（30 秒内不重复查）
         if (g_aiWnd) InvalidateRect(g_aiWnd, NULL, TRUE);
         return;
@@ -9049,13 +9051,15 @@ static DWORD WINAPI AiBalThreadProc(LPVOID p) {
 static void CreateAISheet();   // 前置声明：通道选择面板选完要调它
 // build26.9：被欠费拦下时顺手再核一次余额 —— 用户可能刚充完值，不能让灰按钮一直卡着。
 // 30 秒内不重复查，避免连点发送把接口刷爆。
-static void AiRecheckBalanceSoon() {
+static bool AiRecheckBalanceSoon() {
     ULONGLONG now = GetTickCount64();
-    if (now - g_aiBalCheckedAt < 30000) return;
+    if (now - g_aiBalCheckedAt < 30000) return false;
     g_aiBalCheckedAt = now;
     AiBalReq* bq = new AiBalReq; bq->cfg = g_aiCfg;
     HANDLE h = CreateThread(NULL, 0, AiBalThreadProc, (LPVOID)bq, 0, NULL);
-    if (h) CloseHandle(h); else delete bq;
+    if (h) { CloseHandle(h); return true; }
+    delete bq;
+    return false;
 }
 // build26.7：点「大橘 AI」先开大橘自绘的通道选择面板（云端 / 本地），再进对应对话面板
 static void AiOpenWithModeMenu() {
@@ -9453,9 +9457,9 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     g_aiBalBlocked = blocked;
                     g_aiBalMsg = blocked ? res->text : std::wstring();
                     if (blocked) {
-                        // 状态行只放一句能一眼看懂的结论，详细原因交给对话区空态（多行放得下）
-                        g_aiStatus = L"当前接口：" + std::wstring(BrowserAiActiveLabel()) +
-                                     L" —— 账户余额不足，发送已暂停（充值后自动恢复）";
+                        // 状态行只放一句能一眼看懂的结论（面板 460 宽，长句会被裁掉尾巴），
+                        // 详细原因交给对话区空态（多行放得下）
+                        g_aiStatus = L"账户余额不足，发送已暂停（充值后自动恢复）";
                         g_aiStatusOk = false;
                     } else if (AiModeIsCloud() && !g_aiCfg.apiKey.empty()) {
                         g_aiStatus = L"当前接口：" + std::wstring(BrowserAiActiveLabel()) + L"，可直接对话";
