@@ -2405,6 +2405,14 @@ struct EnvHandler : Cb<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandle
     }
 };
 
+// 内核自带（Fixed Version Runtime）：exe 同目录的 WebView2Runtime 里有 msedgewebview2.exe 就算可用。
+// 这样大橘浏览器不再依赖系统是否装了 WebView2，拷走整个 dist 目录即可在别人机器上跑。
+static std::wstring LocalRuntimeDir() {
+    std::wstring d = ExeDir() + L"\\WebView2Runtime";
+    if (GetFileAttributesW((d + L"\\msedgewebview2.exe").c_str()) != INVALID_FILE_ATTRIBUTES) return d;
+    return std::wstring();
+}
+
 static void EnsureEnvironment() {
     if (g_sh.env || g_sh.ctlPending) return;
     if (!g_comInit) {
@@ -2430,32 +2438,45 @@ static void EnsureEnvironment() {
             return;
         }
     }
-    // 先探测运行时是否真的存在。这是唯一能提前问清「装没装」的地方：
-    // 不装运行时，后面 CreateEnv 必然失败，而失败码会被猜成别的原因。
+    // 内核取用顺序：exe 自带的 WebView2Runtime → 系统 Evergreen → 都没有才引导安装。
+    // 先探测清楚再建环境：不装运行时，后面 CreateEnv 必然失败，而失败码会被猜成别的原因。
+    std::wstring useFolder = LocalRuntimeDir();
     if (!g_pGetVer)
         g_pGetVer = (PFN_GetVer)GetProcAddress(ld, "GetAvailableCoreWebView2BrowserVersionString");
     if (g_pGetVer) {
-        LPWSTR ver = nullptr;
-        HRESULT hrVer = g_pGetVer(nullptr, &ver);
-        bool ok = SUCCEEDED(hrVer) && ver && ver[0];
-        Blog("runtime ver hr=0x%08lX ver=%s", (unsigned long)hrVer, ok ? W2A(ver).c_str() : "(none)");
-        if (ver) CoTaskMemFree(ver);
-        if (!ok) {
-            g_sh.failed = true;
-            g_sh.needRuntime = true;
-            g_sh.err = L"缺 WebView2 运行时（大橘浏览器靠它渲染网页）· 点这里下载安装，装完关掉重开";
-            if (g_sh.host) InvalidateRect(g_sh.host, nullptr, TRUE);
-            return;
+        if (!useFolder.empty()) {
+            LPWSTR ver = nullptr;
+            HRESULT hrL = g_pGetVer(useFolder.c_str(), &ver);
+            bool okL = SUCCEEDED(hrL) && ver && ver[0];
+            Blog("runtime local hr=0x%08lX ver=%s dir=%s", (unsigned long)hrL,
+                 okL ? W2A(ver).c_str() : "(none)", W2A(useFolder).c_str());
+            if (ver) CoTaskMemFree(ver);
+            if (!okL) { Blog("runtime local unusable, fallback to system"); useFolder.clear(); }
+        }
+        if (useFolder.empty()) {
+            LPWSTR ver = nullptr;
+            HRESULT hrS = g_pGetVer(nullptr, &ver);
+            bool okS = SUCCEEDED(hrS) && ver && ver[0];
+            Blog("runtime system hr=0x%08lX ver=%s", (unsigned long)hrS, okS ? W2A(ver).c_str() : "(none)");
+            if (ver) CoTaskMemFree(ver);
+            if (!okS) {
+                g_sh.failed = true;
+                g_sh.needRuntime = true;
+                g_sh.err = L"缺 WebView2 运行时（大橘浏览器靠它渲染网页）· 点这里下载安装，装完关掉重开";
+                if (g_sh.host) InvalidateRect(g_sh.host, nullptr, TRUE);
+                return;
+            }
         }
     }
     std::wstring ud = DataDir();
     bool proxy = HasSystemProxy();
     EnvOptions* opt = proxy ? new EnvOptions() : nullptr;   // 无代理时传 nullptr 最稳
     auto* h = new EnvHandler();
-    HRESULT hr = g_pCreateEnv(nullptr, ud.c_str(), opt, h);
+    HRESULT hr = g_pCreateEnv(useFolder.empty() ? nullptr : useFolder.c_str(), ud.c_str(), opt, h);
     h->Release();
     if (opt) opt->Release();
-    Blog("createEnv hr=0x%08lX proxy=%d", (unsigned long)hr, proxy ? 1 : 0);
+    Blog("createEnv hr=0x%08lX proxy=%d kernel=%s", (unsigned long)hr, proxy ? 1 : 0,
+         useFolder.empty() ? "system" : W2A(useFolder).c_str());
     if (FAILED(hr)) {
         // 失败即终止，不再往下走（原来只写日志继续执行，必然再次失败，界面永远是同一句笼统提示）
         g_sh.failed = true;
