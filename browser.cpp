@@ -558,12 +558,25 @@ static void SaveConfig() {
         bytes[0] = (char)0xEF; bytes[1] = (char)0xBB; bytes[2] = (char)0xBF;   // UTF-8 BOM：记事本能正确识别中文
         WideCharToMultiByte(CP_UTF8, 0, out.c_str(), (int)out.size(), &bytes[3], n, nullptr, nullptr);
     }
-    HANDLE h = CreateFileW(ConfigPath().c_str(), GENERIC_WRITE, 0, nullptr,
+    // 原子写 + 留一份 .bak：整文件覆盖一旦在内存未完整加载时发生，收藏/历史会被静默抹掉且无法恢复。
+    // 2026-11-17 实测就出现过：13:05 那次启动读到 favs=0/hist=0，随后保存把 ini 里的 fav/hist 行永久覆盖。
+    std::wstring path = ConfigPath();
+    std::wstring tmp = path + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
     DWORD wr = 0;
     if (!bytes.empty()) WriteFile(h, bytes.data(), (DWORD)bytes.size(), &wr, nullptr);
     CloseHandle(h);
+    std::wstring bak = path + L".bak";
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
+        CopyFileW(path.c_str(), bak.c_str(), FALSE);   // 上一版留底，可在 ini 损坏时手工回滚
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        Blog("cfg save failed: replace denied");
+        return;
+    }
+    Blog("cfg saved favs=%d hist=%d", (int)g_cfg.favs.size(), (int)g_cfg.hist.size());
 }
 
 // ---------------------------------------------------------------- COM 回调基类
@@ -2591,8 +2604,10 @@ static HRESULT MapShotHost(const std::wstring& dir) {
     return hr;
 }
 
-// 截图目录：build26 起跟着 exe 走（装到哪就在哪），不再写死 C:\\DesktopPet。
-// 候选顺序：<exe 目录>\\browser → %LOCALAPPDATA%\\DajuPet\\browser，先试写再定。
+// 截图目录：一律写到用户数据目录，绝不污染发布目录。
+// 交付约束要求 dist\ 下只允许 Daju.exe 与 data\；旧实现优先用 <exe 目录>\browser，
+// 实测在 dist\browser 里建目录并落 PNG，属于发布目录污染，故顺序改为 LocalAppData 优先。
+// 候选顺序：%LOCALAPPDATA%\DajuPet\browser → <exe 目录>\browser（仅当上一处不可写时兜底）。
 static std::wstring ShotExeDir() {
     wchar_t p[MAX_PATH] = {};
     if (!GetModuleFileNameW(nullptr, p, MAX_PATH)) return L"";
@@ -2604,10 +2619,10 @@ std::wstring BrowserShotDir() {
     static std::wstring cached;
     if (!cached.empty()) return cached;
     std::vector<std::wstring> cands;
-    std::wstring ed = ShotExeDir();
-    if (!ed.empty()) cands.push_back(ed + L"\\browser");
     wchar_t* la = _wgetenv(L"LOCALAPPDATA");
     if (la) cands.push_back(std::wstring(la) + L"\\DajuPet\\browser");
+    std::wstring ed = ShotExeDir();
+    if (!ed.empty()) cands.push_back(ed + L"\\browser");
     for (size_t i = 0; i < cands.size(); ++i) {
         CreateDirectoryW(cands[i].c_str(), nullptr);
         std::wstring probe = cands[i] + L"\\.write_probe";
