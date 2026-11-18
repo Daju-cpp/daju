@@ -639,7 +639,12 @@ struct EnvOptions : ICoreWebView2EnvironmentOptions {
 // ---------------------------------------------------------------- 动态加载内核
 typedef HRESULT(STDAPICALLTYPE* PFN_CreateEnv)(PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions*,
                                                ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*);
+// build26.8 补丁：直接问系统「装没装 WebView2 运行时」。
+// 以前只靠 CreateEnv 的 HRESULT 反推原因，0x80070002 被当成「数据目录不可写」，
+// 用户按提示点一百次重试也不会好 —— 真正原因是系统里没有运行时。
+typedef HRESULT(STDAPICALLTYPE* PFN_GetVer)(LPCWSTR, LPWSTR*);
 static PFN_CreateEnv g_pCreateEnv = nullptr;
+static PFN_GetVer g_pGetVer = nullptr;
 static HMODULE g_hLoader = nullptr;
 
 // loader 优先取 exe 同目录，其次从内嵌 RCDATA 资源解出（保证 dist 只有 Daju.exe）
@@ -1435,6 +1440,7 @@ struct Sheet {    HWND host = nullptr;
     ICoreWebView2* wv = nullptr;
     bool ready = false;
     bool failed = false;       // 内核没起来
+    bool needRuntime = false;  // 系统没装 WebView2 运行时：该引导安装，而非无脑重试（build26.8 补丁新增）
     bool loading = false;
     bool ctlPending = false;
     bool triedFallback = false;
@@ -1453,6 +1459,7 @@ struct Sheet {    HWND host = nullptr;
 };
 
 static Sheet g_sh;
+static bool g_dlPageOpened = false;   // 缺运行时提示下是否已打开过下载页：第一次点＝去下载，再点＝重试
 static bool g_comInit = false;
 static void StartBrowser();
 
@@ -2423,6 +2430,24 @@ static void EnsureEnvironment() {
             return;
         }
     }
+    // 先探测运行时是否真的存在。这是唯一能提前问清「装没装」的地方：
+    // 不装运行时，后面 CreateEnv 必然失败，而失败码会被猜成别的原因。
+    if (!g_pGetVer)
+        g_pGetVer = (PFN_GetVer)GetProcAddress(ld, "GetAvailableCoreWebView2BrowserVersionString");
+    if (g_pGetVer) {
+        LPWSTR ver = nullptr;
+        HRESULT hrVer = g_pGetVer(nullptr, &ver);
+        bool ok = SUCCEEDED(hrVer) && ver && ver[0];
+        Blog("runtime ver hr=0x%08lX ver=%s", (unsigned long)hrVer, ok ? W2A(ver).c_str() : "(none)");
+        if (ver) CoTaskMemFree(ver);
+        if (!ok) {
+            g_sh.failed = true;
+            g_sh.needRuntime = true;
+            g_sh.err = L"缺 WebView2 运行时（大橘浏览器靠它渲染网页）· 点这里下载安装，装完关掉重开";
+            if (g_sh.host) InvalidateRect(g_sh.host, nullptr, TRUE);
+            return;
+        }
+    }
     std::wstring ud = DataDir();
     bool proxy = HasSystemProxy();
     EnvOptions* opt = proxy ? new EnvOptions() : nullptr;   // 无代理时传 nullptr 最稳
@@ -2436,8 +2461,14 @@ static void EnsureEnvironment() {
         g_sh.failed = true;
         if ((unsigned long)hr == 0x80010106UL)
             g_sh.err = L"内核启动失败：套间模式冲突(0x80010106) · 点一下重试";
-        else if ((unsigned long)hr == 0x80070005UL || (unsigned long)hr == 0x80070002UL)
-            g_sh.err = L"内核启动失败：数据目录不可写或不可用 · 点一下重试";
+        else if ((unsigned long)hr == 0x80070002UL) {
+            // ERROR_FILE_NOT_FOUND：找不到 WebView2 运行时（也有极小概率是数据目录被删）
+            // 原来的归类是「数据目录不可写」，方向完全错了 —— 用户照着重试永远修不好
+            g_sh.needRuntime = true;
+            g_sh.err = L"缺 WebView2 运行时（大橘浏览器靠它渲染网页）· 点这里下载安装，装完关掉重开";
+        }
+        else if ((unsigned long)hr == 0x80070005UL)
+            g_sh.err = L"内核启动失败：数据目录不可写（0x80070005）· 点一下重试";
         else {
             wchar_t buf[64] = {};
             swprintf(buf, 64, L"内核启动失败(0x%08lX) · 点一下重试", (unsigned long)hr);
@@ -2882,11 +2913,23 @@ static LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         case WM_LBUTTONUP:
-            if (g_sh.failed && !g_sh.ready) {       // 点击重试
+            if (g_sh.failed && !g_sh.ready) {
+                // 缺运行时：第一次点＝打开微软官方引导安装程序；下载/装完后第二次点＝重新探测。
+                // 这种前提下单纯重试必然还是失败，所以不能只给「点一下重试」。
+                if (g_sh.needRuntime && !g_dlPageOpened) {
+                    g_dlPageOpened = true;
+                    ShellExecuteW(nullptr, L"open", L"https://go.microsoft.com/fwlink/p/?LinkId=2124703",
+                                  nullptr, nullptr, SW_SHOWNORMAL);
+                    Blog("needRuntime: opened download page");
+                    if (g_sh.host) InvalidateRect(g_sh.host, nullptr, TRUE);
+                    return 0;
+                }
                 // 先摘掉可能残留的失效控制器 / 网页引用，避免在已退出内核上再次创建
                 if (g_sh.wv) { g_sh.wv->Release(); g_sh.wv = nullptr; }
                 if (g_sh.ctl) { g_sh.ctl->Close(); g_sh.ctl->Release(); g_sh.ctl = nullptr; }
                 g_sh.failed = false;
+                g_sh.needRuntime = false;
+                g_sh.err.clear();
                 g_sh.ctlPending = false;
                 g_sh.lastNavUrl.clear();
                 InvalidateRect(h, nullptr, TRUE);
@@ -2950,6 +2993,9 @@ HWND CreateBrowserSheet(HWND parent, RECT contentRect) {
     g_sh.parent = parent;
     g_sh.ready = false;
     g_sh.failed = false;
+    g_sh.needRuntime = false;      // 每次重开面板重新探测，不继承上次的缺运行时报错
+    g_sh.err.clear();
+    g_dlPageOpened = false;
     g_sh.ctlPending = false;
     g_sh.title = L"大橘浏览器";
     g_sh.timer = SetTimer(host, 1, 20000, nullptr);   // 20 秒看门狗，绝不无限白屏
