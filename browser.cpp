@@ -46,6 +46,7 @@ static void AutoTranslateIfEnglish();
 
 // ---- build26：安全层 / 联网搜索 / 本地 Agent（定义在文件末尾）----
 static bool SecAllowNav(const std::wstring& u);
+static bool HostIsLocalOrLan(const std::wstring& u);   // build28：本机/回环/内网段判定（明文豁免与降级门禁共用）
 static void SecWarnPage(const std::wstring& u);
 static bool CertGate(const std::wstring& u);
 // ---- 内核证书错误自管（ICoreWebView2_14 · ServerCertificateErrorDetected）----
@@ -79,6 +80,7 @@ static std::wstring g_aiOut, g_aiErr;
 static std::thread g_aiThread;
 struct AiProf { std::wstring name, url, key, model; };
 static std::vector<AiProf> g_aiProf;
+static bool g_aiLegacyPlain = false;    // 读到过明文 Key：用于读完自动迁移成 DPAPI
 static void AiLocalPage();             // build26.5：本地 AI 模型页（AI 面板副菜单）
 static int g_aiActive = 0;
 static std::wstring AiCfgPath();
@@ -530,6 +532,9 @@ static void LoadConfig() {
 }
 
 static void SaveConfig() {
+    // 配置没从磁盘读过时，g_cfg 里全是默认值（收藏/历史均为空），此时写回等于把磁盘上的数据抹掉。
+    // 2026-11-20 实测复现：只启动大橘、不开浏览器面板直接退出，ini 里的 fav/hist 就被清空，只剩 .bak 里还有。
+    if (!g_cfgLoaded) { Blog("cfg save skipped: config never loaded"); return; }
     std::wstring out;
     out += L"engine=" + g_cfg.engine + L"\r\n";
     out += L"engineurl=" + g_cfg.engineurl + L"\r\n";
@@ -720,20 +725,29 @@ static bool StartsWith(const std::wstring& s, const wchar_t* p) {
 }
 static std::wstring UrlEncode(const std::wstring& s) {
     std::wstring out;
-    for (wchar_t c : s) {
+    for (size_t i = 0; i < s.size(); ++i) {
+        wchar_t c = s[i];
         if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') ||
             c == L'-' || c == L'_' || c == L'.' || c == L'~') {
             out += c;
         } else if (c == L' ') {
             out += L'+';
         } else {
+            // build28：代理对（emoji / 增补平面字）必须两个 wchar_t 一起转，
+            // 原来只传一个 &c 去 WideCharToMultiByte，半截代理换不出字 → 搜索词里的 emoji 变乱码。
+            int cn = 1;
+            if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.size()) {
+                wchar_t lo = s[i + 1];
+                if (lo >= 0xDC00 && lo <= 0xDFFF) cn = 2;
+            }
             char utf8[8] = {};
-            int n = WideCharToMultiByte(CP_UTF8, 0, &c, 1, utf8, sizeof(utf8), nullptr, nullptr);
-            for (int i = 0; i < n; ++i) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, &s[i], cn, utf8, sizeof(utf8), nullptr, nullptr);
+            for (int k = 0; k < n; ++k) {
                 wchar_t buf[8];
-                swprintf(buf, 8, L"%%%02X", (unsigned char)utf8[i]);
+                swprintf(buf, 8, L"%%%02X", (unsigned char)utf8[k]);
                 out += buf;
             }
+            i += (size_t)(cn - 1);
         }
     }
     return out;
@@ -800,6 +814,10 @@ static std::wstring NormalizeUrl(const std::wstring& in) {
     }
     s = Trim(s);
     if (s.empty()) return L"";
+    // build28：IPv6 字面地址（[::1] / [::1]:8080 / [fe80::1]:80）不是协议头。
+    // 下面按「冒号前是协议名」解析时，'[' 属于非法协议字符 → 整串被判非法、地址栏直接拒绝，
+    // 而 LooksLikeIntranetHost / ParseUrlParts 其实都认 IPv6，只有这一处把它断掉了。
+    if (s[0] == L'[') return s;
     if (s.size() >= 2 && s[0] == L'/' && s[1] == L'/') s = L"https:" + s;   // 协议相对
     size_t colon = std::wstring::npos;
     for (size_t i = 0; i < s.size(); ++i) {
@@ -822,6 +840,13 @@ static std::wstring NormalizeUrl(const std::wstring& in) {
         return scheme + L"://" + rest;
     }
     if (scheme == L"about") return rest.empty() ? L"" : (L"about:" + rest);
+    // build27：冒号前不是已知协议、且冒号后紧跟数字（端口）→ 这其实是 host:port，
+    // 不是 scheme。"127.0.0.1:8080" / "localhost:8080" 原来会被当成协议名拦掉，
+    // 结果地址栏输内网 IP:端口 直接变成一次搜索，内网设备根本打不开。
+    if (!rest.empty() && rest[0] >= L'0' && rest[0] <= L'9') {
+        Blog("treat as host:port: %s", W2A(s).c_str());
+        return s;
+    }
     Blog("blocked scheme: %s", W2A(scheme).c_str());
     return L"";
 }
@@ -1564,15 +1589,20 @@ struct NavDoneEv : Cb<ICoreWebView2NavigationCompletedEventHandler> {
             g_sh.failStreak = 0; g_sh.failFirstTick = 0;   // 证书拦截不是网络故障，不计入熔断
             if (CertErrFallback(g_sh.url)) { Blog("nav certerr st=%d -> daju warn", (int)st); return S_OK; }
         }
-        // https 打不通且存在 http 备选 → 自动回退一次（内网自签证书/纯 http 站点）
+        // https 打不通且存在 http 备选 → 只对本机/内网自动回退一次
+        // build28：公网域名不再静默降级到明文 http（中间人打断 TLS 就能把用户推到明文页，
+        // 而且这条路径绕过了下面的 SecAllowNav 明文警告）。公网站点该报错就报错。
         if (!g_sh.triedFallback && !g_sh.fallback.empty() && g_sh.wv) {
             std::wstring fb = g_sh.fallback;
             g_sh.fallback.clear();
             g_sh.triedFallback = true;
-            g_sh.url = fb;
-            Blog("nav fallback -> %s", W2A(fb).c_str());
-            g_sh.wv->Navigate(fb.c_str());
-            return S_OK;
+            if (HostIsLocalOrLan(fb)) {
+                g_sh.url = fb;
+                Blog("nav fallback -> %s", W2A(fb).c_str());
+                g_sh.wv->Navigate(fb.c_str());
+                return S_OK;
+            }
+            Blog("nav fallback skipped: public host, no silent http downgrade -> %s", W2A(fb).c_str());
         }
         if (LooksLikeDownloadUrl(g_sh.url)) {
             // 下载端点渲染不出网页：不给“打不开”，改成下载页（一键交给系统下载）
@@ -1783,12 +1813,31 @@ static void RefreshSettings() {
 static void ShotsDelete(const std::wstring& nm);   // 前置声明（实现在相册页那段）
 static void BrowserViewShot(const std::wstring& nm);
 
+// build28 安全：网页→宿主的消息通道是不分来源的（WebView2 对任意页面都投递），
+// 而高危动作（改 AI 配置、放行证书、交给系统执行、动文件）都在这个通道里。
+// 这里按「当前是否是内置页」设门禁：内置页是宿主自己 NavigateToString 生成的静态 HTML，
+// 页面侧无法注入脚本；真实网页（包括我们 ExecuteScript 注入脚本的那些页面，
+// 同一上下文无法区分来源）只允许下面这组低危消息。
+static bool HostMsgLowRisk(const std::wstring& m) {
+    static const wchar_t* kOk[] = {
+        L"djhost:", L"pw:detect:", L"pw:saveok", L"pw:cancel", L"fill:yes", L"fill:no",
+        L"trans:collect:", L"ai:ask:", L"go:", L"nav:", L"search:"
+    };
+    for (size_t i = 0; i < sizeof(kOk) / sizeof(kOk[0]); ++i)
+        if (StartsWith(m, kOk[i])) return true;
+    return false;
+}
+
 struct MsgEv : Cb<ICoreWebView2WebMessageReceivedEventHandler> {
     HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) override {
         LPWSTR s = nullptr;
         if (FAILED(args->TryGetWebMessageAsString(&s)) || !s) return S_OK;
         std::wstring m = s;
         CoTaskMemFree(s);
+        if (!g_sh.builtinNav && !HostMsgLowRisk(m)) {
+            Blog("webmsg blocked (real page): %.90s", W2A(m).c_str());
+            return S_OK;
+        }
         if (StartsWith(m, L"go:")) {
             // 新标签页里的统一输入框：是网址就打开，是词就搜（判断规则在 NavToUrl 里）
             std::wstring t = Trim(m.substr(3));
@@ -1870,9 +1919,14 @@ struct MsgEv : Cb<ICoreWebView2WebMessageReceivedEventHandler> {
         } else if (StartsWith(m, L"extdl:")) {
             // 下载页兜底：交给系统默认浏览器/下载器（用户点击才发生，不算自动弹窗）
             std::wstring u = Trim(m.substr(6));
-            if (!u.empty()) {
+            std::wstring low = Lower(u);
+            // build28 安全：只放行 http/https。file:/ms-*/自定义协议交给 ShellExecute
+            // 等于"点一下就执行本地程序"，是现成的 RCE 落地通道，必须堵。
+            if (!u.empty() && (low.compare(0, 7, L"http://") == 0 || low.compare(0, 8, L"https://") == 0)) {
                 Blog("extdl -> %s", W2A(u).c_str());
                 ShellExecuteW(nullptr, L"open", u.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            } else if (!u.empty()) {
+                Blog("extdl rejected scheme: %s", W2A(u).c_str());
             }
         } else if (m == L"shots:open") {
             std::wstring sd = BrowserShotDir();
@@ -3462,7 +3516,170 @@ static std::wstring Sha256Hex(const std::wstring& s) {
     return HexOf(out, 32);
 }
 
-// 密钥流加密：key = SHA256(主密码)，第 i 段用 SHA256(key||i) 异或，返回 hex（便于存文本）
+static std::wstring A2W(const std::string& a) {
+    if (a.empty()) return std::wstring();
+    int need = MultiByteToWideChar(CP_UTF8, 0, a.c_str(), (int)a.size(), nullptr, 0);
+    if (need <= 0) return std::wstring();
+    std::wstring w; w.resize((size_t)need);
+    MultiByteToWideChar(CP_UTF8, 0, a.c_str(), (int)a.size(), w.data(), need);
+    return w;
+}
+
+// ---------------------------------------------------------------------------
+// build28：安全加固基础件
+//  原来那套「SHA256(固定盐 + 密码)」只够防君子：固定盐意味着同一个密码在任何机器
+//  上算出的哈希都一样，可以直接拿彩虹表对；条目再用 SHA256(key||i) 只取 1 字节异或，
+//  等于没有密钥流，也没有完整性校验，改一个密文字节不会被发现。这里补上
+//  HMAC-SHA256 / PBKDF2 / 系统随机数 / DPAPI，后面的保险箱与 AI Key 全部建在这上面。
+// ---------------------------------------------------------------------------
+static void HmacSha256(const unsigned char* key, size_t keyLen,
+                       const unsigned char* msg, size_t msgLen, unsigned char out[32]) {
+    unsigned char k[64]; memset(k, 0, 64);
+    if (keyLen > 64) { Sha256(key, keyLen, k); keyLen = 32; }
+    else if (keyLen) memcpy(k, key, keyLen);
+    unsigned char ipad[64], opad[64];
+    for (int i = 0; i < 64; ++i) { ipad[i] = (unsigned char)(k[i] ^ 0x36); opad[i] = (unsigned char)(k[i] ^ 0x5c); }
+    std::vector<unsigned char> inner(64 + msgLen);
+    memcpy(inner.data(), ipad, 64);
+    if (msgLen) memcpy(inner.data() + 64, msg, msgLen);
+    unsigned char ih[32]; Sha256(inner.data(), inner.size(), ih);
+    unsigned char outer[96];
+    memcpy(outer, opad, 64); memcpy(outer + 64, ih, 32);
+    Sha256(outer, 96, out);
+}
+
+// PBKDF2-HMAC-SHA256，输出 32 字节（单块够用）
+static void Pbkdf2Sha256(const unsigned char* pw, size_t pwLen,
+                         const unsigned char* salt, size_t saltLen,
+                         int iters, unsigned char out[32]) {
+    if (iters < 1) iters = 1;
+    std::vector<unsigned char> m(saltLen + 4);
+    if (saltLen) memcpy(m.data(), salt, saltLen);
+    m[saltLen] = 0; m[saltLen + 1] = 0; m[saltLen + 2] = 0; m[saltLen + 3] = 1;
+    unsigned char u[32], t[32];
+    HmacSha256(pw, pwLen, m.data(), m.size(), u);
+    memcpy(t, u, 32);
+    for (int i = 1; i < iters; ++i) {
+        HmacSha256(pw, pwLen, u, 32, u);
+        for (int b = 0; b < 32; ++b) t[b] ^= u[b];
+    }
+    memcpy(out, t, 32);
+}
+
+// 系统级随机数（advapi32 的 SystemFunction036），不自己造 PRNG
+static bool HostRand(void* buf, int n) {
+    typedef BOOLEAN (WINAPI* RtlGenRandomFn)(PVOID, ULONG);
+    HMODULE h = LoadLibraryW(L"advapi32.dll");
+    if (!h) return false;
+    RtlGenRandomFn f = (RtlGenRandomFn)GetProcAddress(h, "SystemFunction036");
+    bool ok = (f != nullptr) && f(buf, (ULONG)n);
+    FreeLibrary(h);
+    return ok;
+}
+
+static bool HexToBytes(const std::wstring& h, std::vector<unsigned char>& out) {
+    out.clear();
+    if (h.empty() || (h.size() % 2)) return false;
+    for (size_t i = 0; i + 1 < h.size(); i += 2) {
+        unsigned int v = 0;
+        for (int j = 0; j < 2; ++j) {
+            wchar_t c = h[i + j]; v <<= 4;
+            if (c >= L'0' && c <= L'9') v |= (unsigned int)(c - L'0');
+            else if (c >= L'a' && c <= L'f') v |= (unsigned int)(c - L'a' + 10);
+            else if (c >= L'A' && c <= L'F') v |= (unsigned int)(c - L'A' + 10);
+            else return false;
+        }
+        out.push_back((unsigned char)v);
+    }
+    return true;
+}
+
+// DPAPI：只有当前 Windows 账号能解开，拷到别的机器/别的账号都是废数据
+static std::wstring DpapiSeal(const std::wstring& plain) {
+    if (plain.empty()) return L"";
+    std::string u8 = W2AAll(plain);
+    DATA_BLOB in = {}; in.pbData = (BYTE*)u8.data(); in.cbData = (DWORD)u8.size();
+    DATA_BLOB enc = {};
+    if (!CryptProtectData(&in, L"DajuPet", nullptr, nullptr, nullptr,
+                          CRYPTPROTECT_UI_FORBIDDEN, &enc)) return L"";
+    std::wstring hex = HexOf(enc.pbData, (int)enc.cbData);
+    LocalFree(enc.pbData);
+    return L"dpapi:" + hex;
+}
+static std::wstring DpapiUnseal(const std::wstring& stored) {
+    if (stored.size() < 12 || stored.compare(0, 6, L"dpapi:") != 0) return L"";
+    std::vector<unsigned char> bin;
+    if (!HexToBytes(stored.substr(6), bin) || bin.empty()) return L"";
+    DATA_BLOB in = {}; in.pbData = bin.data(); in.cbData = (DWORD)bin.size();
+    DATA_BLOB dec = {};
+    if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr,
+                            CRYPTPROTECT_UI_FORBIDDEN, &dec)) return L"";
+    std::string u8((const char*)dec.pbData, (size_t)dec.cbData);
+    LocalFree(dec.pbData);
+    return A2W(u8);
+}
+static bool IsDpapiBlob(const std::wstring& s) { return s.size() > 6 && s.compare(0, 6, L"dpapi:") == 0; }
+
+// 条目加密：keystream = HMAC(key, "ks"|aad|counter)，密文 = 明文(UTF-8) 逐字节异或；
+// 再对 "mac"|aad|密文 算 HMAC 取前 16 字节做完整性校验（改一个字节就解不出来）。
+// 存储格式：hex(密文) + "." + hex(mac)
+static std::wstring CryptSeal(const std::wstring& plain, const std::wstring& keyHex, const std::wstring& aad) {
+    std::vector<unsigned char> key;
+    if (!HexToBytes(keyHex, key) || key.size() != 32) return L"";
+    std::string u8 = W2AAll(plain);
+    std::string a = W2AAll(aad);
+    std::vector<unsigned char> ct(u8.size());
+    for (size_t off = 0; off < u8.size(); off += 32) {
+        std::vector<unsigned char> m;
+        m.push_back('k'); m.push_back('s');
+        m.insert(m.end(), a.begin(), a.end());
+        unsigned int ctr = (unsigned int)(off / 32);
+        m.push_back((unsigned char)(ctr >> 24)); m.push_back((unsigned char)(ctr >> 16));
+        m.push_back((unsigned char)(ctr >> 8));  m.push_back((unsigned char)ctr);
+        unsigned char ks[32]; HmacSha256(key.data(), key.size(), m.data(), m.size(), ks);
+        for (size_t i = 0; i < 32 && off + i < u8.size(); ++i) ct[off + i] = (unsigned char)u8[off + i] ^ ks[i];
+    }
+    std::vector<unsigned char> mm;
+    mm.push_back('m'); mm.push_back('a'); mm.push_back('c');
+    mm.insert(mm.end(), a.begin(), a.end());
+    mm.insert(mm.end(), ct.begin(), ct.end());
+    unsigned char mac[32]; HmacSha256(key.data(), key.size(), mm.data(), mm.size(), mac);
+    return HexOf(ct.data(), (int)ct.size()) + L"." + HexOf(mac, 16);
+}
+static bool CryptUnseal(const std::wstring& sealed, const std::wstring& keyHex, const std::wstring& aad,
+                        std::wstring& out) {
+    out.clear();
+    size_t dot = sealed.find(L'.');
+    if (dot == std::wstring::npos) return false;
+    std::vector<unsigned char> key, ct, mac;
+    if (!HexToBytes(keyHex, key) || key.size() != 32) return false;
+    if (!HexToBytes(sealed.substr(0, dot), ct)) return false;
+    if (ct.empty()) return false;
+    if (!HexToBytes(sealed.substr(dot + 1), mac) || mac.size() < 16) return false;
+    std::string a = W2AAll(aad);
+    std::vector<unsigned char> mm;
+    mm.push_back('m'); mm.push_back('a'); mm.push_back('c');
+    mm.insert(mm.end(), a.begin(), a.end());
+    mm.insert(mm.end(), ct.begin(), ct.end());
+    unsigned char calc[32]; HmacSha256(key.data(), key.size(), mm.data(), mm.size(), calc);
+    for (int i = 0; i < 16; ++i) if (calc[i] != mac[i]) return false;
+    std::string u8(ct.size(), '\0');
+    for (size_t off = 0; off < ct.size(); off += 32) {
+        std::vector<unsigned char> m;
+        m.push_back('k'); m.push_back('s');
+        m.insert(m.end(), a.begin(), a.end());
+        unsigned int ctr = (unsigned int)(off / 32);
+        m.push_back((unsigned char)(ctr >> 24)); m.push_back((unsigned char)(ctr >> 16));
+        m.push_back((unsigned char)(ctr >> 8));  m.push_back((unsigned char)ctr);
+        unsigned char ks[32]; HmacSha256(key.data(), key.size(), m.data(), m.size(), ks);
+        for (size_t i = 0; i < 32 && off + i < ct.size(); ++i) u8[off + i] = (char)(ct[off + i] ^ ks[i]);
+    }
+    out = A2W(u8);
+    return true;
+}
+
+// 旧格式（build27.5 及以前）：key = SHA256("daju::"+pw)，SHA256(key||i) 取 1 字节异或。
+// 只保留给「老 vault.dat 迁移」用，新写入一律走 CryptSeal。
 static std::wstring CryptText(const std::wstring& plain, const std::wstring& keyHex, bool decrypt) {
     if (keyHex.empty()) return L"";
     unsigned char key[32];
@@ -3492,10 +3709,64 @@ static std::wstring CryptText(const std::wstring& plain, const std::wstring& key
 
 struct VaultEnt { std::wstring site, user, enc; };
 static std::vector<VaultEnt> g_vault;
-static std::wstring g_vaultMasterHex;   // 主密码哈希（只用于校验，不还原密码）
+static std::wstring g_vaultMasterHex;   // V3 存 verifier；旧格式存主密码哈希（都只用于校验）
 static std::wstring g_vaultQ, g_vaultQaHex;
-static std::wstring g_vaultKey;         // 解锁后派生出的密钥（=主密码哈希，仅内存）
+static std::wstring g_vaultKey;         // 解锁后派生出的 32 字节密钥（仅内存）
 static bool g_vaultUnlocked = false;
+static std::wstring g_vaultSalt;        // V3：随机盐（hex），每个保险箱一份
+static int  g_vaultIters = 12000;       // V3：PBKDF2 迭代次数
+static bool g_vaultV3 = false;          // 当前 vault.dat 是否已是 V3 格式
+static std::wstring g_vaultNewSalt;     // 迁移/改密码时暂存的新盐
+
+// key = PBKDF2-HMAC-SHA256(密码, 盐, 迭代)
+static bool VaultDerive(const std::wstring& pw, const std::wstring& saltHex, int iters, std::wstring& keyHex) {
+    keyHex.clear();
+    std::vector<unsigned char> salt;
+    if (!HexToBytes(saltHex, salt) || salt.empty()) return false;
+    std::string pwU8 = W2AAll(pw);
+    unsigned char k[32];
+    Pbkdf2Sha256((const unsigned char*)pwU8.data(), pwU8.size(), salt.data(), salt.size(), iters, k);
+    keyHex = HexOf(k, 32);
+    return true;
+}
+// 校验值：对密钥做一次带标签的 HMAC，文件里不出现密钥本身的任何派生明文
+static std::wstring VaultVerifierOf(const std::wstring& keyHex) {
+    std::vector<unsigned char> key;
+    if (!HexToBytes(keyHex, key) || key.size() != 32) return L"";
+    unsigned char v[32];
+    HmacSha256(key.data(), key.size(), (const unsigned char*)"daju-verify-v1", 14, v);
+    return HexOf(v, 32);
+}
+// 密保答案同样走 PBKDF2（旧格式是固定盐 SHA-256，等于明文等价）
+static std::wstring VaultQaHash(const std::wstring& ans) {
+    if (g_vaultSalt.empty()) return L"";
+    std::wstring k;
+    if (!VaultDerive(L"qa::" + ans, g_vaultSalt, g_vaultIters, k)) return L"";
+    std::vector<unsigned char> kb;
+    if (!HexToBytes(k, kb) || kb.size() != 32) return L"";
+    unsigned char v[32];
+    HmacSha256(kb.data(), kb.size(), (const unsigned char*)"daju-qa-v1", 10, v);
+    return HexOf(v, 32);
+}
+static bool VaultMakeSalt(std::wstring& hex) {
+    unsigned char s[16] = {};
+    if (!HostRand(s, 16)) {                       // 极端情况兜底：时间 + 进程号 + 计数
+        static unsigned int c = 0;
+        unsigned long long t = (unsigned long long)GetTickCount64() ^ ((unsigned long long)GetCurrentProcessId() << 32) ^ (++c);
+        for (int i = 0; i < 16; ++i) s[i] = (unsigned char)((t >> ((i % 8) * 8)) & 0xFF) ^ (unsigned char)(i * 37);
+    }
+    hex = HexOf(s, 16);
+    return true;
+}
+static std::wstring VaultEncrypt(const std::wstring& plain, const std::wstring& site, const std::wstring& user) {
+    return CryptSeal(plain, g_vaultKey, site + L"|" + user);
+}
+static std::wstring VaultDecrypt(const std::wstring& enc, const std::wstring& site, const std::wstring& user) {
+    if (!g_vaultV3) return CryptText(enc, g_vaultKey, true);   // 旧条目：只用于迁移读一次
+    std::wstring out;
+    if (CryptUnseal(enc, g_vaultKey, site + L"|" + user, out)) return out;
+    return L"";
+}
 
 static std::wstring VaultDir() {
     wchar_t* la = _wgetenv(L"LOCALAPPDATA");
@@ -3515,7 +3786,9 @@ static void VaultSave() {
     std::wstring tmp = VaultPath() + L".tmp";
     FILE* f = _wfopen(tmp.c_str(), L"wb");
     if (!f) return;
-    std::string head = "M|" + std::string(W2A(g_vaultMasterHex)) + "|" + std::string(W2A(g_vaultQ)) + "|" + std::string(W2A(g_vaultQaHex)) + "\n";
+    std::string head = "V3|" + std::string(W2A(g_vaultSalt)) + "|" + std::to_string(g_vaultIters) + "|" +
+                       std::string(W2A(g_vaultMasterHex)) + "|" + std::string(W2A(g_vaultQ)) + "|" +
+                       std::string(W2A(g_vaultQaHex)) + "\n";
     fwrite(head.data(), 1, head.size(), f);
     for (auto& e : g_vault) {
         std::string line = "E|" + std::string(W2A(e.site)) + "|" + std::string(W2A(e.user)) + "|" + std::string(W2A(e.enc)) + "\n";
@@ -3527,6 +3800,7 @@ static void VaultSave() {
 }
 static void VaultLoad() {
     g_vault.clear(); g_vaultMasterHex.clear(); g_vaultQ.clear(); g_vaultQaHex.clear();
+    g_vaultSalt.clear(); g_vaultIters = 12000; g_vaultV3 = false;
     FILE* f = _wfopen(VaultPath().c_str(), L"rb");
     if (!f) return;
     std::string raw; char buf[4096]; size_t n;
@@ -3540,7 +3814,14 @@ static void VaultLoad() {
     for (auto& line : lines) {
         auto p = SplitW(line, L'|');
         if (p.size() < 2) continue;
-        if (p[0] == L"M" && p.size() >= 2) {
+        if (p[0] == L"V3" && p.size() >= 4) {
+            g_vaultV3 = true;
+            g_vaultSalt = p[1];
+            g_vaultIters = _wtoi(p[2].c_str()); if (g_vaultIters < 1) g_vaultIters = 12000;
+            g_vaultMasterHex = p[3];
+            if (p.size() >= 5) g_vaultQ = p[4];
+            if (p.size() >= 6) g_vaultQaHex = p[5];
+        } else if (p[0] == L"M" && p.size() >= 2) {
             g_vaultMasterHex = p[1];
             if (p.size() >= 3) g_vaultQ = p[2];
             if (p.size() >= 4) g_vaultQaHex = p[3];
@@ -3554,19 +3835,48 @@ bool BrowserVaultHasMaster() { if (g_vault.empty() && g_vaultMasterHex.empty()) 
 bool BrowserVaultUnlocked() { return g_vaultUnlocked; }
 
 void BrowserVaultSetup(const std::wstring& pw, const std::wstring& q, const std::wstring& a) {
-    g_vaultMasterHex = Sha256Hex(L"daju::" + pw);     // 加固定盐
-    g_vaultKey = g_vaultMasterHex;
+    VaultMakeSalt(g_vaultSalt);
+    g_vaultIters = 12000;
+    if (!VaultDerive(pw, g_vaultSalt, g_vaultIters, g_vaultKey)) return;
+    g_vaultMasterHex = VaultVerifierOf(g_vaultKey);   // 文件里只留 verifier，不留密钥派生明文
+    g_vaultV3 = true;
     g_vaultQ = q;
-    g_vaultQaHex = a.empty() ? L"" : Sha256Hex(L"dajuqa::" + a);
+    g_vaultQaHex = a.empty() ? L"" : VaultQaHash(a);
     g_vaultUnlocked = true;
     VaultSave();
-    Blog("vault created");
+    Blog("vault created v3 iters=%d", g_vaultIters);
 }
 bool BrowserVaultUnlock(const std::wstring& pw) {
     if (g_vaultMasterHex.empty()) VaultLoad();
     if (g_vaultMasterHex.empty()) return false;
-    g_vaultUnlocked = (Sha256Hex(L"daju::" + pw) == g_vaultMasterHex);
-    if (g_vaultUnlocked) g_vaultKey = g_vaultMasterHex;
+    if (!g_vaultV3) {
+        // 旧 vault.dat（固定盐 SHA-256）：验过就地把整箱搬到 V3 —— 新随机盐 + PBKDF2，
+        // 每条密码用旧算法解出来、用新算法重新加密，原有条目一条不丢。
+        std::wstring oldKey = Sha256Hex(L"daju::" + pw);
+        if (oldKey != g_vaultMasterHex) { Blog("vault unlock fail (legacy)"); return false; }
+        std::vector<std::wstring> plains;
+        g_vaultKey = oldKey;
+        for (auto& e : g_vault) plains.push_back(CryptText(e.enc, oldKey, true));
+        g_vaultNewSalt.clear();
+        VaultMakeSalt(g_vaultNewSalt);
+        std::wstring newKey;
+        if (!VaultDerive(pw, g_vaultNewSalt, g_vaultIters, newKey)) return false;
+        g_vaultSalt = g_vaultNewSalt;
+        g_vaultKey = newKey;
+        g_vaultV3 = true;
+        g_vaultMasterHex = VaultVerifierOf(newKey);
+        for (size_t i = 0; i < g_vault.size(); ++i)
+            g_vault[i].enc = VaultEncrypt(plains[i], g_vault[i].site, g_vault[i].user);
+        g_vaultUnlocked = true;
+        VaultSave();
+        Blog("vault migrated to v3 entries=%d", (int)g_vault.size());
+        return true;
+    }
+    std::wstring k;
+    if (!VaultDerive(pw, g_vaultSalt, g_vaultIters, k)) return false;
+    g_vaultUnlocked = (VaultVerifierOf(k) == g_vaultMasterHex);
+    if (g_vaultUnlocked) g_vaultKey = k;
+    else Blog("vault unlock fail");
     return g_vaultUnlocked;
 }
 void BrowserVaultLock() { g_vaultUnlocked = false; g_vaultKey.clear(); }
@@ -3574,13 +3884,21 @@ void BrowserVaultLock() { g_vaultUnlocked = false; g_vaultKey.clear(); }
 static bool BrowserVaultQaMatch(const std::wstring& a) {
     if (g_vaultMasterHex.empty()) VaultLoad();
     if (g_vaultQaHex.empty() || a.empty()) return false;
+    if (g_vaultV3) {
+        std::wstring h = VaultQaHash(a);
+        if (!h.empty() && h == g_vaultQaHex) return true;
+    }
+    // 迁移前写下的旧密保哈希（固定盐）：保留兼容，避免升级后老用户被自己的密保卡住
     return Sha256Hex(L"dajuqa::" + a) == g_vaultQaHex;
 }
 static bool BrowserVaultResetMaster(const std::wstring& newpw) {
     if (newpw.size() < 6) return false;
     if (g_vaultMasterHex.empty()) VaultLoad();
-    g_vaultMasterHex = Sha256Hex(L"daju::" + newpw);
-    g_vaultKey = g_vaultMasterHex;
+    VaultMakeSalt(g_vaultSalt);
+    g_vaultIters = 12000;
+    if (!VaultDerive(newpw, g_vaultSalt, g_vaultIters, g_vaultKey)) return false;
+    g_vaultMasterHex = VaultVerifierOf(g_vaultKey);
+    g_vaultV3 = true;
     g_vault.clear();          // 密钥变了，旧条目解不回来，按提示清空
     g_vaultUnlocked = true;
     VaultSave();
@@ -3589,7 +3907,7 @@ static bool BrowserVaultResetMaster(const std::wstring& newpw) {
 }
 void BrowserVaultAdd(const std::wstring& site, const std::wstring& user, const std::wstring& pass) {
     if (!g_vaultUnlocked) return;
-    g_vault.push_back({ site, user, CryptText(pass, g_vaultKey, false) });
+    g_vault.push_back({ site, user, VaultEncrypt(pass, site, user) });
     VaultSave();
     PageToast(L"已保存一条密码");
 }
@@ -3601,7 +3919,7 @@ std::wstring BrowserVaultSite(int i) { return i >= 0 && i < (int)g_vault.size() 
 std::wstring BrowserVaultUser(int i) { return i >= 0 && i < (int)g_vault.size() ? g_vault[i].user : L""; }
 std::wstring BrowserVaultPass(int i) {
     if (i < 0 || i >= (int)g_vault.size() || !g_vaultUnlocked) return L"";
-    return CryptText(g_vault[i].enc, g_vaultKey, true);
+    return VaultDecrypt(g_vault[i].enc, g_vault[i].site, g_vault[i].user);
 }
 
 // 从 "https://192.168.1.1:8765/path" 或 "192.168.1.1" 提取纯 hostname（去协议/路径/端口，小写）
@@ -3628,7 +3946,7 @@ static void BrowserVaultEdit(int idx, const std::wstring& site, const std::wstri
     if (idx < 0 || idx >= (int)g_vault.size() || !g_vaultUnlocked) return;
     g_vault[idx].site = site;
     g_vault[idx].user = user;
-    g_vault[idx].enc = CryptText(pass, g_vaultKey, false);
+    g_vault[idx].enc = VaultEncrypt(pass, site, user);
     VaultSave();
 }
 
@@ -3642,7 +3960,10 @@ static void BrowserVaultEdit(int idx, const std::wstring& site, const std::wstri
 static bool VaultVerifyOld(const std::wstring& oldpw) {
     if (g_vaultMasterHex.empty()) VaultLoad();
     if (g_vaultMasterHex.empty() || oldpw.empty()) return false;
-    return Sha256Hex(L"daju::" + oldpw) == g_vaultMasterHex;
+    if (!g_vaultV3) return Sha256Hex(L"daju::" + oldpw) == g_vaultMasterHex;
+    std::wstring k;
+    if (!VaultDerive(oldpw, g_vaultSalt, g_vaultIters, k)) return false;
+    return VaultVerifierOf(k) == g_vaultMasterHex;
 }
 
 // 返回码：0 成功 / 1 旧密码不对 / 2 新密码太短 / 3 新旧相同 / 4 未解锁
@@ -3651,14 +3972,24 @@ static int BrowserVaultChangeMaster(const std::wstring& oldpw, const std::wstrin
     if (!VaultVerifyOld(oldpw)) return 1;
     if (newpw.size() < 6) return 2;
     if (newpw == oldpw) return 3;
-    std::wstring oldKey = g_vaultMasterHex;
-    std::wstring newKey = Sha256Hex(L"daju::" + newpw);
-    for (auto& e : g_vault) {
-        std::wstring plain = CryptText(e.enc, oldKey, true);
-        e.enc = CryptText(plain, newKey, false);
-    }
-    g_vaultMasterHex = newKey;
+    // 换密码同时换盐：旧盐 + 旧密文即使被拖走，也无法用新密码的任何哈希去对
+    std::vector<std::wstring> plainList;
+    std::wstring oldKey;
+    if (g_vaultV3) {
+        if (!VaultDerive(oldpw, g_vaultSalt, g_vaultIters, oldKey)) return 1;
+    } else oldKey = Sha256Hex(L"daju::" + oldpw);
+    g_vaultKey = oldKey;
+    for (auto& e : g_vault) plainList.push_back(VaultDecrypt(e.enc, e.site, e.user));
+    std::wstring newSalt;
+    VaultMakeSalt(newSalt);
+    std::wstring newKey;
+    if (!VaultDerive(newpw, newSalt, g_vaultIters, newKey)) return 2;
+    g_vaultSalt = newSalt;
     g_vaultKey = newKey;
+    g_vaultV3 = true;
+    for (size_t i = 0; i < g_vault.size() && i < plainList.size(); ++i)
+        g_vault[i].enc = VaultEncrypt(plainList[i], g_vault[i].site, g_vault[i].user);
+    g_vaultMasterHex = VaultVerifierOf(newKey);
     g_vaultUnlocked = true;
     VaultSave();
     Blog("vault master changed, entries=%d", (int)g_vault.size());
@@ -3671,7 +4002,7 @@ static bool BrowserVaultChangeQa(const std::wstring& oldpw, const std::wstring& 
     if (!VaultVerifyOld(oldpw)) return false;
     if (q.empty() || a.empty()) return false;
     g_vaultQ = q;
-    g_vaultQaHex = Sha256Hex(L"dajuqa::" + a);
+    g_vaultQaHex = VaultQaHash(a);
     VaultSave();
     Blog("vault qa changed");
     return true;
@@ -3686,7 +4017,9 @@ void BrowserFlushAll() {
     } else {
         Blog("flush on exit skip vault (locked/empty)");
     }
-    SaveConfig();
+    // 只有真正从磁盘读过配置，内存才代表真实状态；否则退出不写，避免默认空值覆盖收藏/历史。
+    if (g_cfgLoaded) SaveConfig();
+    else Blog("flush on exit skip cfg (never loaded)");
 }
 
 // 打开密码页：未设主密码 → 设密码表单；未解锁 → 解锁表单；已解锁 → 列表 + 新增
@@ -3703,7 +4036,7 @@ void BrowserShowPasswords() {
         L".hint{color:#a08a75;font-size:12px;margin:6px 0}</style>";
     html = L"<!doctype html><meta charset='utf-8'>" + css + L"<div class='card'>";
     if (g_vaultMasterHex.empty()) {
-        html += L"<h2>设置密码保险箱</h2><div class='hint'>大橘只保存主密码的 SHA-256 哈希用于校验；条目密码用主密码派生密钥加密存储，不是明文。</div>"
+        html += L"<h2>设置密码保险箱</h2><div class='hint'>主密码用 PBKDF2（12000 轮 + 每次随机的盐）派生密钥，文件里只存校验值、不存密钥派生明文；每条密码用派生密钥加密并带完整性校验，不是明文。</div>"
                 L"<input id='p' type='password' placeholder='主密码（至少 6 位）'>"
                 L"<input id='q' placeholder='密保问题（可不填）'>"
                 L"<input id='a' placeholder='密保答案（可不填）'>"
@@ -3899,7 +4232,12 @@ static void AiCfgLoad() {
                 auto p = SplitW(line, L'|');
                 if (p.size() < 2) continue;
                 if (p[0] == L"A" && p.size() >= 2) g_aiActive = _wtoi(p[1].c_str());
-                else if (p[0] == L"P" && p.size() >= 6) g_aiProf.push_back({ p[2], p[3], p[4], p[5] });
+                else if (p[0] == L"P" && p.size() >= 6) {
+                    std::wstring key = p[4];
+                    if (IsDpapiBlob(key)) key = DpapiUnseal(key);        // 只有本机本账号能解
+                    else if (!key.empty()) g_aiLegacyPlain = true;       // 旧明文 Key：读完立刻迁移
+                    g_aiProf.push_back({ p[2], p[3], key, p[5] });
+                }
             }
         }
     }
@@ -3910,18 +4248,25 @@ static void AiCfgLoad() {
         g_aiActive = 0;
     }
     if (g_aiActive < 0 || g_aiActive >= (int)g_aiProf.size()) g_aiActive = 0;
+    if (g_aiLegacyPlain) {          // 读到过旧明文 Key → 立刻重写一遍，改成 DPAPI 密文
+        Blog("ai key migrated to dpapi");
+        AiCfgSave();
+    }
 }
 static void AiCfgSave() {
     FILE* f = _wfopen(AiCfgPath().c_str(), L"wb");
     if (!f) return;
     std::string s = "A|" + std::to_string(g_aiActive) + "\n";
     for (size_t i = 0; i < g_aiProf.size(); ++i) {
+        // Key 一律过 DPAPI 再落盘：换机器/换账号拷走 ai2.ini 也拿不到真 Key
+        std::wstring keyField = g_aiProf[i].key.empty() ? L"" : DpapiSeal(g_aiProf[i].key);
         s += "P|" + std::to_string(i) + "|" + std::string(W2A(g_aiProf[i].name)) + "|" +
-             std::string(W2A(g_aiProf[i].url)) + "|" + std::string(W2A(g_aiProf[i].key)) + "|" +
+             std::string(W2A(g_aiProf[i].url)) + "|" + std::string(W2A(keyField)) + "|" +
              std::string(W2A(g_aiProf[i].model)) + "\n";
     }
     fwrite(s.data(), 1, s.size(), f);
     fclose(f);
+    g_aiLegacyPlain = false;
 }
 
 void BrowserAiSettings() {
@@ -4148,14 +4493,29 @@ static void SecWarnPage(const std::wstring& u) {
     NavBuiltin(h);
 }
 
+// 本机 / 回环 / 常见内网段：这些地址本来就没有公网证书，允许明文豁免与自动降级
+static bool HostIsLocalOrLan(const std::wstring& u) {
+    std::wstring h = UrlHostOf(u);
+    if (h.empty()) return false;
+    if (h.compare(0, 9, L"localhost") == 0) return true;
+    if (h.compare(0, 7, L"127.0.0") == 0) return true;
+    if (h.compare(0, 6, L"[::1]") == 0 || h.compare(0, 4, L"::1") == 0) return true;
+    if (h.compare(0, 7, L"192.168") == 0) return true;
+    if (h.compare(0, 3, L"10.") == 0) return true;
+    if (h.compare(0, 4, L"172.") == 0) {
+        int n = _wtoi(h.substr(4, 2).c_str());
+        if (n >= 16 && n <= 31) return true;
+    }
+    return false;
+}
+
 static bool SecAllowNav(const std::wstring& u) {
     std::wstring s = LowerW(u);
     if (s.compare(0, 7, L"http://") != 0) return true;      // https / file / about 等不拦
     if (u == g_secOkUrl) return true;                        // 用户已点过"继续"
-    std::wstring h = UrlHostOf(u);
-    if (h.compare(0, 9, L"localhost") == 0) return true;
-    if (h.compare(0, 7, L"127.0.0") == 0) return true;
-    if (h == L"[::1]" || h.compare(0, 4, L"::1") == 0) return true;
+    // build28：内网段一并豁免（警告页文案一直这么写，但旧代码只认 localhost/127.0.0/::1，
+    // 192.168 / 10.x / 172.16-31 实际会被拦下，文案与行为不一致，这里补齐）
+    if (HostIsLocalOrLan(u)) return true;
     g_secPending = u;
     Blog("sec warn http %s", W2A(u).c_str());
     SecWarnPage(u);
@@ -4248,6 +4608,7 @@ struct CertProbe {
     bool hostOk = false;
     std::wstring err;
     std::wstring subject, issuer, valid, bits, host, url;
+    std::wstring fp;            // 证书 SHA-256 指纹（DER 整体）：放行要绑到这一本证书上
     INTERNET_PORT port = 0;
 };
 
@@ -4327,6 +4688,13 @@ static void ProbeCertOnce(const std::wstring& host, INTERNET_PORT port, CertProb
     DWORD csz = sizeof(cert);
     if (WinHttpQueryOption(req, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert, &csz) && cert) {
         cp.reached = true;
+        // 证书指纹：整本 DER 的 SHA-256。放行只认「这台机器 + 这个主机 + 这一本证书」，
+        // 老实现只记 host:port，等于点了同意就等于永久同意任何来路证书（换一本照样放行）。
+        if (cert->pbCertEncoded && cert->cbCertEncoded) {
+            unsigned char fh[32];
+            Sha256((const unsigned char*)cert->pbCertEncoded, cert->cbCertEncoded, fh);
+            cp.fp = HexOf(fh, 32);
+        }
         cp.subject = CertNameOf(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE);
         // 颁发者不能用 SIMPLE|ISSUER_FLAG 组合（实测返回的还是主体名），改用整串 X500
         {
@@ -4413,21 +4781,29 @@ static void CertWarnPage(const CertProbe& cp, const std::wstring& u) {
 }
 
 // https 导航闸门：先探一次证书，可信放行；自签 / 不可信 → 全屏警告
+// 放行键 = host:port#证书指纹：同一台机器换了证书（中间人、设备重装、证书过期重签）
+// 指纹就不再匹配，会重新弹警告——老实现只记 host:port，等于一次同意永久同意。
+static std::wstring CertKeyOf(const std::wstring& host, INTERNET_PORT port, const CertProbe& cp) {
+    return host + L":" + std::to_wstring((int)port) + L"#" +
+           (cp.fp.empty() ? std::wstring(L"nofp") : cp.fp);
+}
 static bool CertGate(const std::wstring& u) {
     std::wstring scheme, host, path; INTERNET_PORT port = 0; bool hasPort = false;
     if (!ParseUrlParts(u, scheme, host, port, hasPort)) return true;
     if (scheme != L"https") return true;
     if (!hasPort) port = 443;
-    std::wstring key = host + L":" + std::to_wstring((int)port);
-    if (g_certAllow.count(key)) return true;         // 已点过「确定访问」
+    std::wstring ck = host + L":" + std::to_wstring((int)port);
     CertProbe cp;
-    auto it = g_certCache.find(key);
+    auto it = g_certCache.find(ck);
     if (it != g_certCache.end()) cp = it->second;
-    else { ProbeCertOnce(host, port, cp); g_certCache[key] = cp; }
+    else { ProbeCertOnce(host, port, cp); g_certCache[ck] = cp; }
+    std::wstring key = CertKeyOf(host, port, cp);
+    if (g_certAllow.count(key)) return true;         // 这本证书点过「确定访问」
     if (!cp.reached) return true;                    // 连不上 / 没证书：交给内核报错
     if (cp.trusted) return true;                     // 可信：放行
     g_certPending = u; g_certPendingKey = key;
-    Blog("cert warn %s selfsigned=%d", W2A(u).c_str(), (int)cp.selfSigned);
+    Blog("cert warn %s fp=%.16s selfsigned=%d", W2A(u).c_str(),
+         cp.fp.empty() ? "nofp" : W2A(cp.fp).c_str(), (int)cp.selfSigned);
     CertWarnPage(cp, u);
     return false;
 }
@@ -4438,16 +4814,18 @@ static int CertKernelDecide(const std::wstring& uri) {
     if (!ParseUrlParts(uri, scheme, host, port, hasPort)) return 0;
     if (scheme != L"https") return 0;
     if (!hasPort) port = 443;
-    std::wstring key = host + L":" + std::to_wstring((int)port);
-    if (g_certAllow.count(key)) return 1;        // 用户点过「确定访问」→ 放行
+    std::wstring ck = host + L":" + std::to_wstring((int)port);
     CertProbe cp;
-    auto it = g_certCache.find(key);
+    auto it = g_certCache.find(ck);
     if (it != g_certCache.end()) cp = it->second;
-    else { ProbeCertOnce(host, port, cp); g_certCache[key] = cp; }
+    else { ProbeCertOnce(host, port, cp); g_certCache[ck] = cp; }
+    std::wstring key = CertKeyOf(host, port, cp);
+    if (g_certAllow.count(key)) return 1;        // 这本证书点过「确定访问」→ 放行
     if (!cp.reached) return 0;                   // 连不上：交给内核报网络错误，别冒充证书问题
     if (cp.trusted) return 0;                    // 系统信任：内核链路本来就正常
     if (g_certPending.empty() || g_certPendingKey != key) { g_certPending = uri; g_certPendingKey = key; }
-    Blog("cert err cancel %s selfsigned=%d", W2A(uri).c_str(), (int)cp.selfSigned);
+    Blog("cert err cancel %s fp=%.16s selfsigned=%d", W2A(uri).c_str(),
+         cp.fp.empty() ? "nofp" : W2A(cp.fp).c_str(), (int)cp.selfSigned);
     return 2;
 }
 
@@ -4466,12 +4844,13 @@ static bool CertErrFallback(const std::wstring& url) {
     if (!ParseUrlParts(url, scheme, host, port, hasPort)) return false;
     if (scheme != L"https") return false;
     if (!hasPort) port = 443;
-    std::wstring key = host + L":" + std::to_wstring((int)port);
-    if (g_certAllow.count(key)) return false;    // 已放行：真出问题就走普通错误页
+    std::wstring ck = host + L":" + std::to_wstring((int)port);
     CertProbe cp;
-    auto it = g_certCache.find(key);
+    auto it = g_certCache.find(ck);
     if (it != g_certCache.end()) cp = it->second;
-    else { ProbeCertOnce(host, port, cp); g_certCache[key] = cp; }
+    else { ProbeCertOnce(host, port, cp); g_certCache[ck] = cp; }
+    std::wstring key = CertKeyOf(host, port, cp);
+    if (g_certAllow.count(key)) return false;    // 这本证书已放行：真出问题就走普通错误页
     if (!cp.reached || cp.trusted) return false;
     g_certPending = url; g_certPendingKey = key;
     CertWarnPage(cp, url);
