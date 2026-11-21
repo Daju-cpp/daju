@@ -3412,6 +3412,10 @@ HWND CreateBrowserSheet(HWND parent, RECT contentRect) {
 }
 
 void DestroyBrowserSheet() {
+    // 2026-11-21：本函数会被“关面板 + 进程退出”各调一次，第二次进来 g_sh.host 已是 nullptr。
+    // 以前无论有没有真宿主都打 "sheet destroyed"，日志里出现同一秒两条销毁记录，
+    // created/destroyed 计数失真（11-20 的 30:5 差异有一部分就是这么来的）。空调用单独记。
+    bool hadHost = (g_sh.host != nullptr);
     if (g_sh.timer && g_sh.host) { KillTimer(g_sh.host, 1); g_sh.timer = 0; }
     if (g_sh.timerInco && g_sh.host) { KillTimer(g_sh.host, 2); g_sh.timerInco = 0; }
     if (g_sh.wv) {
@@ -3442,7 +3446,8 @@ void DestroyBrowserSheet() {
     g_sh.fallback.clear();
     g_sh.lastNavUrl.clear();
     g_sh.lastNavTick = 0;
-    Blog("sheet destroyed");
+    if (hadHost) Blog("sheet destroyed");
+    else Blog("sheet destroy skipped: no host");
 }
 
 bool BrowserSheetAlive() { return g_sh.host && IsWindow(g_sh.host); }
@@ -5213,7 +5218,11 @@ static std::wstring CertBlockHtml(const CertProbe& cp) {
 
 // 自检用：直接导航（不查 Agent 权限位，只给自检通道用）
 void BrowserNavSelfTest(const wchar_t* url) {
-    if (!g_sh.wv || !url || !*url) return;
+    // 2026-11-21：面板刚建好、ctl 还没 ready 时（实测约 5~6 秒空窗）外面的自检消息会打进来，
+    // 以前这里直接 return 什么都不记，自动化侧只能看到“消息发出去了但日志里没有动静”，
+    // 分不清是没收到、还是内核没就绪。改成显式记一条 skipped。
+    if (!url || !*url) { Blog("selftest nav skipped: empty url"); return; }
+    if (!g_sh.wv) { Blog("selftest nav skipped: webview not ready url=%s", W2A(url).c_str()); return; }
     Blog("selftest nav %s", W2A(url).c_str());
     NavToUrl(url);
 }
