@@ -4,6 +4,7 @@
 // 图标
 #define IDI_APPICON   100
 #define IDI_HOUSEICON 109
+#define IDI_BROWSERICON 110
 
 // PNG 素材 (RCDATA)
 #define IDR_IDLE0    101

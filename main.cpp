@@ -1,7 +1,7 @@
 // ============================================================
-//  大橘 桌面宠物 v8.0 · build27 (C++ / Win32 + GDI+)
-//  【版本口径】对外显示统一为 "v8.0 · build27"：面板左下角、崩溃日志里的
-//  version=v8.0-build27 三处一致。下面代码注释里的 build17 / build22 / build24
+//  大橘 桌面宠物 v9.0 · build29.2 (C++ / Win32 + GDI+)
+//  【版本口径】对外显示统一为 "v9.0 · build29.2"：面板左下角、崩溃日志里的
+//  version=v9.0-build29.2 三处一致。下面代码注释里的 build17 / build22 / build24
 //  是"这条改动首次出现在哪一版"的溯源标记，build23h…build23r 是 build23「整治修复版」
 //  批次内的补丁序号 —— 两者都按原样保留，不随对外版本号改写，否则会丢掉改动来源。
 //  - 透明、置顶、无边框窗口；任务栏不显示图标（桌宠本体）
@@ -86,7 +86,8 @@ static Bitmap* g_idle0 = NULL;
 static Bitmap* g_idle1 = NULL;
 static Bitmap* g_happy = NULL;
 static Bitmap* g_walk[4] = {NULL,NULL,NULL,NULL};
-static Bitmap* g_squat[3] = {NULL,NULL,NULL};   // 坐下动画中间帧
+static Bitmap* g_squat[3] = {NULL,NULL,NULL};    // 坐下动画中间帧
+static Bitmap* g_brIcon = NULL;                  // build28.5：浏览器标签条左侧的独立图标（猫头 + 地球）
 
 static Mode     g_mode       = Mode::WALK;
 static Behavior g_behavior   = Behavior::FREE_RANDOM;
@@ -182,6 +183,7 @@ static RECT g_browserPrevRect = {0,0,0,0}; // 最大化前的窗口矩形
 struct PetTab {
     std::wstring title = L"新建标签页";
     std::wstring url;          // 真实网址；空 = 新标签首页
+    bool incognito = false;    // 无痕标签：起始页不显示最近访问，本标签的浏览不写历史
     bool sleeping = false;
     std::wstring sleepUrl;     // 休眠前保存的地址（唤醒时恢复）
     std::wstring sleepTitle;   // 休眠前保存的标题
@@ -352,6 +354,7 @@ static std::wstring g_npuName;          // 检测到的 NPU 名称（空=未检�
 // build21：启动参数与「延后到消息循环之后再做」的一次性动作
 static std::wstring g_bootFeedPath;
 static bool g_bootCrashTest = false;
+static bool g_bootBrowse = false;      // build28.5：--browse 首次启动直接开浏览器面板
 static bool g_bootDeferDone = false;
 // GPU：按适配器（LUID）分别统计，每块显卡一行
 // 修正（2026-11-10）：本机 DXGI 会把同一块 Intel 核显枚举出多个 LUID（面板上出现 3 行
@@ -423,6 +426,7 @@ static int g_weatherLastHour = -1;      // 上次播报的小时（-1=首次立�
 #define WM_APP_SUMMARY    (WM_APP + 14)  // build25：已有实例收到后直接生成今日小结（--summary）
 #define WM_APP_POCKET     (WM_APP + 15)  // build25：已有实例收到后打开大橘口袋（--pocket）
 #define WM_APP_OVERVIEW   (WM_APP + 16)  // build26：已有实例收到后打开今日总览（--overview）
+#define WM_APP_BROWSE     (WM_APP + 17)  // build28.5：已有实例收到后打开大橘浏览器（--browse）
 #define WM_APP_NPU        (WM_APP + 11)  // build21：NPU 探测线程结果（lParam=new std::wstring）
 #define WM_APP_BOOTDEFER  (WM_APP + 12)  // build21：消息循环起来之后再做的启动项
 #define WM_APP_VISHEAL    (WM_APP + 13)  // build23m：主窗被面板 SW_HIDE 后无人恢复时，由自检兜底显示
@@ -459,7 +463,7 @@ static int  g_pomoTodayMin = 0;          // 今日累计专注分钟
 static int  g_pomoTodayDate = 0;         // 累计归属日期 yyyymmdd（跨天自动清零）
 static HWND g_pomoWnd = NULL;
 static HWND g_overviewWnd = NULL;        // build26：今日总览面板
-static const wchar_t* kAppVerStr = L"v8.0 · build28.0";   // build28：保险箱 PBKDF2 / AI Key DPAPI / 证书绑指纹 / 安装器双模式
+static const wchar_t* kAppVerStr = L"v9.0 · build29.2";   // build29.2：真无痕（InPrivate controller，Cookie/缓存与普通标签隔离）+ WebView2 视口改按物理像素（修最大化后右侧底部大留白）+ 启动按物理工作区铺满 + 重建 controller 时屏蔽 about:blank 串标签
 static ULONGLONG g_pomoLastSec = (ULONGLONG)-1;   // 面板倒计时按秒重绘的节流标记
 static void SavePomoCfg();
 static void LoadPomoCfg();
@@ -3807,8 +3811,16 @@ static Bitmap* ScaledFrame(Bitmap* src, int size, bool mirror) {
     return cache;
 }
 
-static void Redraw(HWND hwnd) {
-    TracePhase(PH_REDRAW);
+// build28.5：标签条左侧图标改用大橘浏览器专用图标（猫头 + 地球），惰性加载一次
+static Bitmap* BrowserIconBmp() {
+    if (g_brIcon) return g_brIcon;
+    HICON hi = LoadIconW(g_hInst, MAKEINTRESOURCE(IDI_BROWSERICON));
+    if (!hi) return NULL;
+    g_brIcon = Bitmap::FromHICON(hi);
+    return g_brIcon;
+}
+
+static void Redraw(HWND hwnd) {    TracePhase(PH_REDRAW);
     int size = (int)g_animSize;
     static Bitmap* buffer = NULL;                 // 复用画布，避免每帧 new/delete
     static int bufferSize = 0;
@@ -6741,6 +6753,28 @@ static int HitGlass(HWND hwnd, POINT pt) {
     return 0;
 }
 
+// build28.6-hotfix：面板窗口统一按「设计物理尺寸」下发并居中。
+// 实测结论（两次对照：PowerShell 侧 SetWindowPos 与进程内 SetWindowPos 落点不同）：
+//   本进程是 per-monitor aware，进程内 SetWindowPos 收到的是物理像素、1:1 落地；
+//   而 CreateWindowExW 建出来的 WS_POPUP 面板却是 1.25 倍（设计 460×496 实际 575×620），
+//   内容按设计像素绘制，于是屏幕右侧与底部露出一大块玻璃空白——右键菜单那块空白就是这个。
+//   所以面板建窗后必须用 SetWindowPos 再摆一次到设计物理尺寸；居中按物理工作区算。
+static void WorkAreaPhysical(RECT& out) {
+    // 实测：本进程（per-monitor aware）里 SPI_GETWORKAREA 直接返回物理像素（1920×1080），
+    // 不要再按 DPI 折算，否则会把 1920 又乘成 2400，窗口被推到屏幕右外侧。
+    SystemParametersInfo(SPI_GETWORKAREA, 0, &out, 0);
+    if (out.right <= out.left || out.bottom <= out.top) { out.left = 0; out.top = 0; out.right = 1920; out.bottom = 1080; }
+}
+
+static void SheetFitDesign(HWND h, int W, int H, UINT extraFlags) {
+    if (!h || !IsWindow(h)) return;
+    RECT wa; WorkAreaPhysical(wa);
+    int waW = wa.right - wa.left, waH = wa.bottom - wa.top;
+    int lx = wa.left + (waW - W) / 2;
+    int ly = wa.top + (waH - H) / 2;
+    SetWindowPos(h, NULL, lx, ly, W, H, SWP_NOZORDER | SWP_NOACTIVATE | extraFlags);
+}
+
 // 面板创建通用入口
 static HWND CreateGlassSheet(LPCWSTR title, int W, int H, SheetKind kind) {
     RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
@@ -6751,6 +6785,9 @@ static HWND CreateGlassSheet(LPCWSTR title, int W, int H, SheetKind kind) {
     HWND wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         L"DajuSheetWnd", title, WS_POPUP, cx, cy, W, H, NULL, NULL, g_hInst, NULL);
     if (!wnd) return NULL;
+    // build28.6-hotfix：按设计物理尺寸把窗口摆在物理 W×H（内部折算成逻辑值再下发）。
+    // 原先传设计值会让窗口落地成 1.25 倍，内容只占左上角，屏幕右/下露出空白。
+    SheetFitDesign(wnd, W, H, 0);
     SetSheetKind(wnd, kind);
     g_hoverId = 0;        // 悬停 id 是全局的：上个面板的 id 会被新面板误当成自己的控件而高亮错行
     // 先隐藏桌宠本体，等桌面重绘后再抓背景。否则桌宠（以及其它置顶小组件）会被捕进面板背景，
@@ -6943,6 +6980,9 @@ static void CreateMenuSheet(POINT pt) {
     HWND wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         L"DajuSheetWnd", L"大橘菜单", WS_POPUP, cx, cy, W, H, NULL, NULL, g_hInst, NULL);
     if (!wnd) return;
+    // build28.5：菜单同样受那处 DPI 折损影响（设计 460×496 实际只有 368×397，右侧一列按钮被裁）
+    // build28.6-hotfix：菜单同样按设计物理 460×496 摆好，避免右侧一列按钮外露出空白
+    SheetFitDesign(wnd, W, H, 0);
     SetSheetKind(wnd, SheetKind::MENU);
     if (g_hwnd) ShowWindow(g_hwnd, SW_HIDE);   // 先收起桌宠，再抓背景：否则宠物会被捕进菜单背景形成"鬼影"
     Sleep(80);
@@ -6985,8 +7025,9 @@ static void CreateHomeSheet() {
     // 若本次运行内“最小化”那一下没被识别（点在按钮边缘、或写盘失败），内存里的值就和磁盘不一致，
     // 表现为“明明恢复过小窗口，再点大橘的家又跳成大面板”。
     g_homeMax = IsHomeMaxOn();
-    RECT wa; TargetWorkArea(wa);
-    if (wa.right <= wa.left || wa.bottom <= wa.top) { wa.left = 0; wa.top = 0; wa.right = 1280; wa.bottom = 720; }
+    // build28.6-hotfix：贴满屏幕时要用物理工作区（SystemParametersInfo 给的是逻辑值，125% 下差 25%）
+    RECT wa; WorkAreaPhysical(wa);
+    if (wa.right <= wa.left || wa.bottom <= wa.top) { wa.left = 0; wa.top = 0; wa.right = 1920; wa.bottom = 1080; }
     if (g_homeMax) { g_homeW = wa.right - wa.left; g_homeH = wa.bottom - wa.top; }   // 贴满工作区（不含任务栏）
     else           { g_homeW = 460; g_homeH = 600; }                                 // 小菜单（原尺寸）
     if (g_homeMax) HideWidgetsForBigPanel();
@@ -6996,16 +7037,16 @@ static void CreateHomeSheet() {
 // build20：大/小布局切换。大=贴满工作区，小=460×600 并在工作区居中（和原来的小菜单同位置）
 static void ApplyHomeLayout() {
     if (!g_homeWnd) return;
-    RECT wa; TargetWorkArea(wa);
-    if (wa.right <= wa.left || wa.bottom <= wa.top) { wa.left = 0; wa.top = 0; wa.right = 1280; wa.bottom = 720; }
+    RECT wa; WorkAreaPhysical(wa);
+    if (wa.right <= wa.left || wa.bottom <= wa.top) { wa.left = 0; wa.top = 0; wa.right = 1920; wa.bottom = 1080; }
     if (g_homeMax) { g_homeW = wa.right - wa.left; g_homeH = wa.bottom - wa.top; }
     else           { g_homeW = 460; g_homeH = 600; }
     if (g_homeMax) HideWidgetsForBigPanel(); else RestoreWidgetsAfterBigPanel();
-    int x = wa.left + (wa.right - wa.left - g_homeW) / 2;
-    int y = wa.top + (wa.bottom - wa.top - g_homeH) / 2;
-    SetWindowPos(g_homeWnd, HWND_TOPMOST, x, y, g_homeW, g_homeH, SWP_NOACTIVATE);
+    // build28.6-hotfix：统一走设计物理尺寸入口，切大小态也按物理工作区居中
+    SheetFitDesign(g_homeWnd, g_homeW, g_homeH, SWP_NOACTIVATE);
     FreePanelBg(g_homeWnd);                       // 尺寸变了，旧背景作废，按新尺寸重捕获
-    SetPanelBg(g_homeWnd, CaptureBlur(x, y, g_homeW, g_homeH));
+    RECT newR; GetWindowRect(g_homeWnd, &newR);
+    SetPanelBg(g_homeWnd, CaptureBlur(newR.left, newR.top, newR.right - newR.left, newR.bottom - newR.top));
     RenderGlassSheet(g_homeWnd);
 }
 
@@ -7369,13 +7410,37 @@ static void NavigateTab(const PetTab& t) {
     else
         BrowserNavigate(L"");
 }
+// 切标签统一入口：除了告诉浏览器“这张标签要不要无痕”，还要保证 controller 模式对得上。
+// 真无痕靠 WebView2 的 InPrivate controller（独立 Cookie/缓存/登录态），一个 controller
+// 只能是一种模式，所以普通↔无痕跨模式切换时要重建 controller（外壳拿不到内核内部时序，
+// 交给浏览器侧延时重建并自行恢复地址）。
+static void ApplyTabMode(const PetTab& t) {
+    BrowserSetTabIncognito(t.incognito);
+    if (!BrowserControllerModeMatches(t.incognito)) {
+        BrowserSwitchIncognito(t.incognito, t.url.c_str());
+        return;
+    }
+    NavigateTab(t);
+}
 static void AddBrowserTab() {
     if ((int)g_tabs.size() >= TAB_MAX) { ShowBubble(L"标签开太多啦喵，先关几个吧", 150); return; }
     SyncCurTab();
     g_tabs.push_back(PetTab());
     g_curTab = (int)g_tabs.size() - 1;
-    BrowserNavigate(L"");
+    ApplyTabMode(g_tabs[g_curTab]);
     if (g_brAddrEdit) { SetFocus(g_brAddrEdit); SendMessageW(g_brAddrEdit, EM_SETSEL, 0, 0); }   // 新标签直接聚焦地址栏（真浏览器习惯）
+}
+// 无痕标签页：只让*这一张*标签无痕，别的标签照旧（以前是翻全局开关，一开全都变无痕）
+static void AddBrowserIncognitoTab() {
+    if ((int)g_tabs.size() >= TAB_MAX) { ShowBubble(L"标签开太多啦喵，先关几个吧", 150); return; }
+    SyncCurTab();
+    PetTab t;
+    t.incognito = true;
+    t.title = L"无痕标签页";
+    g_tabs.push_back(t);
+    g_curTab = (int)g_tabs.size() - 1;
+    ApplyTabMode(g_tabs[g_curTab]);   // 起始页：不显示最近访问、不读历史；Cookie 走独立 InPrivate
+    if (g_brAddrEdit) { SetFocus(g_brAddrEdit); SendMessageW(g_brAddrEdit, EM_SETSEL, 0, 0); }
 }
 static void AddBrowserTabUrl(const wchar_t* url) {   // 指定地址的新标签（中键点书签等）
     if ((int)g_tabs.size() >= TAB_MAX) { ShowBubble(L"标签开太多啦喵，先关几个吧", 150); return; }
@@ -7385,8 +7450,9 @@ static void AddBrowserTabUrl(const wchar_t* url) {   // 指定地址的新标签
     if (url && url[0]) {
         g_tabs[g_curTab].url = url;
         g_tabs[g_curTab].title = url;
-        NavigateTab(g_tabs[g_curTab]);
+        ApplyTabMode(g_tabs[g_curTab]);
     } else {
+        BrowserSetTabIncognito(false);
         BrowserNavigate(L"");
         if (g_brAddrEdit) { SetFocus(g_brAddrEdit); SendMessageW(g_brAddrEdit, EM_SETSEL, 0, 0); }
     }
@@ -7402,7 +7468,7 @@ static void ActivateBrowserTab(int i) {
         g_tabs[i].sleepUrl.clear();
         g_tabs[i].sleepTitle.clear();
     }
-    NavigateTab(g_tabs[i]);
+    ApplyTabMode(g_tabs[i]);   // 含 controller 模式切换：进/出无痕标签都要保证 Cookie 隔离对得上
 }
 
 // 休眠标签页：把地址与标题存起来、从活动状态里摘出去（置灰显示），点一下即唤醒恢复。
@@ -7508,10 +7574,11 @@ static void CloseBrowserTab(int i) {
     if (g_tabs.empty()) {
         g_tabs.push_back(PetTab());
         g_curTab = 0;
+        BrowserSetTabIncognito(false);
         BrowserNavigate(L"");
     } else {
         g_curTab = (i >= (int)g_tabs.size()) ? (int)g_tabs.size() - 1 : i;
-        NavigateTab(g_tabs[g_curTab]);
+        ApplyTabMode(g_tabs[g_curTab]);   // 关掉无痕标签后，落到的那张标签按它自己的模式走（跨模式会重建 controller）
     }
 }
 
@@ -7817,6 +7884,8 @@ static void ToggleBrowserMax(HWND hwnd) {
     if (!g_browserMax) {
         GetWindowRect(hwnd, &g_browserPrevRect);
         g_browserMax = true;
+        // 注意：浏览器是 WS_THICKFRAME + DWM 管理的窗口，这里 GetWindowRect/SetWindowPos 走的是物理像素，
+        // 不要套 SheetSetRect（那套反向放大只适用于 WS_POPUP 面板）。
         SetWindowPos(hwnd, NULL, wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
     } else {
@@ -8201,9 +8270,7 @@ static void BrMoreMenu(HWND hwnd) {
         case M_NEWWIN:
             ShowBubble(L"大橘浏览器是单窗口，已为你新开一个标签页", 150);
             AddBrowserTab(); InvalidateRect(hwnd, nullptr, FALSE); break;
-        case M_NEWINC:
-            BrowserSetIncognito(true);
-            AddBrowserTab(); InvalidateRect(hwnd, nullptr, FALSE); break;
+        case M_NEWINC: AddBrowserIncognitoTab(); InvalidateRect(hwnd, nullptr, FALSE); break;
         case M_ZOOMIN:  BrowserZoomIn();  break;
         case M_ZOOMOUT: BrowserZoomOut(); break;
         case M_ZOOMRST: BrowserZoomReset(); break;
@@ -8270,8 +8337,9 @@ static void CreateBrowserSheetPanel() {
     SetSheetKind(wnd, SheetKind::BROWSER);
     g_browserWnd = wnd;
     g_brDpi = GetDpiForWindow(wnd); if (!g_brDpi) g_brDpi = 96;
-    {   // 任务栏 / 标题图标用大橘本体图标（区别于类注册的房子图标）
-        HICON hi = LoadIconW(g_hInst, MAKEINTRESOURCE(IDI_APPICON));
+    {   // build28.5：任务栏 / 标题图标改用大橘浏览器专用图标（猫头 + 地球），与本体那只盘腿大橘区分开
+        HICON hi = LoadIconW(g_hInst, MAKEINTRESOURCE(IDI_BROWSERICON));
+        if (!hi) hi = LoadIconW(g_hInst, MAKEINTRESOURCE(IDI_APPICON));
         SendMessage(wnd, WM_SETICON, ICON_BIG, (LPARAM)hi);
         SendMessage(wnd, WM_SETICON, ICON_SMALL, (LPARAM)hi);
     }
@@ -8281,8 +8349,10 @@ static void CreateBrowserSheetPanel() {
     SetPanelBg(wnd, CaptureBlur(wr.left, wr.top, W, H));   // 玻璃底图（模糊桌面）
     // 系统窗口用 DWM 自带的圆角与阴影，不再自己裁 region（会切掉系统标题栏）
     if (g_hwnd) ShowWindow(g_hwnd, SW_SHOW);
-    ShowWindow(wnd, SW_SHOWMAXIMIZED);
-    SetWindowPos(wnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    // 启动即按「物理工作区」铺满对齐：WS_POPUP 走系统 SW_MAXIMIZE 时在 125% 缩放下会按逻辑像素再算一遍，
+    // 结果是整块面板偏到左上、右边与底部留白。改成和 ToggleBrowserMax 同一套物理坐标，保证启动就是正的。
+    ShowWindow(wnd, SW_SHOW);
+    SetWindowPos(wnd, HWND_TOP, wa.left, wa.top, W, H, SWP_NOACTIVATE);
     {
         // 会话恢复：开着“记住标签”且上次有记录 → 按上次的标签重建；否则一个空白标签
         g_tabs.clear();
@@ -8307,6 +8377,11 @@ static void CreateBrowserSheetPanel() {
     // 内容矩形：顶部 66px 为标签条 + 地址工具条（外壳绘制），有书签栏时再让出 26px，其余铺满到窗口四边（全屏覆盖）
     g_favBarShown = BrowserFavBarVisible();
     RECT content = { 0, BrS(66) + BrFavH(), W, H };
+    // 面板重开时，controller 必须按「当前标签」的模式建（无痕标签要直接进 InPrivate）
+    if (!g_tabs.empty()) {
+        int ci = (g_curTab >= 0 && g_curTab < (int)g_tabs.size()) ? g_curTab : 0;
+        BrowserSetTabIncognito(g_tabs[ci].incognito);
+    }
     HWND host = CreateBrowserSheet(wnd, content);
     BrowserSetTabHost(&BrTabRowsCb, &BrTabActCb, nullptr);   // 工作区总览页的数据来源
     BrowserSetNewTabHook(&BrNewTabCb, nullptr);             // 页面内“新窗口打开”→ 新标签页
@@ -8359,9 +8434,11 @@ static void RenderBrowserSheet(HWND hwnd) {
         SolidBrush tabBarBg(Color(255, 250, 250, 252));
         g.FillRectangle(&tabBarBg, (REAL)0, (REAL)0, (REAL)w, 34.0f);
         if (g_happy) {
-            g.DrawImage(g_happy, 10.0f, 8.0f, 24.0f, 24.0f);
-        }
-        Font ft(L"Microsoft YaHei UI", 14.0f, FontStyleRegular, UnitPixel);
+            // build28.5：标签条左侧换成浏览器专用图标（猫头 + 地球），不再用本体那只盘腿大橘
+            Bitmap* bi = BrowserIconBmp();
+            if (bi) g.DrawImage(bi, 10.0f, 8.0f, 24.0f, 24.0f);
+            else g.DrawImage(g_happy, 10.0f, 8.0f, 24.0f, 24.0f);
+        }        Font ft(L"Microsoft YaHei UI", 14.0f, FontStyleRegular, UnitPixel);
         Color colCur(255, 45, 35, 20), colDim(255, 120, 120, 120);
         SolidBrush tbCur(colCur), tbDim(colDim);
         StringFormat sfL; sfL.SetAlignment(StringAlignmentNear); sfL.SetLineAlignment(StringAlignmentCenter);
@@ -8369,15 +8446,20 @@ static void RenderBrowserSheet(HWND hwnd) {
             RECT r = PetTabRect(i);
             bool cur = i == g_curTab;
             bool sl = g_tabs[i].sleeping;
-            SolidBrush bg(cur ? Color(255, 255, 255, 255)
-                             : (sl ? Color(255, 226, 226, 226) : Color(255, 246, 246, 246)));
+            bool inc = g_tabs[i].incognito;
+            // 无痕标签：深色底 + 白字 + ◐，和普通标签一眼区分开（它代表一个独立的无痕会话）
+            SolidBrush bg(inc ? (cur ? Color(255, 74, 72, 84) : Color(255, 96, 94, 104))
+                              : (cur ? Color(255, 255, 255, 255)
+                                     : (sl ? Color(255, 226, 226, 226) : Color(255, 246, 246, 246))));
             GraphicsPath tp; AddRoundRect(tp, r.left, r.top, r.right - r.left, r.bottom - r.top, 8);
             g.FillPath(&bg, &tp);
-            Pen edge(cur ? Color(150, 235, 140, 90) : Color(80, 200, 200, 200), 1.0f);
+            Pen edge(inc ? Color(160, 60, 58, 68)
+                         : (cur ? Color(150, 235, 140, 90) : Color(80, 200, 200, 200)), 1.0f);
             g.DrawPath(&edge, &tp);
-            Color txCol = sl ? colDim : (cur ? colCur : colDim);
+            Color txCol = inc ? Color(255, 240, 238, 235) : (sl ? colDim : (cur ? colCur : colDim));
             SolidBrush tx(txCol);
             std::wstring ttl = g_tabs[i].title.empty() ? L"新建标签页" : g_tabs[i].title;
+            if (inc) ttl = L"◐ " + ttl;
             g.DrawString(ttl.c_str(), -1, &ft,
                 RectF((float)r.left + 10.0f, (float)r.top, (float)(r.right - r.left - 26), (float)(r.bottom - r.top)),
                 &sfL, &tx);
@@ -8386,7 +8468,7 @@ static void RenderBrowserSheet(HWND hwnd) {
                 StringFormat sfX; sfX.SetAlignment(StringAlignmentCenter); sfX.SetLineAlignment(StringAlignmentCenter);
                 g.DrawString(L"×", -1, &ft,
                     RectF((float)xr.left, (float)xr.top, (float)(xr.right - xr.left), (float)(xr.bottom - xr.top)),
-                    &sfX, &tbDim);
+                    &sfX, inc ? &tx : &tbDim);
             }
         }
         // 新建标签钮
@@ -9169,6 +9251,12 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         case WM_APP + 132:   // 自检通道：触发一次 Agent 读页面（验证三档权限的放行/弹框）
             if (GetSheetKind(hwnd) == SheetKind::BROWSER) { BrowserAgentReadPage(); return 0; }
             break;
+        case WM_APP + 133:   // 自检通道：执行 selftest_js.txt 里的脚本（端到端验内置页交互）
+            if (GetSheetKind(hwnd) == SheetKind::BROWSER) { BrowserExecSelftestJs(); return 0; }
+            break;
+        case WM_APP + 134:   // 自检通道：新建一张无痕标签页（验“独立无痕 + 无最近访问”）
+            if (GetSheetKind(hwnd) == SheetKind::BROWSER) { AddBrowserIncognitoTab(); InvalidateRect(hwnd, nullptr, TRUE); return 0; }
+            break;
         case WM_APP + 128: { // 自检通道：导航到 %LOCALAPPDATA%\DajuPet\selftest.txt 里写的地址
             if (GetSheetKind(hwnd) == SheetKind::BROWSER) {
                 std::wstring p = g_dataDir + L"selftest.txt";
@@ -9349,13 +9437,23 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (GetSheetKind(hwnd) == SheetKind::RESOURCE) {
                 // 面板开着时 GPU 行数才到齐（异步枚举），按最新行数补高，避免底部行被裁
                 int wantH = ResourceSheetHeight();
+                // build28.6-hotfix：curH 换成物理边界比较，否则逻辑读数与设计值永远不等，定时器会反复重设
                 RECT wr; GetWindowRect(hwnd, &wr);
-                int curH = wr.bottom - wr.top;
-                if (curH != wantH) {
-                    int w = wr.right - wr.left;
-                    SetWindowPos(hwnd, HWND_TOPMOST, wr.left, wr.top, w, wantH, SWP_NOACTIVATE);
+                RECT pr = wr;
+                HMODULE dwm = LoadLibraryW(L"dwmapi.dll");     // 动态取，避免为这一条再加链接库
+                if (dwm) {
+                    typedef HRESULT(WINAPI* PFNGetRect)(HWND, DWORD, PVOID, DWORD);
+                    PFNGetRect get = (PFNGetRect)GetProcAddress(dwm, "DwmGetWindowAttribute");
+                    if (get) { RECT dr; if (SUCCEEDED(get(hwnd, 9 /*DWMWA_EXTENDED_FRAME_BOUNDS*/, &dr, sizeof(RECT)))) pr = dr; }
+                    FreeLibrary(dwm);
+                }
+                int physW = pr.right - pr.left, physH = pr.bottom - pr.top;
+                if (physW > 0 && physH != wantH) {
+                    // pr 已是物理像素，直接按物理值下发（进程内 SetWindowPos 是 1:1）
+                    SetWindowPos(hwnd, HWND_TOPMOST, pr.left, pr.top, physW, wantH, SWP_NOACTIVATE);
                     FreePanelBg(hwnd);
-                    SetPanelBg(hwnd, CaptureBlur(wr.left, wr.top, w, wantH));
+                    RECT nr; GetWindowRect(hwnd, &nr);
+                    SetPanelBg(hwnd, CaptureBlur(nr.left, nr.top, nr.right - nr.left, nr.bottom - nr.top));
                 }
                 SampleAll(); RenderGlassSheet(hwnd);
             }
@@ -9921,7 +10019,8 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     case IDC_NOTE_TEXT: g_noteFocus = true; SetFocus(hwnd); break;
                     case IDC_NOTE_SAVE: SaveNotebook(); break;
                     case IDC_NOTE_MAX: {
-                        RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
+                        // build28.6-hotfix：最大化按物理工作区；还原回设计尺寸 420×440（不走读回来的值）
+                        RECT wa; WorkAreaPhysical(wa);
                         if (!g_noteMax) {
                             GetWindowRect(hwnd, &g_noteNormal);
                             g_noteMax = true;
@@ -9929,8 +10028,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                             SetWindowPos(hwnd, NULL, wa.left, wa.top, g_noteMaxW, g_noteMaxH, SWP_NOZORDER);
                         } else {
                             g_noteMax = false;
-                            SetWindowPos(hwnd, NULL, g_noteNormal.left, g_noteNormal.top,
-                                g_noteNormal.right - g_noteNormal.left, g_noteNormal.bottom - g_noteNormal.top, SWP_NOZORDER);
+                            SheetFitDesign(hwnd, 420, 440, SWP_NOZORDER);
                         }
                         RenderGlassSheet(hwnd);
                         break;
@@ -10771,6 +10869,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_bootDeferDone) return 0;
             g_bootDeferDone = true;
             BootMark(L"defer_begin");
+            // build28.5：--browse 冷启动时面板要第一个建出来。WebView2 的子进程在后台启动，
+            // 后面的天气小条 / 便签 / 待办创建（实测约 830 ms）就能和内核启动并行，
+            // 否则面板排在这些之后才建，点快捷方式后会先有近一秒「什么都没出现」的空窗。
+            if (g_bootBrowse) { g_bootBrowse = false; CreateBrowserSheetPanel(); }
             g_weatherBarOn = IsWeatherBar();
             if (g_weatherBarOn && !g_safeMode) CreateWeatherBar();   // 常驻天气小条（默认开；安全模式下先不启外网线程）
             CheckAlarmCatchUp();                                      // build25：补上关机/休眠期间错过的闹钟
@@ -10930,6 +11032,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_OVERVIEW:
             WriteUtf8File(DP(L"overview.txt"), BuildOverviewText());   // build26：自检用文本
             CreateOverviewSheet();
+            return 0;
+        case WM_APP_BROWSE:
+            CreateBrowserSheetPanel();   // build28.5：桌面"大橘浏览器"快捷方式（--browse）
             return 0;
         case WM_APP_TRAY: {
             static bool firstTray = true;
@@ -11221,7 +11326,7 @@ static DWORD WINAPI CrashWriterThread(LPVOID) {
     wchar_t line[1024];
 
     line[0] = 0; wcat(line, L"Daju Desktop Pet crash log"); WLineFile(name, line);
-    line[0] = 0; wcat(line, L"version=v8.0-build27"); WLineFile(name, line);
+    line[0] = 0; wcat(line, L"version=v9.0-build29.2"); WLineFile(name, line);
 
     line[0] = 0;
     wcat(line, L"time="); wdec(line, st.wYear); wch(line, L'-');
@@ -11601,6 +11706,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     bool wantPocket = (argline.find(L"--pocket") != std::wstring::npos);     // build25：直接打开大橘口袋
     bool wantExport = (argline.find(L"--export") != std::wstring::npos);     // build25：直接导出真备份
     bool wantOverview = (argline.find(L"--overview") != std::wstring::npos); // build26：今日总览（并 dump 一份文本便于自检）
+    bool wantBrowse = (argline.find(L"--browse") != std::wstring::npos);     // build28.5：直接开大橘浏览器（桌面快捷方式）
     // build26：--import "包路径" 直接导入（跳过选文件对话框，命令行/自检用）
     std::wstring importPath;
     size_t ip = argline.find(L"--import");
@@ -11620,6 +11726,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     bool crashTest = (argline.find(L"--crash-test") != std::wstring::npos);
     g_bootFeedPath = feedPath;                 // build21：交给消息循环起来之后的延期段
     g_bootCrashTest = crashTest;
+    g_bootBrowse = wantBrowse;                 // build28.5：--browse 首次启动也开浏览器面板
     // 单实例互斥：全局命名互斥，已有实例则把本次请求转交给它并退出，
     // 保证桌面永远只有一只大橘，番茄钟/投喂等状态天然一致
     HANDLE hSingleton = CreateMutexW(NULL, TRUE, L"Global\\DajuDesktopPet_Singleton");
@@ -11641,6 +11748,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
                 PostMessageW(ex, WM_APP_POCKET, 0, 0);    // build25
             } else if (wantOverview) {
                 PostMessageW(ex, WM_APP_OVERVIEW, 0, 0);  // build26
+            } else if (wantBrowse) {
+                PostMessageW(ex, WM_APP_BROWSE, 0, 0);     // build28.5：--browse 让运行中的大橘开浏览器
             } else if (!importPath.empty()) {
                 std::wstring p = importPath;
                 COPYDATASTRUCT cds; cds.dwData = 2; cds.cbData = (int)((p.size() + 1) * 2); cds.lpData = (void*)p.c_str();

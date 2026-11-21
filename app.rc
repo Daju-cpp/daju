@@ -4,6 +4,7 @@
 
 IDI_APPICON  ICON   "..\\assets\\daju.ico"
 IDI_HOUSEICON ICON  "..\\assets\\house.ico"
+IDI_BROWSERICON ICON "..\\assets\\daju_browser.ico"
 
 IDR_IDLE0    RCDATA "..\\assets\\idle_0.png"
 IDR_IDLE1    RCDATA "..\\assets\\idle_1.png"
@@ -25,8 +26,8 @@ WEBVIEW2LOADER RCDATA "..\\toolchain\\webview2\\pkg\\build\\native\\x64\\WebView
 // 2026-11-13：补版本资源。此前 exe 没有 VERSIONINFO，任务管理器、文件属性、
 // 通知和权限弹窗只能拿文件名 Daju.exe 当显示名。对外名称统一为「大橘桌面宠物」。
 1 VERSIONINFO
-FILEVERSION     8,0,28,0
-PRODUCTVERSION  8,0,28,0
+FILEVERSION     9,0,29,2
+PRODUCTVERSION  9,0,29,2
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -39,12 +40,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "大橘"
             VALUE "FileDescription",  "大橘桌面宠物"
-            VALUE "FileVersion",      "8.0.28.0"
+            VALUE "FileVersion",      "9.0.29.2"
             VALUE "InternalName",     "Daju"
             VALUE "LegalCopyright",   "大橘桌面宠物"
             VALUE "OriginalFilename", "Daju.exe"
             VALUE "ProductName",      "大橘桌面宠物"
-            VALUE "ProductVersion",   "8.0 · build28.0"
+            VALUE "ProductVersion",   "9.0 · build29.2"
         END
     END
     BLOCK "VarFileInfo"

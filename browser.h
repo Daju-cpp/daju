@@ -90,6 +90,7 @@ typedef void (*BrAgentAskFn)(int act, const wchar_t* name, const wchar_t* detail
 void BrowserSetAgentAskHook(BrAgentAskFn fn, void* ctx);
 void BrowserAgentAnswer(int allow, int remember);   // allow=1 允许 0 拒绝；remember=1 写入记忆
 void BrowserNavSelfTest(const wchar_t* url);          // 检查当前站点证书（WinINet 真连一次，系统证书库判定）
+void BrowserExecSelftestJs();                          // 自检：执行 %LOCALAPPDATA%\DajuPet\selftest_js.txt 里的脚本（端到端验页面交互）
 bool BrowserWebSearch(const wchar_t* query, std::wstring& out);   // 给大橘 AI 的联网搜索：标题+摘要+链接
 void BrowserAgentPermPage();             // Agent 权限设置页（读页面/点击/填表/打开/截图）
 bool BrowserAgentClickText(const wchar_t* text);                  // 按可见文字点页面元素
@@ -143,6 +144,12 @@ void BrowserClearData();
 // 无痕模式开关（外壳可读；写：true=开启）
 bool BrowserIncognitoOn();
 void BrowserSetIncognito(bool on);
+// 每标签无痕：外壳切标签时告诉浏览器“当前这张标签要不要无痕”
+void BrowserSetTabIncognito(bool on);
+// 真无痕（Cookie / 缓存 / 登录态隔离）：WebView2 一个 controller 只能是一种 profile 模式，
+// 在无痕与普通之间切换必须重建 controller。外壳切标签时先查 Matches，不一致再 Switch。
+bool BrowserControllerModeMatches(bool incognito);
+void BrowserSwitchIncognito(bool on, const wchar_t* url);   // url 为空=重建后回起始页
 
 // 标签总览页（工作区）的数据来源：标签模型住在外壳里，由外壳注入取数/操作回调
 typedef const wchar_t* (*BrTabRowsFn)(void* ctx);                    // 返回行 HTML

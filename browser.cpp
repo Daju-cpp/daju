@@ -90,6 +90,9 @@ static void AiCfgSave();
 static std::wstring g_fillUser, g_fillPass;
 static int g_fillIdx = -1;    // 自动填充询问时命中的保险箱条目下标
 static bool g_justAutofilled = false;   // 刚执行过“打开并填充”，跳过紧接着那次 djhost 询问
+static std::wstring g_fillAskHost;      // 上次弹「是否填充」的站点，避免每翻一页都弹
+static DWORD g_fillAskTick = 0;
+static std::wstring g_fillAskNoHost;    // 用户点过「不填」的站点，本次运行内不再打扰
 static bool g_qaOk = false;              // 密保答案验证通过，允许重设主密码（一次性，进程内）
 static bool BrowserVaultQaMatch(const std::wstring& a);   // 密保答案校验（定义在后）
 static bool BrowserVaultResetMaster(const std::wstring& newpw);  // 用新主密码重置（清空旧条目）
@@ -171,6 +174,9 @@ static const wchar_t* kPwJs = LR"JS(
   };
   window.__djAscii = function(el){
     if (!el || el.__djAsciiHooked) return; el.__djAsciiHooked = true;
+    // 一格一个字符的验证码/OTP 框（maxlength 1~2）不挂改写逻辑：
+    // 这里一旦用 setRangeText 往里插字符串，就会把多个字符挤进同一格，反而毁掉用户的输入。
+    if (el.maxLength > 0 && el.maxLength <= 2) return;
     try { el.setAttribute('inputmode', 'latin'); el.setAttribute('autocapitalize', 'off');
           el.setAttribute('spellcheck', 'false'); el.setAttribute('autocomplete', 'off'); } catch(e) {}
     // 密码框只认大橘自带输入：26 个字母 + 数字 + 常见符号（本地判定，不发任何东西出去）。
@@ -219,6 +225,14 @@ static const wchar_t* kPwJs = LR"JS(
   // 登录框常在页面加载后才插进来，用 MutationObserver 兜住
   try { new MutationObserver(scanPw).observe(document.documentElement,
         {childList:true, subtree:true, attributes:true, attributeFilter:['type']}); } catch(e) {}
+  // 卡片挂载：写进 body。刚加载完的页面 body 可能还没建出来（宿主在 NavigationCompleted 就注入脚本），
+  // 这时直接 appendChild 会抛错、卡片静默不出现——所以要等一两百毫秒重试，直到 body 就绪。
+  window.__djMount = function(d, bind, n){
+    var host = document.body || document.documentElement;
+    if (!host) { if ((n||0) < 15) setTimeout(function(){ window.__djMount(d, bind, (n||0)+1); }, 200); return; }
+    host.appendChild(d);
+    try { bind(); } catch(e) {}
+  };
   // 保存密码询问：由大橘本喵出面问（橙色「大橘：…」气泡 + 猫叫），不是浏览器那种小窗
   window.__djPwAsk = function(site, user){
     var old = document.getElementById('djPwBar'); if (old) old.remove();
@@ -229,25 +243,137 @@ static const wchar_t* kPwJs = LR"JS(
       '<div style="margin-top:10px;display:flex;gap:8px;justify-content:flex-end">' +
       '<button id="djPwY" style="border:0;border-radius:8px;background:#eb783c;color:#fff;padding:7px 16px;cursor:pointer;font-weight:600">存起来</button>' +
       '<button id="djPwN" style="border:1px solid #e0d0bc;border-radius:8px;background:#fff;color:#7c6650;padding:7px 16px;cursor:pointer">不存</button></div>';
-    document.documentElement.appendChild(d);
-    document.getElementById('djPwY').onclick = function(){ try{ chrome.webview.postMessage('pw:saveok'); }catch(e){} d.remove(); };
-    document.getElementById('djPwN').onclick = function(){ try{ chrome.webview.postMessage('pw:cancel'); }catch(e){} d.remove(); };
+    window.__djMount(d, function(){
+      document.getElementById('djPwY').onclick = function(){ try{ chrome.webview.postMessage('pw:saveok'); }catch(e){} d.remove(); };
+      document.getElementById('djPwN').onclick = function(){ try{ chrome.webview.postMessage('pw:cancel'); }catch(e){} d.remove(); };
+    });
   };
-  // 自动填充询问：页面右下角弹大橘气泡样式卡片（不是浏览器默认弹窗），点「填充/不填」
-  window.__djFillAsk = function(site, user){
+  // 自动填充询问：页面右下角「轻轻提醒」一下（白底细边、低对比、不抢页面注意力），点「填充/不填」
+  window.__djFillAsk = function(site, user, unlocked){
     var old = document.getElementById('djFillBar'); if (old) old.remove();
     var d = document.createElement('div'); d.id = 'djFillBar';
-    d.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:2147483100;background:#fffdfa;border:2px solid #eb783c;border-radius:14px;box-shadow:0 8px 26px rgba(90,60,30,.25);padding:14px 16px;font:14px "Microsoft YaHei UI","Microsoft YaHei",sans-serif;color:#2d2318;max-width:340px';
-    d.innerHTML = '<div style="font-weight:700;color:#eb783c;margin-bottom:6px">大橘：是否填充密码？</div>' +
-      '<div style="color:#8a7a6a;font-size:12px;word-break:break-all">' + site + (user ? '　账号 ' + user : '') + '</div>' +
-      '<div style="margin-top:10px;display:flex;gap:8px;justify-content:flex-end">' +
-      '<button id="djFillY" style="border:0;border-radius:8px;background:#eb783c;color:#fff;padding:7px 16px;cursor:pointer;font-weight:600">填充</button>' +
-      '<button id="djFillN" style="border:1px solid #e0d0bc;border-radius:8px;background:#fff;color:#7c6650;padding:7px 16px;cursor:pointer">不填</button></div>';
-    document.documentElement.appendChild(d);
-    document.getElementById('djFillY').onclick = function(){ try{ chrome.webview.postMessage('fill:yes'); }catch(e){} d.remove(); };
-    document.getElementById('djFillN').onclick = function(){ try{ chrome.webview.postMessage('fill:no'); }catch(e){} d.remove(); };
+    d.style.cssText = 'position:fixed;right:18px;bottom:18px;z-index:2147483100;background:#fffdfa;border:1px solid #e6d8c8;border-radius:12px;box-shadow:0 4px 14px rgba(90,60,30,.12);padding:11px 14px;font:13px "Microsoft YaHei UI","Microsoft YaHei",sans-serif;color:#4a3d30;max-width:320px';
+    {
+      var t = unlocked ? '大橘：要帮你填上这个站的密码吗？' : '大橘：保险箱里存着这个站的密码，先解锁就能填';
+      var b1 = unlocked ? '填充' : '去解锁';
+      d.innerHTML = '<div style="color:#b4622f;margin-bottom:4px">' + t + '</div>' +
+        '<div style="color:#9b8b7a;font-size:12px;word-break:break-all">' + site + (user ? '　' + user : '') + '</div>' +
+        '<div style="margin-top:9px;display:flex;gap:8px;justify-content:flex-end">' +
+        '<button id="djFillY" style="border:0;border-radius:7px;background:#eb783c;color:#fff;padding:5px 13px;cursor:pointer;font-size:12px">' + b1 + '</button>' +
+        '<button id="djFillN" style="border:1px solid #e2d6c8;border-radius:7px;background:transparent;color:#8d7c6a;padding:5px 13px;cursor:pointer;font-size:12px">不填</button></div>';
+    }
+    window.__djMount(d, function(){
+      document.getElementById('djFillY').onclick = function(){
+        try{ chrome.webview.postMessage(unlocked ? 'fill:yes' : 'fill:unlock'); }catch(e){} d.remove(); };
+      document.getElementById('djFillN').onclick = function(){
+        try{ chrome.webview.postMessage('fill:no'); }catch(e){} d.remove(); };
+    });
+    // 25 秒没人理就自己收起来，别一直挂着
+    setTimeout(function(){ var n=document.getElementById('djFillBar'); if(n) n.remove(); }, 25000);
   };
 })();
+)JS";
+
+// 自动填充引擎（build28.6-hotfix）：从保险箱「打开并填充」或右下角卡片点「填充」时注入。
+// 旧实现只认第一个 input[type=password]、只往兄弟节点里找账号框、只试一次，所以搜索引擎/框架站点基本填不上。
+// 这里改成：可见性过滤 + 同源 iframe / shadow DOM 递归 + 框架友好的原生 value setter +
+// 分格验证码识别（maxlength<=2 一律不硬塞，避免整串密码挤进一格）+ 多次延迟重试（应对登录框后渲染）。
+// 结果用 pw:filled:* 上报宿主，由宿主给出人话提示。
+static const wchar_t* kAutoFillJs = LR"JS(
+window.__djAutoFill = function(u,p){
+  function vis(el){
+    if(!el||el.disabled||el.readOnly) return false;
+    try{
+      var r=el.getBoundingClientRect();
+      if(r.width<3||r.height<3) return false;
+      var cs=getComputedStyle(el);
+      if(cs.visibility==='hidden'||cs.display==='none'||parseFloat(cs.opacity)===0) return false;
+    }catch(e){}
+    return true;
+  }
+  function isOtp(el){
+    var ml=el.maxLength;
+    if(ml>0&&ml<=2) return true;                       // 一格一个字符的验证码
+    var im=(el.getAttribute('inputmode')||'').toLowerCase();
+    if(im==='numeric'&&el.type!=='password'&&ml>0&&ml<=6) return true;
+    return false;
+  }
+  function setv(el,v){
+    try{
+      var d=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value');
+      if(d&&d.set) d.set.call(el,v); else el.value=v;   // React/Vue 受控组件只认原生 setter
+    }catch(e){ try{ el.value=v; }catch(e2){} }
+    try{ el.dispatchEvent(new Event('input',{bubbles:true})); }catch(e){}
+    try{ el.dispatchEvent(new Event('change',{bubbles:true})); }catch(e){}
+    try{ el.dispatchEvent(new KeyboardEvent('keyup',{bubbles:true,key:'a'})); }catch(e){}
+    try{ el.blur(); el.focus(); }catch(e){}
+  }
+  function walk(root,out,sel){
+    try{ root.querySelectorAll(sel).forEach(function(el){ out.push(el); }); }catch(e){}
+    try{
+      root.querySelectorAll('iframe').forEach(function(f){
+        var d=null; try{ d=f.contentDocument; }catch(e){}   // 跨域 iframe 拿不到，属硬限制
+        if(d) walk(d,out,sel);
+      });
+    }catch(e){}
+    try{
+      root.querySelectorAll('*').forEach(function(el){
+        if(el.shadowRoot) walk(el.shadowRoot,out,sel);
+      });
+    }catch(e){}
+  }
+  function pwList(){ var o=[]; walk(document,o,'input[type=password]'); return o.filter(function(el){ return vis(el)&&!isOtp(el); }); }
+  function otpList(){ var o=[]; walk(document,o,'input[type=password]'); return o.filter(function(el){ return vis(el)&&isOtp(el); }); }
+  function userCands(){
+    var o=[]; walk(document,o,'input');
+    var keep=[];
+    o.forEach(function(el){
+      var t=(el.type||'text').toLowerCase();
+      if(t!=='text'&&t!=='email'&&t!=='tel'&&t!=='') return;
+      if(!vis(el)||isOtp(el)) return;
+      var ac=(el.getAttribute('autocomplete')||'').toLowerCase();
+      var key=((el.name||'')+'|'+(el.id||'')+'|'+(el.getAttribute('placeholder')||'')+'|'+(el.getAttribute('aria-label')||'')).toLowerCase();
+      var sc=0;
+      if(ac.indexOf('username')>=0||ac.indexOf('email')>=0) sc+=12;
+      if(/user|email|account|login|phone|mobile|账号|邮箱|手机|用户名/.test(key)) sc+=7;
+      if(t==='email') sc+=3;
+      if(sc>0) keep.push({el:el,sc:sc});
+    });
+    keep.sort(function(a,b){ return b.sc-a.sc; });
+    return keep.length?keep.map(function(x){return x.el;}):[];
+  }
+  var tries=0;
+  function report(msg){ try{ chrome.webview.postMessage(msg); }catch(e){} }
+  function attempt(){
+    tries++;
+    var pws=pwList();
+    if(pws.length){
+      var pw=pws[0];
+      var form=null; try{ form=pw.closest?pw.closest('form'):null; }catch(e){}
+      var cands=userCands();
+      var uEl=null;
+      for(var i=0;i<cands.length;i++){ if(cands[i]!==pw){ uEl=cands[i]; break; } }
+      if(uEl&&u){ setv(uEl,u); }
+      setv(pw,p);
+      report('pw:filled:ok');
+      return;
+    }
+    if(tries===1){
+      var otp=otpList();
+      if(otp.length){ report('pw:filled:fail:otp'); return; }
+      var us=userCands();                       // 两步登录：这页只有账号框，先填账号
+      if(us.length){
+        if(u) setv(us[0],u);
+        report(us.length&&u?'pw:filled:useronly':'pw:filled:fail:none');
+        return;
+      }
+    }
+    if(tries<6){ setTimeout(attempt, tries<=2?400:900); return; }
+    if(otpList().length) report('pw:filled:fail:otp');
+    else report('pw:filled:fail:none');
+  }
+  attempt();
+};
 )JS";
 
 // 保险箱「修改密码」行内编辑脚本（已解锁态才有数据，配合 window.__vault 使用）
@@ -394,6 +520,16 @@ static void*       g_newTabCtx = nullptr;
 static BrMeowFn    g_meowFn    = nullptr;
 static void*       g_meowCtx   = nullptr;
 static double      g_zoom      = 1.0;    // 当前缩放（会话内记忆）
+// 当前标签是否无痕（由外壳按标签切换进来）。和上面 g_cfg.incognito 那个全局开关分开：
+// 全局开关是"所有标签都无痕"，这里是"只有这一张标签无痕"。
+static bool        g_tabIncognito = false;
+// build29.x：真无痕（Cookie / 缓存 / 登录态隔离）必须由 WebView2 的 InPrivate controller 提供，
+// 一个 controller 只能有一种模式，所以切到无痕标签时要重建 controller（见 BrowserSwitchIncognito）。
+static bool        g_ctlIncognito = false;      // 当前 controller 实际跑在 InPrivate 里
+static bool        g_ctlWantIncognito = false;  // 本次创建请求的目标模式（CtlHandler 完成后回写上面那个）
+static bool        g_inPrivateUnsupported = false;  // 内核太旧、拿不到 Environment10：只能退回行为层隔离
+static bool        g_switching = false;   // 正在重建 controller：旧 webview 关闭会甩出 about:blank 的
+                                          // SourceChanged / TitleChanged，别让它把标签标题与地址串了
 static void*       g_keyCtx    = nullptr;   // 网页内快捷键回流给外壳
 static void      (*g_keyFn)(const wchar_t*, void*) = nullptr;static std::wstring g_curKind;           // 当前打开的内置页种类（空 = 真实网页）
 static bool g_cfgLoaded = false;
@@ -954,7 +1090,7 @@ max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 a.rc:hover{border-color:#EB783C;color:#B4562A}
 </style></head><body><div class="wrap">
 <div class="hero"><div class="logo">
-<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAWnElEQVR42u2ceZBl9XXfP+d3l7e/1/369TI9+8owMDDAAAKCu7FdFtiyQJR7JCyQiwgLRRFRxamkHFtRT6ccy1VRSnbJUWRZWEYktpnBSHbJQIzEzICgwKzDsDMLs/e+vf3de38nf9w3hCi2rKRS02Tmfaq6uqr7Vve9v/M753fO95z7oEOHDh06dOjQoUOHDh06dOjQoUOHDh06dOjQoUOHDh06dOjQoUOHDh06dOjQoUOHDh06dOjQoUOHDh06dPh/wOgoRkTQXTijo5h/7HoF0RGcn3TNrhEcI4IIANJZ5f8D2osr/9Di/0RjglHtLPhPt9Dt3X7fTe72A/88t//pX0/f/+XtXAYgIvy4N7xv8ZOP3NXz2R9+bmD1+3/+fq+476bkr+7/F4Vnn/qn2cdGesm2r+kY5u8zwLN35x7X735M9Ts36PGdA8HDn+j6T0D6/d6wawRnzyjuSDeFV3979XMHvnzBs18YKnTtGR1yR8HsGcUF+NeDXPDU3aXHav9xjeoDt6p+6xp98Jf5PMCZazq04z4Io1tZd2znxlb06O9F4V9/JYi+faPVb27Q5+4Z3P/FDf/TG85s3h/d0/sH+heX6/c+2/fRM39LTPy7e2/wbjv0pTXzeu9mDb/zyTD6mz9s6fc/Hz33ucwTAKqj5oPy/Et+I8N743u4dA3XDi5f5RmMOtJ0bekGasFAuP3qwiWf2rHqiXuv42N9qpmv/bxu/db1/Ex/zvvE1LH5+VP7J5t//kvO8FeuYbNazTz40fToxz667s/WrU0WquHWyBQvdYjKLm7JdHd3b70jR4/Iv7f6AQlDS++Kw8A+patLLnW6SiC+Kg1c3xNW3ujWDu+KNl6+LOsn3If2DUXHC6a+MtffiysBTquud91+8aOhcZg/PRneNOSPr1qZX5Ht9nVxqkB+w5UO2kLFESSjhXyh69pNJ9bf/wIzu0cw7CY67w0wfNGIwm7S6cRa/BxoJHhJovo8BFN4+aIThK6u3loQovmVjI9Db8ZSrQpBTSgkrWcg5WTcZT2lFfgl21pYMKlilqh+DPFKiOMBxubyWSfby3JQeic7HvC/4Bk3heOD8Ykqh6H+JsZUMRnQsCKhLakEjqIiEmHE9cF1UMcz1MtgUasZpRUY32mCu0DUeoWoUcDktuEketXzPNIOuQ/SGbj0h9HIFo0rJDWIEFUPYZov4iZaiDGoVTAOJmqIZPuNyeSEyILrgp9C/CSCIoWSSLLLmKCKGg+NQhxH8bxFqD4PwRygRIJ2DPA+9u4cM6pIK7DTVN/BCd9QcUFtFN+dAMZHk0WYH4dsN6gFNwG+D2pRLwleEqqzaH5lXBGgqGr7IctQf8aUy3PMVTgGyFTfB8MQS58FXYSKoA2bCHAbQABW24sokMijxsUQxj9zDeInwTiQzoIqkshCFCFiMLaBmgR4aXBcVEARkDqRl4QWiVjB6HhArNN8XKJvXMv2Cy5dezt+Wq1aFz8FXgLrpdFUFlMcwPo+dC8D44GXRDRCjANiENeDZBZNFcBxMYVerJ9G3SS4PuJ72MihuG6Q7det++rtaGbnllH9IFTES2qAkZERVJVtVw6ODVy03CNoWfH8uDoWB6eYwyQ8Go0Qp5DBZDMoBjRAxYEzUpGGYDycnjyS8KjVA5xCCpNNomLAGMRxDaGNtl29ccstt2buHBsbs3tGf7KQd05nQbtGcGTHg9F/uYpL123o/wVaobU4jjguai0mm+Lxvcd4+EfjBGLoSbt88pZNrF+ex07XEKOon4JWFet4mFyWR39wmP/+o+NgHAoJ4ZMfWcXG1WlstYW4LjYMxeRTuv6C5V+4kbf/eHinthgTace788sAvVsQUDZd2HVb75pel9CGgjFar2PSHo/vO8r+d1t89tNX0l9McfDwHN9/7Ci33VSiN5tB1/wC0r0We+wpnLkXee75k7zzboXf+MyV9OQTvHFomt2PHORXfq6HjYNJtNyAZMoQqV2zrnfDzde9fY2I7N01grNjCQuyJYuBqioiwv7fXPPM1us3XiVTc5HWFh0VgxSWM9PqozSYB52FsAXZJOFCmYbNk9l6K/b0HDI9jl27GcedZP6NH9BdELAO1KqQyhNVc5QrZQreaXRhBgktUiiEpLLOI3/z/O/84p8ujO4ZxblhjPC88gAdxYgYewHkMk59rYwfIZpvGlMsIulN0NpAyUlgj0fgZZHMQWwijbvxRrLFLWiiQPTqQ5gX9xGt3Iyz9sN0Fy8hmtiPnNiDNPLYuXU4kqDLdVHdgJQOQO0UzE5CelEKHpsAHQbb3oh63hhAxrCjo18yzp77B9x8Kk2uhHbnUJNA6heANdhWDRFBogyauBxz4XWQHgRfEGNwhm9mpm8Zfds+BJU5KAziJHuxbhpefhujDhrWIHLAL6J2M1pMQGmzOK15Uv1O/3e/e0sXF+XrjH2teV54gCryziP3+IvN8qYgMSnvJC5L2fRcqKUVsDALLYNKEpwWgouIAQe0dz0m1UPl1GEm3j1CrtRDde/f0nzlZZo3HiKx8RKmjx5m7RWXkerZjE1NYJpVEDfOmqQF6sP8FJJMQKGbOol6l8mU9u0Pcj/883sWn3izeGTnzjGVs1wpn9U0VAR9uTIezpTDwx+66esHPvVbf/ns9MG33pHWjLq1SSt2GjENcAuQSIPjYHv7kOWr0WadzIrVvPxX3+PUb/w6+aefZJkVUrv/gol/eRdv/uAHJPsHUWNg42Y0nQInAX4WTeURM4VxFSNW7ey4ntz/wt4bbv76waGRb7x8cLF5bGxszMoSyBRnPQTt2LE7Aqp77v2vLhCOzwR/hclut3lPrXUxvAWsAj+NdvUg67cgnosNQ4znsvUjN+NOHad76zYUg+N51F47wNaPfhQxYMMIM7ACdQx6+FVozIN7BI1OYd0SblfRTB2dkFO1gT0wDsDdd38zOP8KseEhXnn085u9bVc+99b+iVnTs8yVYEHFNJF8BTb0w6YtiO+DtRjHg0qZVVdchbt1G8ZzcbIZsBH2oq2suupDUCkjrgM2gGI3XHwhrPKRxALiKK4XRtimeWX/kUe2/bvPVZ79/l3b9n771xJLWYjJ2T4DAN555J5cIMGl2gpOX3zznxz8xnb9+C2/+Zn7+q8a8mw1MJLqBT+LqEURxPFjvTSySCbL9OsH0Ed2k3VcFiJI3PKrdK/bgDbKbQU1gKgFxkWwaHUcqU8ojuWlBx869O3Rp2/4GpzY//BdK5T0mrDSOHDFyDcXz/kQdOYBn//rZtiTaz639qb7GrprxJEdDz4w+J1v7xj2nFtzV90SqToOUQsVEG3nh+IiAlqtUNp8EdXuLuqnjpJfsY507wDUFxERNAxAg1gxjZpo1IBkjogwmnn4j913nnz6oa9hTuiodeUXv3VCd42cfo0tjiyRTL2kYtSeUdzhMaI/Geaqm29Y/sOMG6bMym3iXvLLIj3rwU2B1bYnGDBOnBmpgpcAz4OgibZa7Uw+ihceBSOAhdoUeuIlGi8+rH59mslmqnn/37571b99hgMPLHEVvOQdsWFGrTCmL122/D/0bB7IUGlFOv+20Sf/AO3dCCsvR3o2oMkexE2jGvcJBNBmCM14C4nGNokNEEJUh+o4eupFOP0GzB4n7XlCfiAczCST18y1/o0+c+qOkZER2L2b8+YM+HExbsduovt+zr3m5o9vf7rQbWzUssYk44OVKADjQqYf7VqNdG+EzCAiXhxWohBMO4cwCcQ4aLAIleOwcBDmj0JtLo5fxgMLtjyvTk8PR96Zrd33n1/eNHZcTikqcr6KcQryxPr8zxf6s4BnpTUXr2gyC34K/BxkViCZleCmkKgJxrbnPBUNm4jrgzbQMIqzn1QveBlwPEjPQXMRmnWozGHSWcFJRIN92cymi1PX6PH6Q3uHcNi3dFqQWcppCAFN5TIfwomwGolke0AMmupFB4dg4GooXgiZASTRHXsECmLipkwyD44P4rQbNSnw8pAsQd/lsPx6tLQVNUAyA9kuqFc0kUvS3ZfdJqAMD51/DZm4E/Zg9PXtXFxK6vWERrUyZzAG0t1QuhjJDECiELcebQOIUA3jbq8ISoTaFoqiAoT1OGzZJkSN2Ch+DlI94GfjnnFlBtusORhPl2f0M6NbWDW8c180uoQb0SzNIASqquaKbV1/tHZ1Noe61ogRqjNoohvJr45necRHTAJxfPSMaGnc+LYlzohEbXyQGTfOelBwvbgLZjwkPQiJ7vg8aFaRTJfYKLSXXFTsu+qS/FdF0ItGlu4sPOsG2DOEK2PYB37Ju2Pb5YPXgomstQ7ZYhxagma8exFw/LilKE77SxAbIBq917ZU48bteycBTgrcNGAQkwTjorYJ9fn4nxf6EdfHhpGD50XbLhm89SvbuHbHbqJdI0vTnjzbBpDhvRrdCImNG3u+6PflNQpagg2QqIkks0hjBp19HXU8RFwQp10D+LG6aXy03Yx/L4lr94dF/LZ3+CBePFM08TzSmoVMd1xNW4tBoRXo4Poil17c/a/i/vR54AF7hnBERO+4yf/IhReUNqBYQQ1hE0QgDOKQMvkyOvFCrOfHY89xom98BCEO+k4cbhRQJ/YGFMRDjIcNauiJvcj0gfZjtsdxjUGiFpGIo8Zh1dqem357PStlhyzJWWDO8iS0BVi3MnVnsstVQqviJ5Egig9TjcCGEDaQyVfQhcNxcYWAuO2wI7GxEATT9gSNDWMcRDQ+LxYPIfPvxJm2aRugPahFFGBSKZEwitYNuKlLN3kfbidE564BFERE7J0D9Jb6C9cDEoXWkWQKNQaxNp5yi5qxkBa14rDkJCAK4+Lrve6hILRLKKL2osdVsEZVcFwIm/GXKhIFELQgbCJRC3wPEklo1tRNOfT154bfm9Q+Zz1gBAPK8CVcPbh+ZZ4IK0FD4mwFItu+zlokCpCghpZPoGEjXlAFbdVjD0HjuK9hHNc1QqMW2BBx0xDUYO4txIZI1IqLNHVQkyAKgvdqCduoG/I9ZEvFCwGGd2p0zhpg75b4xOwdyF6R7kqC8a006+9FhZlTs3ExZdx4lFAVUz6OzhwA42EcH/EysTeFDWxYj6vhoAxRC+NnEOOBSaDjzyO1aRQ3riNcH/E8ms2I8tR83DOol1GrQiJDMsHyayEnYvRsv7hhzuYMKEDa0/VEDUgVwPXRVgNxDWG1TrNWj0M6sTasUYRMvYKWj7YP4jDO/51E7AnWgkkhfldchDk+duFdmHoVwcTydDv+4XnUF6sYaZ8zUQS5IgQtXNtKLofkOZ4FxXmem8l1kUiDDYR8KR4z1xDfsZTnqvH+s1E70xEkCpHTz2Ib04jrITaWbcRNxlmRl44nqcXFBhU4+QRig9iLrMZ/JwwgaFKfmyeVaGdR2WI8bxS0IJE9f+RoVY0Im9ggQvxUrO+HNTJZn6nTU5BtQUhczXo+msgjxiM8uo9W39Uku5fFu/dMoLARooqaBNU3HiNrF+KFr8yhrSZEIRIFNEMDjSpepgtVA2EIJgG5IoHO1A5D9Yy0fW6eAa9NCkCjEY3jJDCpnCIKjoO6KZKZJDaICEPiSjdqIs0KLIzD9EGYfovym/viRou8X0234Pm05o7ROvkGUp+FuePQrMXeYiNIplisWFIJFzwfHAOZPE6hx+IY6uXqgRegpvZL5mwPaJ3FELQPgIWZxTdtpd6uoxSwqOsj3b346RSLNgvFfjSZR7MlyPehTgo3bGBPv0Y0fzxORDXulIED4SKtk/txqhNxjZDtgUIfmu2BXA/aNUC1Zsn3dcXqqeO2t7rFTp7WmWPjmaHVJNk5xjl7CH/99fjZ3jzaevLkkVOAOOokwU0iiSJkB8gN9rMwV4dCCckWIZVB0mnI9SClVWCEYOogNGfaL12AtuahfJzm9Cnc7mIsOSSyiJ+CZBrpKlEpRzhicZevjl/eECfOkGzDmTx0ym7f2HXdbw11/amMYRk9Rw2wezeRqpUvvsD+dw/P7acyjUEj3BxketHsGrKrNhPW6gSNEHHbWk8UxVKz5yLpAs2FWahOouWTaGUC5g9Dq0GjWsYvdEPQgKiBhnH8R2D2+Djdq9dAYUXcqHFTSNDATpxm9sSMU1pZjLZfse7jv3+d+09kTOzZFObOaum9d1gcIHrn8MJXqiemhdqUtc0a+F2QXob0bSSVzzF3eg6aC+jCBFqdQxs1iEIc36dZXgSN0PIkWp1CMES1ClG9gpdMxcVatQyVRaSxSGO+gjZaZNZciHULqLhIdRaZP8nB1ycorR6EQlGL6VA3r0n+LGh7dP4cNMAN+wh1FPPpx+1/e+ql2ccIQ89pzEQ6/SZanwQnRXH1Whan5iFbRLLdkOlGUjlQi5dM0KzMQ9hEtQUaISYkXJzATSZiuchGkIpfbaK7n9nxeboGSkg2j6lNYGaOUj58mAMvT5PMePSt74VCPxS6cUyUPvd7wmPxy4t39S/ckcudevTyrX2XurOvWxYmje2/kHSpF/PWQRrViKRr0bAe5yV1i+9msa0m1BdwvQStapVWeYHZkydwEi4a1pF0Hry4fxzWGtSnpunevJbFV5+heuIIC4shQX4Vg8Pr6PFnsMffxARNCZNdMlUO345d9Rw2gIDu2oFz76RM+A9N/lq2f8XfXTR0rU/YxE4fQlIpsl1Z5qbrLLvkYpRs3GBpzOHU5mLrRS1Ovv4m5cmT+Ok0tBYJwiZHqsvBL4JGmGCBVrlMXfIcPR3g1qbIELByXYnM+tWQ68LWfGxmQk24KG+/PFXd+2LwCMDwvrM3K+QuzUTEkCj75NFPbLxz6+2fcoLABDTrLqmctA49Ra3eIrf9dmHTpUizgRgXbIiZeRvn3b/U468ckKA6yabtF2CMC5MVaEDUW8AWBrAHn4HWDGbDxbjL1yM2iOWHI89DZRF7eD+68kLUz6vbOxA233rV+7uXJr/8zWOc3jWCI2dxWMss4UCSVucqIdU5V+dP+R4N43VlxbVV0eJG6dl8Rdg89XqkGtrW7FEbNcrWWbY5tKFK+cRbum7rWkwYYitz2FodDRVpzuO5lkTvAImUgzd/COaOoY0KNggI0yWi0CpBYJ3KTOjmklIZr3jfe3zy3jsfbf1ue1bJnvNzQTeM7YsUZMf9p8cSye9UiwPFD2e7uvtdx3ZVj80EVf/dzNrysUwiWoRSCX/qDRhYDrVJc/j1g/TlVaAWhQ3HGIkETNwzEIO1ijbr7SaPVW0FuAmsYNWk04IjDqoSzsyaV1770cTzT77xO3fvs3+ooxgZO9PVP09mQ3+M5DbIHYHwn62gZ+i27V/I5/3Lihu25uqTx4ybyARTh4688v0/e+Gr138o++mPfWTDPRRLUJ5TyosWKzC4Hvo3wPH9wtRJg+fBqgvi4qzRojk+wbsvHrATM82XDp8qP3D/D+13HoeJ9y3++TWcC8ie0SFneOfeSIyjZ2bY3+uh/YO3rP5DtyZ/b+OG4m1dKRnIO4qfcNCB9URuhuaxt6jNL1IJaJXd3EyloUfnZ8qvzU3MP/vqkeDp3z/Ea2fGtXf9ip6fr6n+ffdyZsl3ggyPDpnhnXsjx3FVUWwUCbt3mJ2v7dax9m5dDV2f3s7aYpplvm+yYGnVaNabLFQss+OzLP7RUaaByo+NyfP4z+AO7yNayrnQ/5+Q/81YIzg/1f4RQVVlz+iQu2cI96f5PNLz1QP+rxr9jCK7X0dea38C1kXtj6F5bUv8fedY+wNTOnTo8AHkfwCvUz4BCyfuUwAAAABJRU5ErkJggg==" alt="大橘">
+<img src="data:image/png;base64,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" alt="大橘">
 </div><div><h1>大橘浏览器</h1></div></div>
 <p class="hint">输入关键词，回车就能搜</p>
 <div class="gobar"><input id="gq" placeholder="输入关键词，回车搜索"><button id="gb">搜索</button></div>
@@ -982,8 +1118,11 @@ b.addEventListener('click',go);
     ReplaceAll(h, L"__CARDS__", cards);
 
     // 最近访问：从历史尾部取不重复的 6 条，做成一行小胶囊（首页不再只是几个固定快捷方式）
+    // 无痕标签页：这一行（底部“最近访问”栏）直接不生成，页面上不留任何之前浏览过的痕迹。
     std::wstring recent;
-    if (!g_cfg.hist.empty()) {
+    if (g_tabIncognito || g_cfg.incognito) {
+        recent = L"<div class=\"rsec\"><div class=\"rtitle\">◐ 无痕浏览：不记录历史，也不显示最近访问</div></div>";
+    } else if (!g_cfg.hist.empty()) {
         std::vector<std::wstring> seen, lines;
         for (size_t i = g_cfg.hist.size(); i-- > 0 && lines.size() < 6;) {
             auto parts = SplitW(g_cfg.hist[i], L'|');
@@ -1480,29 +1619,71 @@ struct Sheet {    HWND host = nullptr;
     DWORD failFirstTick = 0;   // 本轮连续失败起点（熔断窗口起点）
     bool navFrozen = false;    // 熔断后冻结自动导航，必须用户手动再点才解冻
     bool builtinNav = false;   // 本次导航是内置字符串页（错误页/首页/设置页），其“成功”不算真实页面成功
+    // build28.6-hotfix：内置页身份要“保持住”，不能只在导航瞬间为真。
+    // 导航完成事件里 builtinNav 会被清掉，用户随后在内置页（保险箱/AI 接口配置）点按钮时
+    // 门禁已经认不出这是自家页面，pw:setup、ai:cfg 全被当真实网页拦掉（实测 browser.log：
+    // "webmsg blocked (real page): pw:setup:201658||"，点了创建毫无反应）。
+    bool onBuiltin = false;    // 当前显示的页面是宿主自己生成的内置页（真实导航开始即置 false）
     UINT_PTR timer = 0;
+    UINT_PTR timerInco = 0;    // 无痕模式重建：旧 controller 关闭后延时重建新 controller
 };
 
 static Sheet g_sh;
 static bool g_dlPageOpened = false;   // 缺运行时提示下是否已打开过下载页：第一次点＝去下载，再点＝重试
 static bool g_comInit = false;
+static bool g_wdAutoRetried = false;  // build28.5：看门狗自动重试一次（强杀/残留进程锁住数据目录时能自愈）
+static int  g_wdTicks = 0;            // build28.5：看门狗计数。内核冷启动实测要 14 秒，20 秒硬判死会误伤
 static void StartBrowser();
+// 对外接口（browser.h 也声明）：一个 controller 只能是一种 profile 模式，切无痕要重建
+void BrowserSwitchIncognito(bool on, const wchar_t* url);
+bool BrowserControllerModeMatches(bool incognito);
 
 static void UpdateBounds() {
     if (!g_sh.ctl || !g_sh.host) return;
     RECT rc; GetClientRect(g_sh.host, &rc);
     if (rc.right <= 0 || rc.bottom <= 0) return;
+    // build28.6-hotfix2：宿主进程未声明 DPI 感知，客户区拿到的是被系统虚拟化（÷缩放）的尺寸；
+    // 而 WebView2 会按屏幕 DPI（125%）自己放大渲染。两者叠在一起＝内容按 1.25 渲染，
+    // 但视口只按虚拟尺寸裁剪 → 页面底部约 20% 永远看不到（fixed bottom:0 的悬浮层、
+    // 网页底部按钮、右下角提示卡全部落在屏幕外，实测卡片 rect top≈657 不可见）。
+    // 修法：线程临时切到 PerMonitorV2 查出真实 DPI，Bounds 换算成物理像素交给 WebView2，
+    // 再把 RasterizationScale 同步成同一倍率 —— 物理像素 ÷ 倍率 = 虚拟尺寸，和控件大小一致。
+    UINT dpi = 96;
+    typedef UINT(WINAPI* PFN_GetDpiForWindow)(HWND);
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        PFN_GetDpiForWindow fn = (PFN_GetDpiForWindow)GetProcAddress(u32, "GetDpiForWindow");
+        if (fn) dpi = fn(g_sh.host);
+    }
+    if (dpi == 0) dpi = 96;
+    double sc = (double)dpi / 96.0;
+    if (sc < 1.0) sc = 1.0;
+    // 实测（1920×1080 / 125%）：WebView2 渲染倍率是 1.25×1.25=1.5625，页面按 1551 CSS 宽布局
+    // 却画到 2423 物理宽 → 右侧/底部约 20% 永远在屏幕外（贴右下角的提示卡直接消失、网页右边缘看不全）。
+    // 按屏幕倍率把 Bounds 折回 DIP，让渲染面正好等于控件物理尺寸。
+    // build29.2：Bounds 不再除以缩放比。宿主进程是 PerMonitorV2（manifest 已声明），客户区 rc 就是物理像素，
+    // 而 WebView2 内核自己会按窗口 DPI 放大渲染 —— 再除一次 sc 等于双重缩小：1920 物理宽的窗口只建了
+    // 1536 宽的网页控件，右边/下边固定留一条宿主的白（用户看到“一大片空白/黑边”）。
+    // 实测（注入 position:fixed;inset:0 红块）：改前红块只铺到 1536×755、innerWidth=1230；改后应铺满 1920。
     RECT wb = { 0, 0, rc.right, rc.bottom };
     g_sh.ctl->put_Bounds(wb);
     ICoreWebView2Controller3* c3 = nullptr;
+    bool rasterOk = false;
     if (SUCCEEDED(g_sh.ctl->QueryInterface(IID_ICoreWebView2Controller3, (void**)&c3)) && c3) {
-        UINT dpi = 96;
-#ifdef GetDpiForWindow
-        dpi = GetDpiForWindow(g_sh.host);
-#endif
-        if (dpi == 0) dpi = 96;
-        c3->put_RasterizationScale((double)dpi / 96.0);
+        c3->put_RasterizationScale(sc);
         c3->Release();
+        rasterOk = true;
+    }
+    {
+        static int lastW = 0, lastH = 0;
+        if (rc.right != lastW || rc.bottom != lastH) {   // 尺寸真变了才打，便于复现最大化/恢复后的错位
+            lastW = rc.right; lastH = rc.bottom;
+            HWND hw = g_sh.host; RECT hr = { 0 };
+            if (hw) GetWindowRect(hw, &hr);
+            Blog("wv bounds %dx%d client %dx%d hostwin %dx%d dpi=%u scale=%.2f rasterOk=%d",
+                 wb.right, wb.bottom, rc.right, rc.bottom,
+                 hr.right - hr.left, hr.bottom - hr.top, dpi, sc, rasterOk ? 1 : 0);
+        }
     }
 }
 
@@ -1515,6 +1696,7 @@ static void NavToSearch(const std::wstring& raw);
 static void NavBuiltin(const std::wstring& html) {
     if (!g_sh.wv) return;
     g_sh.builtinNav = true;
+    g_sh.onBuiltin = true;      // 内置页身份保持到下一次真实导航为止
     g_curPageUrl.clear(); g_curPageTitle.clear();   // 内置页不算“当前网页”，不允许收藏
     g_sh.wv->NavigateToString(html.c_str());
 }
@@ -1537,6 +1719,10 @@ struct NavStartEv : Cb<ICoreWebView2NavigationStartingEventHandler> {
             std::wstring low = Lower(u);
             bool safe = StartsWith(low, L"http://") || StartsWith(low, L"https://") ||
                         StartsWith(low, L"about:") || StartsWith(low, L"data:text/html");
+            if (StartsWith(low, L"http://") || StartsWith(low, L"https://")) {
+                g_sh.onBuiltin = false;   // 真实网页：内置页身份到此结束
+                g_fillIdx = -1;           // 换站点了，之前那次「填充」询问作废（防跨站误填）
+            }
             if (!safe) {
                 Blog("nav blocked by scheme: %s", W2A(u).c_str());
                 args->put_Cancel(TRUE);
@@ -1564,8 +1750,8 @@ struct NavDoneEv : Cb<ICoreWebView2NavigationCompletedEventHandler> {
             g_sh.failStreak = 0;      // 真实页面成功才清空熔断计数
             g_sh.failFirstTick = 0;
             g_curPageUrl = g_sh.url; g_curPageTitle = g_sh.title;
-            // 历史记录：只记真实 http(s) 页面，同一地址连续访问不重复写；无痕模式不记
-            if (!g_cfg.incognito && g_sh.url.find(L"://") != std::wstring::npos) {
+            // 历史记录：只记真实 http(s) 页面，同一地址连续访问不重复写；无痕（全局或本标签）不记
+            if (!g_cfg.incognito && !g_tabIncognito && g_sh.url.find(L"://") != std::wstring::npos) {
                 std::wstring rec = g_sh.url + L"|" + g_sh.title + L"|" + std::to_wstring(NowMs());
                 if (g_cfg.hist.empty() || SplitW(g_cfg.hist.back(), L'|')[0] != g_sh.url) {
                     g_cfg.hist.push_back(rec);
@@ -1581,6 +1767,11 @@ struct NavDoneEv : Cb<ICoreWebView2NavigationCompletedEventHandler> {
         g_sh.builtinNav = false;
         COREWEBVIEW2_WEB_ERROR_STATUS st = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
         args->get_WebErrorStatus(&st);
+        // build28.6-hotfix2：st=9 是 OPERATION_CANCELED —— 上一次导航被我们自己打断（弹错误页、
+        // 点刷新、切标签都会产生）。以前这里照样当成“打不开”再弹一次错误页，
+        // 弹页又打断刚发起的请求，形成自激循环：实测 browser.log 一秒内刷出上万条
+        // “nav fail st=9”，CPU/磁盘一起被拖死。取消不是故障，直接忽略。
+        if (st == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) return S_OK;
         // 证书类错误：绝不让内核的微软原生错误页留在界面上，改由大橘全屏警告页接管
         if (st == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT ||
             st == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED ||
@@ -1615,6 +1806,12 @@ struct NavDoneEv : Cb<ICoreWebView2NavigationCompletedEventHandler> {
             Blog("nav fail(st=%d) with empty url, ignored", (int)st);
             return S_OK;
         }
+        {   // 同一地址错误页已经显示过就别反复重画（再叠一层保险，防止任何形态的自激）
+            static std::wstring lastErrUrl; static DWORD lastErrTick = 0;
+            DWORD tk = GetTickCount();
+            if (g_sh.url == lastErrUrl && tk - lastErrTick < 4000) return S_OK;
+            lastErrUrl = g_sh.url; lastErrTick = tk;
+        }
         Blog("nav fail st=%d url=%s", (int)st, W2A(g_sh.url).c_str());
         ShowErrorPage(g_sh.url, WhyText(st));
         // 熔断：15 秒窗口内连续失败 3 次即冻结自动导航。实测“打不开 → 自动回退 → 再失败 → 再试”
@@ -1637,6 +1834,7 @@ struct NavDoneEv : Cb<ICoreWebView2NavigationCompletedEventHandler> {
 
 struct TitleEv : Cb<ICoreWebView2DocumentTitleChangedEventHandler> {
     HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender, IUnknown*) override {
+        if (g_switching) return S_OK;   // 重建 controller 期间旧页面的标题事件不作数
         LPWSTR t = nullptr;
         if (SUCCEEDED(sender->get_DocumentTitle(&t)) && t) {
             g_sh.title = t;
@@ -1648,6 +1846,7 @@ struct TitleEv : Cb<ICoreWebView2DocumentTitleChangedEventHandler> {
 
 struct SrcEv : Cb<ICoreWebView2SourceChangedEventHandler> {
     HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender, ICoreWebView2SourceChangedEventArgs*) override {
+        if (g_switching) return S_OK;   // 重建 controller 期间旧页面会甩 about:blank
         LPWSTR u = nullptr;
         if (SUCCEEDED(sender->get_Source(&u)) && u) {
             std::wstring su = u;
@@ -1820,7 +2019,8 @@ static void BrowserViewShot(const std::wstring& nm);
 // 同一上下文无法区分来源）只允许下面这组低危消息。
 static bool HostMsgLowRisk(const std::wstring& m) {
     static const wchar_t* kOk[] = {
-        L"djhost:", L"pw:detect:", L"pw:saveok", L"pw:cancel", L"fill:yes", L"fill:no",
+        L"djhost:", L"pw:detect:", L"pw:filled:", L"pw:saveok", L"pw:cancel",
+        L"fill:yes", L"fill:no", L"fill:unlock",
         L"trans:collect:", L"ai:ask:", L"go:", L"nav:", L"search:"
     };
     for (size_t i = 0; i < sizeof(kOk) / sizeof(kOk[0]); ++i)
@@ -1834,7 +2034,7 @@ struct MsgEv : Cb<ICoreWebView2WebMessageReceivedEventHandler> {
         if (FAILED(args->TryGetWebMessageAsString(&s)) || !s) return S_OK;
         std::wstring m = s;
         CoTaskMemFree(s);
-        if (!g_sh.builtinNav && !HostMsgLowRisk(m)) {
+        if (!g_sh.onBuiltin && !HostMsgLowRisk(m)) {
             Blog("webmsg blocked (real page): %.90s", W2A(m).c_str());
             return S_OK;
         }
@@ -2119,35 +2319,65 @@ struct MsgEv : Cb<ICoreWebView2WebMessageReceivedEventHandler> {
             if (g_justAutofilled) { g_justAutofilled = false; }   // 刚自动填过，跳过紧接着的这次询问
             else {
                 std::wstring host = m.substr(7);
-                if (BrowserVaultUnlocked()) {
-                    int idx = FindVaultByHost(host);
-                    if (idx >= 0) {
-                        g_fillIdx = idx;
-                        if (g_meowFn) g_meowFn(g_meowCtx);   // 大橘：喵一声代替人声提示（内置喵叫，不播 TTS）
-                        Blog(g_meowFn ? "fill ask: meow played" : "fill ask: meow hook missing");
-                        std::wstring js = L"window.__djFillAsk && window.__djFillAsk(" +
-                            JsQuote(BrowserVaultSite(idx)) + L"," + JsQuote(BrowserVaultUser(idx)) + L");";
-                        if (g_sh.wv) g_sh.wv->ExecuteScript(js.c_str(), nullptr);
-                    }
+                // 安全：页面自报的 hostname 可以造假（伪造成 bank.com 就能把该站密码骗进来），
+                // 真实页面一律以宿主自己记下的当前页 URL 为准。
+                std::wstring realHost = g_curPageUrl.empty() ? L"" : SiteHost(g_curPageUrl);
+                if (!realHost.empty()) host = realHost;
+                BrowserVaultHasMaster();   // 冷启动时把磁盘上的条目读进内存，否则按钮点了找不到记录
+                int idx = FindVaultByHost(host);
+                // 同一个站点 2 分钟内只提醒一次，别每翻一页都弹；用户点过「不填」就整个会话不再问
+                if (idx >= 0 && host != g_fillAskNoHost &&
+                    (host != g_fillAskHost || GetTickCount() - g_fillAskTick > 120000)) {
+                    g_fillAskHost = host;
+                    g_fillAskTick = GetTickCount();
+                    g_fillIdx = idx;
+                    bool unlocked = BrowserVaultUnlocked();
+                    if (g_meowFn) g_meowFn(g_meowCtx);   // 大橘：喵一声代替人声提示（内置喵叫，不播 TTS）
+                    Blog(g_meowFn ? "fill ask: meow played" : "fill ask: meow hook missing");
+                    std::wstring js = L"window.__djFillAsk && window.__djFillAsk(" +
+                        JsQuote(BrowserVaultSite(idx)) + L"," + JsQuote(BrowserVaultUser(idx)) + L"," +
+                        (unlocked ? L"1" : L"0") + L");";
+                    if (g_sh.wv) g_sh.wv->ExecuteScript(js.c_str(), nullptr);
                 }
             }
+        } else if (StartsWith(m, L"pw:filled:")) {
+            std::wstring r = m.substr(10);
+            if (r == L"ok")                 PageToast(L"账号密码已填好，点页面上的登录就行");
+            else if (r == L"useronly")      PageToast(L"这页只有账号框，先填了账号；点下一步后密码在后面一页");
+            else if (r == L"fail:otp")      PageToast(L"这页是分格验证码，自动填不进去，请手动输入");
+            else                            PageToast(L"这页没找到登录框，可能还没加载出来或登录框在别的网页里");
         } else if (m == L"fill:yes") {
             if (g_fillIdx >= 0 && g_fillIdx < BrowserVaultCount() && BrowserVaultUnlocked()) {
                 g_fillUser = BrowserVaultUser(g_fillIdx);
                 g_fillPass = BrowserVaultPass(g_fillIdx);
+                Blog("fill:yes idx=%d site=%s", g_fillIdx, W2A(BrowserVaultSite(g_fillIdx)).c_str());
                 AutoFillIfPending();
+            } else if (!BrowserVaultUnlocked()) {
+                PageToast(L"保险箱还锁着，先解锁才能填");
+                BrowserShowPasswords();
             }
             g_fillIdx = -1;
+        } else if (m == L"fill:unlock") {     // 右侧轻提醒里点「去解锁」：去保险箱页解锁，回来再问要不要填
+            BrowserShowPasswords();
         } else if (m == L"fill:no") {
+            if (!g_curPageUrl.empty()) g_fillAskNoHost = SiteHost(g_curPageUrl);   // 这个站这次别再问了
             g_fillIdx = -1;
+            Blog("fill ask: user declined for %s", W2A(g_fillAskNoHost).c_str());
         } else if (m == L"pw:lock") {
             BrowserVaultLock();
             BrowserShowPasswords();
         } else if (StartsWith(m, L"pw:open:")) {
             int i = _wtoi(m.substr(8).c_str());
             if (i >= 0 && i < BrowserVaultCount()) {
+                if (!BrowserVaultUnlocked()) {   // 锁态拿不到密码：先去解锁，别假装填完再静默失败
+                    PageToast(L"先解锁保险箱，再点一次「打开并填充」");
+                    BrowserShowPasswords();
+                    return S_OK;
+                }
                 g_fillUser = BrowserVaultUser(i);
                 g_fillPass = BrowserVaultPass(i);
+                Blog("pw open+fill idx=%d site=%s passLen=%d", i,
+                     W2A(BrowserVaultSite(i)).c_str(), (int)g_fillPass.size());
                 NavToUrl(BrowserVaultSite(i));
             }
         } else if (StartsWith(m, L"fav:add:")) {
@@ -2375,6 +2605,7 @@ struct CtlHandler : Cb<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler
         g_sh.wv = wv;
         g_sh.ready = true;
         g_sh.failed = false;
+        g_ctlIncognito = g_ctlWantIncognito;   // 记录这次真正建出来的模式（InPrivate / 普通）
         if (g_zoom != 1.0) c->put_ZoomFactor(g_zoom);   // 恢复上次的缩放比例
 
         ICoreWebView2Settings* set = nullptr;
@@ -2421,6 +2652,7 @@ struct CtlHandler : Cb<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler
             Blog("cert err hook unavailable (kernel too old)");
         }
 
+        g_switching = false;   // 事件挂完，后面的导航/标题事件照常记录
         Blog("ctl ready, navigate to %s", W2A(g_sh.lastInput).c_str());
         // 截图相册用虚拟主机直读本地 PNG（file:// 子资源会被 Chromium 拦掉）
         {
@@ -2438,6 +2670,11 @@ struct CtlHandler : Cb<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler
             else NavToUrl(g_sh.lastInput);
         } else if (g_sh.lastInput.empty()) GoHome();
         else NavToUrl(g_sh.lastInput);
+        // 创建期间外壳又切了标签（模式变了）：建完再换一次，保证 controller 模式与当前标签一致
+        if (g_ctlIncognito != g_tabIncognito) {
+            Blog("ctl mode mismatch rebuild want=%d", (int)g_tabIncognito);
+            BrowserSwitchIncognito(g_tabIncognito, g_sh.lastInput.empty() ? nullptr : g_sh.lastInput.c_str());
+        }
         return S_OK;
     }
 };
@@ -2556,11 +2793,35 @@ static void EnsureEnvironment() {
 
 static void StartBrowser() {
     if (!g_sh.env || !g_sh.host || g_sh.ctl || g_sh.ctlPending) return;
+    g_switching = false;   // 走到这里旧 controller 已销毁，事件屏蔽到此为止（防止失败重试时标志卡死）
     g_sh.ctlPending = true;
     auto* h = new CtlHandler();
-    HRESULT hr = g_sh.env->CreateCoreWebView2Controller(g_sh.host, h);
+    g_ctlWantIncognito = g_tabIncognito;      // 本次要建哪种模式（外壳已按当前标签设好标志）
+    bool want = g_ctlWantIncognito;
+    HRESULT hr = E_FAIL;
+    // 真无痕：用 InPrivate controller（独立 Cookie / 缓存 / localStorage，且不落盘）。
+    // 依赖 SDK 的 ICoreWebView2Environment10 + ICoreWebView2ControllerOptions；内核太旧拿不到就退回普通模式。
+    ICoreWebView2Environment10* e10 = nullptr;
+    if (SUCCEEDED(g_sh.env->QueryInterface(IID_ICoreWebView2Environment10, (void**)&e10)) && e10) {
+        ICoreWebView2ControllerOptions* opt = nullptr;
+        if (SUCCEEDED(e10->CreateCoreWebView2ControllerOptions(&opt)) && opt) {
+            opt->put_IsInPrivateModeEnabled(want ? TRUE : FALSE);
+            hr = e10->CreateCoreWebView2ControllerWithOptions(g_sh.host, opt, h);
+            opt->Release();
+        }
+        e10->Release();
+        Blog("createCtl options inprivate=%d hr=0x%08lX", (int)want, (unsigned long)hr);
+        if (SUCCEEDED(hr)) g_inPrivateUnsupported = false;
+    } else {
+        g_inPrivateUnsupported = true;
+        Blog("inprivate unsupported, fallback to normal profile");
+    }
+    if (FAILED(hr)) {
+        g_ctlWantIncognito = false;   // 退回普通 controller：无痕只剩行为层（不写历史、不显最近访问）
+        hr = g_sh.env->CreateCoreWebView2Controller(g_sh.host, h);
+        Blog("createCtl legacy hr=0x%08lX", (unsigned long)hr);
+    }
     h->Release();
-    Blog("createCtl hr=0x%08lX", (unsigned long)hr);
     if (FAILED(hr)) {
         g_sh.ctlPending = false;
         g_sh.failed = true;
@@ -3010,15 +3271,41 @@ static LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 InvalidateRect(h, nullptr, TRUE);
                 EnsureEnvironment();
                 if (g_sh.env) StartBrowser();
-                if (!g_sh.timer) g_sh.timer = SetTimer(h, 1, 20000, nullptr);
+                if (!g_sh.timer) g_sh.timer = SetTimer(h, 1, 10000, nullptr);
             }
             return 0;
         case WM_TIMER:
+            if (w == 2) {          // 无痕 / 普通 controller 重建：旧 controller 关闭后再延时建新的
+                if (g_sh.timerInco) { KillTimer(h, 2); g_sh.timerInco = 0; }
+                if (g_sh.env && !g_sh.ctl && !g_sh.ctlPending) StartBrowser();
+                return 0;
+            }
             if (w == 1 && !g_sh.ready) {
                 // 环境已建 / 控制器创建中 = 内核在推进，继续等，绝不中途翻失败弹提示。
                 // 只有环境和控制器都没起来，才由看门狗兜底标 failed。
                 if (g_sh.env || g_sh.ctlPending) return 0;
-                if (!g_sh.failed) Blog("watchdog: still not ready");
+                // build28.5：内核冷启动实测 14.7 秒（含 100MB+ 固定运行时加载），原来 20 秒硬判死
+                // 在慢机器/首启动时会把正常启动误判成「内核没起来」。改为分档：30 秒才自动重建，
+                // 60 秒还没环境才真报失败；真实失败（缺 loader / 缺入口 / CreateEnv 回调报错）
+                // 由 EnsureEnvironment 和 EnvHandler 直接标 failed，不依赖这个计时器。
+                g_wdTicks++;
+                if (g_wdTicks < 3) { Blog("watchdog: tick %d, still starting", g_wdTicks); InvalidateRect(h, nullptr, TRUE); return 0; }
+                // 30 秒还是空环境：先自动重试一次（强杀或残留 msedgewebview2 占着数据目录时能自愈）
+                if (!g_wdAutoRetried) {
+                    g_wdAutoRetried = true;
+                    g_wdTicks = 0;
+                    Blog("watchdog: not ready after 30s, auto retry once");
+                    if (g_sh.wv) { g_sh.wv->Release(); g_sh.wv = nullptr; }
+                    if (g_sh.ctl) { g_sh.ctl->Close(); g_sh.ctl->Release(); g_sh.ctl = nullptr; }
+                    g_sh.ctlPending = false;
+                    g_sh.failed = false;
+                    g_sh.err.clear();
+                    EnsureEnvironment();
+                    if (g_sh.env) StartBrowser();
+                    InvalidateRect(h, nullptr, TRUE);
+                    return 0;
+                }
+                if (!g_sh.failed) Blog("watchdog: still not ready after retry");
                 g_sh.failed = true;
                 InvalidateRect(h, nullptr, TRUE);
             }
@@ -3046,6 +3333,47 @@ static void RegisterHostClass() {
 }
 
 // ---------------------------------------------------------------- 对外接口
+
+// 当前 controller 是否已经是目标模式。内核还没起来时返回 true——那种情况下
+// StartBrowser 会按 g_tabIncognito 直接建对应的 controller，不需要额外重建。
+bool BrowserControllerModeMatches(bool incognito) {
+    if (!g_sh.ready || !g_sh.ctl) return true;
+    return g_ctlIncognito == incognito;
+}
+
+// 切换无痕模式 = 换 controller。WebView2 一个 controller 绑定一种 profile 模式
+// （InPrivate 与普通互斥），运行中不能改，所以只能：旧 controller Close → 延时 800ms
+// 再在同一父窗口上重建（旧 controller 没真正销毁时新 controller 会创建失败）。
+// 重建后由 CtlHandler 按 g_sh.lastInput 恢复页面（空地址=起始页）。
+void BrowserSwitchIncognito(bool on, const wchar_t* url) {
+    BrowserSetTabIncognito(on);              // 先落标志，StartBrowser 读它
+    if (!g_sh.host || !IsWindow(g_sh.host)) return;
+    if (!g_sh.ready || !g_sh.ctl) return;    // 内核未就绪：下次 StartBrowser 自会按新标志建
+    if (g_ctlIncognito == on) return;        // 模式已经对，什么都不用做
+    Blog("switch incognito=%d (rebuild controller)", (int)on);
+    g_switching = true;                      // 旧 controller 关闭前会甩 about:blank，屏蔽掉
+    g_sh.lastInput = url ? url : L"";
+    g_sh.lastNavUrl.clear();
+    g_sh.builtinNav = false;
+    g_sh.onBuiltin = false;
+    g_curPageUrl.clear(); g_curPageTitle.clear();
+    g_fillIdx = -1; g_fillUser.clear(); g_fillPass.clear();
+    g_justAutofilled = false;
+    if (g_sh.wv) { g_sh.wv->Release(); g_sh.wv = nullptr; }
+    if (g_sh.ctl) {
+        g_sh.ctl->put_IsVisible(FALSE);
+        g_sh.ctl->Close();
+        g_sh.ctl->Release();
+        g_sh.ctl = nullptr;
+    }
+    g_sh.ready = false;
+    g_sh.failed = false;
+    g_sh.ctlPending = false;
+    InvalidateRect(g_sh.host, nullptr, TRUE);
+    if (g_sh.timerInco) KillTimer(g_sh.host, 2);
+    g_sh.timerInco = SetTimer(g_sh.host, 2, 800, nullptr);
+}
+
 HWND CreateBrowserSheet(HWND parent, RECT contentRect) {
     if (!parent || !IsWindow(parent)) return nullptr;
     if (g_sh.host && IsWindow(g_sh.host)) DestroyBrowserSheet();
@@ -3071,9 +3399,11 @@ HWND CreateBrowserSheet(HWND parent, RECT contentRect) {
     g_sh.needRuntime = false;      // 每次重开面板重新探测，不继承上次的缺运行时报错
     g_sh.err.clear();
     g_dlPageOpened = false;
+    g_wdAutoRetried = false;       // build28.5：每次重开面板都允许一次自动重试
+    g_wdTicks = 0;
     g_sh.ctlPending = false;
     g_sh.title = L"大橘浏览器";
-    g_sh.timer = SetTimer(host, 1, 20000, nullptr);   // 20 秒看门狗，绝不无限白屏
+    g_sh.timer = SetTimer(host, 1, 10000, nullptr);   // 10 秒一拍看门狗：30 秒才自动重建，60 秒才报失败
 
     EnsureEnvironment();
     if (g_sh.env) StartBrowser();
@@ -3083,6 +3413,7 @@ HWND CreateBrowserSheet(HWND parent, RECT contentRect) {
 
 void DestroyBrowserSheet() {
     if (g_sh.timer && g_sh.host) { KillTimer(g_sh.host, 1); g_sh.timer = 0; }
+    if (g_sh.timerInco && g_sh.host) { KillTimer(g_sh.host, 2); g_sh.timerInco = 0; }
     if (g_sh.wv) {
         g_sh.wv->Release();
         g_sh.wv = nullptr;
@@ -4148,28 +4479,22 @@ void BrowserShowPasswords() {
             L"function scan(){document.querySelectorAll('input[type=password]').forEach(guard);}"
             L"scan();try{new MutationObserver(scan).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}"
             L"})();</script>";
-    if (g_sh.wv) g_sh.wv->NavigateToString(html.c_str());
+    NavBuiltin(html);   // 走统一入口：标记内置页身份，消息门禁才认得 pw:* / ai:* 是自家页面发的
     Blog("pw page gen %lu ms entries=%d unlocked=%d", (unsigned long)(GetTickCount() - t0),
          (int)g_vault.size(), (int)g_vaultUnlocked);
 }
 
 static void AutoFillIfPending() {
     if (g_fillPass.empty() || !g_sh.wv) return;
-    std::wstring js =
-        L"(function(u,p){try{var list=document.querySelectorAll('input[type=password]');"
-        L"if(!list.length)return;var pw=list[0];"
-        L"var prev=null,n=pw;for(var i=0;i<6&&n;i++){n=n.previousElementSibling;"
-        L"if(n&&(n.tagName==='INPUT'||n.tagName==='TEXTAREA')){var t=(n.type||'').toLowerCase();"
-        L"if(t==='text'||t==='email'||t===''){prev=n;break;}}}"
-        L"if(prev&&u){prev.value=u;prev.dispatchEvent(new Event('input',{bubbles:true}));"
-        L"prev.dispatchEvent(new Event('change',{bubbles:true}));}"
-        L"pw.value=p;pw.dispatchEvent(new Event('input',{bubbles:true}));pw.dispatchEvent(new Event('change',{bubbles:true}));"
-        L"}catch(e){}})(" +
+    // 注入填充引擎（幂等定义），再带着账号密码调一次。真正的定位/重试都在页面里做，
+    // 因为登录框常见于「点击登录后才渲染」「同源 iframe 内嵌」「框架受控组件」这几种情况。
+    g_sh.wv->ExecuteScript(kAutoFillJs, nullptr);
+    std::wstring js = L"window.__djAutoFill && window.__djAutoFill(" +
         JsQuote(g_fillUser) + L"," + JsQuote(g_fillPass) + L");";
     g_sh.wv->ExecuteScript(js.c_str(), nullptr);
     g_fillUser.clear(); g_fillPass.clear();
     g_justAutofilled = true;   // 紧接着的 djhost 上报是本次填充自身，跳过询问
-    PageToast(L"已尝试自动填充账号密码");
+    PageToast(L"正在找页面上的登录框，找到就填上");
 }
 
 // 供大橘菜单的 AI 面板调用：把选中的那份接口盖上去，实现「同一套配置」
@@ -4319,7 +4644,7 @@ void BrowserAiSettings() {
     html += L"<div style='margin-top:6px;color:#a08a75;font-size:12px'>浏览器里的「AI 助手」用的就是这里选中的那份，和大橘菜单的 AI 是同一套接口配置。</div></div>";
     html += L"<script>function save(i){var v=function(id){var e=document.getElementById(id);return e?e.value:'';};"
             L"chrome.webview.postMessage('ai:cfg:'+i+':'+v('n'+i)+'|'+v('u'+i)+'|'+v('k'+i)+'|'+v('m'+i));}</script>";
-    if (g_sh.wv) g_sh.wv->NavigateToString(html.c_str());
+    NavBuiltin(html);   // 同上：AI 接口配置页也是内置页，ai:cfg / ai:add / ai:del 必须能进宿主
 }
 
 bool BrowserIncognitoOn() { return g_cfg.incognito; }
@@ -4343,6 +4668,13 @@ void BrowserSetIncognito(bool on) {
 
 void BrowserSetTabHost(BrTabRowsFn rows, BrTabActFn act, void* ctx) {
     g_tabRowsFn = rows; g_tabActFn = act; g_tabCtx = ctx;
+}
+
+// 每标签无痕（外壳切标签时调用）。无痕标签：起始页不带“最近访问”，本标签浏览不写历史。
+void BrowserSetTabIncognito(bool on) {
+    if (g_tabIncognito == on) return;
+    g_tabIncognito = on;
+    Blog("tab incognito=%d", (int)on);
 }
 
 void BrowserSetNewTabHook(BrNewTabFn fn, void* ctx) {
@@ -4884,6 +5216,25 @@ void BrowserNavSelfTest(const wchar_t* url) {
     if (!g_sh.wv || !url || !*url) return;
     Blog("selftest nav %s", W2A(url).c_str());
     NavToUrl(url);
+}
+
+// 自检用：执行 %LOCALAPPDATA%\DajuPet\selftest_js.txt 里的 JS（等价于用户在页面里输入+点击）
+// 只给进程内自检通道 WM_APP+133 用，用来端到端验证内置页的消息通道是否放行。
+void BrowserExecSelftestJs() {
+    if (!g_sh.wv) return;
+    wchar_t* la = _wgetenv(L"LOCALAPPDATA");
+    std::wstring p = std::wstring(la ? la : L"C:\\") + L"\\DajuPet\\selftest_js.txt";
+    HANDLE f = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) { Blog("selftest js: file missing"); return; }
+    std::string raw; { char buf[4096]; DWORD rd = 0; while (ReadFile(f, buf, sizeof(buf) - 1, &rd, nullptr) && rd) raw.append(buf, rd); }
+    CloseHandle(f);
+    std::wstring js; js.resize(raw.size() + 2);
+    int n = MultiByteToWideChar(CP_UTF8, 0, raw.c_str(), (int)raw.size(), js.data(), (int)js.size());
+    if (n <= 0) { Blog("selftest js: decode fail"); return; }
+    js.resize(n);
+    g_sh.wv->ExecuteScript(js.c_str(), nullptr);
+    Blog("selftest js executed len=%d", (int)js.size());
 }
 
 void BrowserCheckCertCurrent() {
