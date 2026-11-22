@@ -85,6 +85,8 @@ enum class Behavior { FREE_RANDOM, TASKBAR_ONLY };
 static Bitmap* g_idle0 = NULL;
 static Bitmap* g_idle1 = NULL;
 static Bitmap* g_happy = NULL;
+static Bitmap* g_pet0  = NULL;                   // build29.3：抚摸眯眼享受帧
+static Bitmap* g_pet1  = NULL;                   // build29.3：呼噜埋头帧
 static Bitmap* g_walk[4] = {NULL,NULL,NULL,NULL};
 static Bitmap* g_squat[3] = {NULL,NULL,NULL};    // 坐下动画中间帧
 static Bitmap* g_brIcon = NULL;                  // build28.5：浏览器标签条左侧的独立图标（猫头 + 地球）
@@ -129,6 +131,21 @@ static bool     g_dragging   = false;
 static bool     g_dragMoved  = false;
 static POINT    g_dragPt;
 static double   g_winAtDown[2];
+// ---------- 3.2 抚摸反应（build29.3）----------
+// 抚摸 = 鼠标在猫身上"滑动"（累计真实位移），和左键拖拽完全分开：
+// 拖拽走 g_dragging 分支，这里只在 !g_dragging 时统计，互相不干扰。
+static int       g_petRegion     = -1;      // 当前抚摸区域：0=头 1=背 2=尾/臀
+static ULONGLONG g_petUntil      = 0;       // 单次反应结束时刻（ms）
+static ULONGLONG g_petJitUntil   = 0;       // 尾巴区域的甩动结束时刻（ms）
+static ULONGLONG g_petLastStroke = 0;       // 上一次抚摸时刻（算连摸间隔）
+static int       g_petCount      = 0;       // 连续抚摸次数（3 次进呼噜）
+static double    g_petStrokeAcc  = 0;       // 本次抚摸已累计的位移（px）
+static POINT     g_petLastScr    = {-99999, -99999};   // 上一帧的屏幕鼠标坐标
+static bool      g_purrOn        = false;   // 呼噜态
+static ULONGLONG g_purrUntil     = 0;       // 呼噜态结束时刻
+static ULONGLONG g_purrLastPlay  = 0;       // 上次呼噜循环播放时刻
+static BYTE*     g_purr          = NULL;    // 呼噜音效（WAV）
+static DWORD     g_purrSize      = 0;
 static bool     g_touchDown  = false;   // 触摸长按检测：触点按下
 static POINT    g_touchPt;              // 触摸起点（移动超阈值取消长按）
 static bool     g_autoMeow   = true;    // 自动猫叫开关（行走时随机喵叫）
@@ -675,6 +692,8 @@ static bool LoadAllAssets() {
     g_squat[0]= LoadPngResource(IDR_SQUAT0);
     g_squat[1]= LoadPngResource(IDR_SQUAT1);
     g_squat[2]= LoadPngResource(IDR_SQUAT2);
+    g_pet0   = LoadPngResource(IDR_PET0);      // build29.3：抚摸反应帧，缺失也不阻塞启动
+    g_pet1   = LoadPngResource(IDR_PET1);
     return g_idle0 && g_idle1 && g_happy
         && g_walk[0] && g_walk[1] && g_walk[2] && g_walk[3]
         && g_squat[0] && g_squat[1] && g_squat[2];
@@ -691,6 +710,30 @@ static bool LoadMeow() {
     memcpy(g_meow, data, size);
     g_meowSize = size;
     return true;
+}
+
+// build29.3：呼噜音效（3.2 抚摸反应用）。和喵叫一样走内存播放，不改音量副本——
+// 呼噜音量本身在合成时已经压得比较轻，再缩放会直接听不见。
+static bool LoadPurr() {
+    HRSRC hr = FindResource(NULL, MAKEINTRESOURCE(IDR_PURR), RT_RCDATA);
+    if (!hr) return false;
+    HGLOBAL hg = LoadResource(NULL, hr);
+    if (!hg) return false;
+    void* data = LockResource(hg);
+    DWORD size = SizeofResource(NULL, hr);
+    if (!data || !size) return false;
+    g_purr = new BYTE[size];
+    memcpy(g_purr, data, size);
+    g_purrSize = size;
+    return true;
+}
+
+static void PlayPurr() {
+    TracePhase(PH_SOUND);
+    if (g_silent) return;                       // 只受全局静音约束（抚摸是用户主动交互，不受自动猫叫/免打扰门控）
+    if (!g_purr || !g_purrSize) return;
+    PlaySoundW((LPCWSTR)g_purr, NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+    g_purrLastPlay = GetTickCount64();
 }
 
 // build19：按 g_meowVol 生成"调过音量"的 WAV 副本。
@@ -4065,6 +4108,73 @@ static Bitmap* SitFrame(int a) {
     return (g_blink > 0) ? g_idle1 : g_idle0;
 }
 
+// ============================================================
+//  3.2 抚摸反应（build29.3）
+//  判定：鼠标在猫身上滑动累计位移 ≥ PET_STROKE_PX 记一次抚摸；连续 3 次（间隔 ≤ PET_COMBO_MS）进呼噜态。
+//  区域按窗口内相对坐标分三段：头 / 背 / 尾（猫身占窗口 0.29~0.71 × 0.38~0.95）。
+//  原则：只做"短暂覆盖 + 暂停移动"，不写 g_mode、不动好感度，右键坐下/投喂等既有状态机保持原样。
+// ============================================================
+static const int PET_STROKE_PX = 55;       // 一次抚摸所需累计位移（约等于一趟来回划）
+static const int PET_COMBO_MS  = 3000;     // 两次抚摸间隔超过 3 秒就重新计数
+static const int PET_HOLD_MS   = 1300;     // 单次反应的表现时长
+static const int PURR_HOLD_MS  = 10000;    // 呼噜态时长（10 秒后回待机）
+
+// 鼠标落在哪个抚摸段（客户区坐标）；-1 = 不在猫身上
+static int PetRegionAt(int cx, int cy) {
+    int sz = (int)g_animSize;
+    if (sz <= 0) return -1;
+    double fx = (double)cx / sz, fy = (double)cy / sz;
+    if (fx < 0.30 || fx > 0.72) return -1;
+    if (fy < 0.36) return -1;
+    if (fy <= 0.60) return 0;      // 头
+    if (fy <= 0.78) return 1;      // 背
+    if (fy <= 0.96) return 2;      // 尾 / 臀
+    return -1;
+}
+
+static bool PetHoldActive() { return g_purrOn || g_petUntil > GetTickCount64(); }
+
+static void EnterPurr() {
+    ULONGLONG now = GetTickCount64();
+    g_purrOn = true; g_purrUntil = now + PURR_HOLD_MS; g_purrLastPlay = 0;
+    g_petUntil = 0; g_petJitUntil = 0; g_petCount = 0;
+    PlayPurr();
+    ShowBubble(L"呼噜呼噜呼噜……", 260);
+    LogEvent(L"抚摸：连摸三次进入呼噜态（10 秒后回待机）");
+    BootMark(L"pet_purr_on");
+}
+
+static void PetStroke(int r) {
+    ULONGLONG now = GetTickCount64();
+    if (g_purrOn) { g_purrUntil = now + PURR_HOLD_MS; return; }   // 呼噜中继续摸只续时，不重复表现
+    if (g_petLastStroke && now - g_petLastStroke > (ULONGLONG)PET_COMBO_MS) g_petCount = 0;
+    g_petLastStroke = now;
+    if (++g_petCount >= 3) { EnterPurr(); if (g_hwnd) Redraw(g_hwnd); return; }
+    g_petRegion = r;
+    g_petUntil = now + PET_HOLD_MS;
+    g_petJitUntil = (r == 2) ? now + PET_HOLD_MS : 0;   // 尾巴段额外左右甩两下
+    if (r == 1) PlayPurr(); else PlayMeow();            // 背=呼噜，头/尾=喵（都不加好感度）
+    ShowBubble(r == 0 ? L"摸摸头，舒服～" : r == 1 ? L"顺着背摸，呼噜…" : L"尾巴别揪啦喵！", 90);
+    if (g_hwnd) Redraw(g_hwnd);
+}
+
+// WM_MOUSEMOVE 调用：只用"屏幕鼠标真实位移"累计，避免猫自己走动时窗口从鼠标底下滑过去被误判成抚摸
+static void PetTrackMouse(int cx, int cy) {
+    int r = PetRegionAt(cx, cy);
+    if (r < 0) { g_petLastScr.x = -99999; g_petStrokeAcc = 0; return; }
+    POINT sp; if (!GetCursorPos(&sp)) return;
+    double dsx = sp.x - g_petLastScr.x, dsy = sp.y - g_petLastScr.y;
+    bool first = (g_petLastScr.x == -99999);
+    g_petLastScr = sp;
+    if (first) { g_petStrokeAcc = 0; return; }
+    double ds = sqrt(dsx * dsx + dsy * dsy);
+    if (ds <= 0.5 || ds > 45) return;       // 没动 / 一帧跳太远（瞬移或窗口重布局）都不算
+    if (g_purrOn) { g_purrUntil = GetTickCount64() + PURR_HOLD_MS; return; }
+    g_petStrokeAcc += ds;
+    if (g_petStrokeAcc >= (double)PET_STROKE_PX) { g_petStrokeAcc = 0; PetStroke(r); }
+}
+
+
 // ---------- 气泡 ----------
 static void AddRoundedRect(GraphicsPath& p, float x, float y, float w, float h, float r) {
     float d = r * 2.0f;
@@ -4350,6 +4460,17 @@ static void Redraw(HWND hwnd) {    TracePhase(PH_REDRAW);
             if (g_sitAnim < 4) mirror = (g_dir < 0);
         } else { src = g_happy; }
 
+        // build29.3（3.2）：抚摸反应 / 呼噜态只覆盖画面，不动 g_mode
+        ULONGLONG petNow = GetTickCount64();
+        int jx = 0;
+        if (g_purrOn && g_pet1) { src = g_pet1; mirror = false; }
+        else if (g_petUntil > petNow) {
+            if (g_petRegion == 0 && g_pet0)      { src = g_pet0;  mirror = false; }
+            else if (g_petRegion == 1 && g_pet1) { src = g_pet1;  mirror = false; }
+            else if (g_petRegion == 2 && g_happy){ src = g_happy; mirror = false; }   // 尾巴：扭头帧 + 左右甩
+        }
+        if (g_petJitUntil > petNow) jx = (int)(3.0 * sin((double)(g_petJitUntil - petNow) * 0.06));
+
         // 关键性能点：源帧 512×512，实际只显示 ~200px。缩放结果由 ScaledFrame 缓存，
         // 每帧只剩一次 1:1 位图拷贝；只有投喂（要气泡 + 轻微起伏）才走实时缩放那条路。
         int bob = 0;
@@ -4363,7 +4484,7 @@ static void Redraw(HWND hwnd) {    TracePhase(PH_REDRAW);
             g.DrawImage(src, dest, 0, 0, (float)src->GetWidth(), (float)src->GetHeight(), UnitPixel);
         } else {
             Bitmap* sc = ScaledFrame(src, size, mirror);                // 镜像与缩放都在缓存里，绘制按 1:1 走
-            Rect dst(0, bob, size, size);
+            Rect dst(jx, bob, size, size);
             g.DrawImage(sc, dst, 0, 0, size, size, UnitPixel);
         }
         if (g_mode == Mode::HAPPY || g_bubbleT > 0) DrawBubble(g, size);   // build18：普通提醒气泡也不再被心情态挡掉
@@ -4516,9 +4637,24 @@ static void OnTick(HWND hwnd) {
         Redraw(hwnd);
         return;
     }
-    TickRandom(hwnd);
+    // build29.3（3.2）：呼噜态计时与循环播放；抚摸/呼噜期间冻结走动与待机计时，
+    // 但后面的资源采样、任务栏吸附、工作区钳制照常跑（只停"编排"，不停"看护"）。
+    ULONGLONG petNow2 = GetTickCount64();
+    if (g_purrOn) {
+        if (petNow2 >= g_purrUntil) {
+            g_purrOn = false; g_petCount = 0;
+            ShowBubble(L"呼噜完啦，想再摸就再来喵", 140);
+            LogEvent(L"抚摸：呼噜态结束，回到待机");
+            BootMark(L"pet_purr_off");
+        } else if (petNow2 - g_purrLastPlay > 2400) {
+            PlayPurr();                                   // 2.4 秒一段循环，铺满整个呼噜态
+        }
+    }
+    bool petHold = PetHoldActive();
 
-    if (g_mode == Mode::WALK && !g_dragging) {
+    if (!petHold) TickRandom(hwnd);
+
+    if (g_mode == Mode::WALK && !g_dragging && !petHold) {
         if (++g_frameT >= 3) { g_frameT = 0; g_frame = (g_frame + 1) % 4; }
         g_x += g_dir * g_speed;
         if (g_behavior == Behavior::FREE_RANDOM) {
@@ -4542,7 +4678,7 @@ static void OnTick(HWND hwnd) {
                 g_autoMeowT = base + (rand() % 640);
             }
         }
-    } else if (g_mode == Mode::IDLE) {
+    } else if (g_mode == Mode::IDLE && !petHold) {
         if (g_sitAnim < 4) {
             if (++g_sitTick >= 4) { g_sitTick = 0; g_sitAnim++; }
         } else {
@@ -11697,6 +11833,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_MOUSEMOVE:
+            // build29.3（3.2）：没按住时把滑动统计成抚摸；按住就是拖拽，两者互斥
+            if (!g_dragging && g_mode != Mode::HAPPY) PetTrackMouse(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
             if (g_dragging) {
                 POINT s; s.x = GET_X_LPARAM(lp); s.y = GET_Y_LPARAM(lp);
                 ClientToScreen(hwnd, &s);
@@ -12372,6 +12510,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     if (GdiplusStartup(&g_gdiplusToken, &gsi, NULL) != Ok) return 1;
     if (!LoadAllAssets()) { MessageBoxW(NULL, L"素材加载失败，请重新安装。", L"大橘", MB_OK|MB_ICONERROR); GdiplusShutdown(g_gdiplusToken); return 1; }
     LoadMeow();
+    LoadPurr();           // build29.3：抚摸反应呼噜音效
     LoadPomoCfg();        // build25：先读番茄钟配置（档位/累计），LoadTomatoState 要靠档位反推起点
     LoadSummaryStat();    // build25：今日小结的喝水/久坐次数（跨天自动清零）
     LoadTomatoState();   // 恢复上次未结束的番茄钟

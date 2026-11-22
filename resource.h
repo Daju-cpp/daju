@@ -23,6 +23,11 @@
 #define IDR_SQUAT1   111
 #define IDR_SQUAT2   112
 
+// build29.3：抚摸反应新增帧 + 呼噜音效
+#define IDR_PET0     113
+#define IDR_PET1     114
+#define IDR_PURR     115
+
 // 菜单
 #define IDM_TOGGLE_WALK   200
 #define IDM_SMALL         201
