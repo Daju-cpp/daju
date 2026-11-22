@@ -3818,12 +3818,16 @@ static bool CopyClipImage(const std::wstring& file, bool* hasAlpha = NULL) {
             bool ok1 = SetClipboardData(CF_DIB, hdib) != NULL;
             if (ok1) hdib = NULL;
             if (h5 && SetClipboardData(CF_DIBV5, h5)) h5 = NULL;
+            DWORD e1 = ok1 ? 0 : GetLastError();
             CloseClipboard();
             okSet = ok1;
+            LogEvent(L"clip:img copy " + file + L" " + std::to_wstring(w) + L"x" + std::to_wstring(h) +
+                     (alpha ? L" alpha" : L" opaque") + (ok1 ? L" ok" : L" fail err=" + std::to_wstring(e1)));
             break;
         }
         Sleep(20);
     }
+    if (!okSet) LogEvent(L"clip:img copy open clipboard failed");
     if (hdib) GlobalFree(hdib);
     if (h5) GlobalFree(h5);
     if (hasAlpha) *hasAlpha = alpha;
