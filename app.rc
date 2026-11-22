@@ -19,6 +19,7 @@ IDR_SQUAT1   RCDATA "..\\assets\\squat_1.png"
 IDR_SQUAT2   RCDATA "..\\assets\\squat_2.png"
 IDR_PET0     RCDATA "..\\assets\\pet_0.png"
 IDR_PET1     RCDATA "..\\assets\\pet_1.png"
+IDR_PET2     RCDATA "..\\assets\\pet_2.png"
 IDR_PURR     RCDATA "..\\assets\\purr.wav"
 
 // 2026-11-13：内嵌大橘浏览器的内核加载器 WebView2Loader.dll（194 KB）。

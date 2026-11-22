@@ -87,6 +87,7 @@ static Bitmap* g_idle1 = NULL;
 static Bitmap* g_happy = NULL;
 static Bitmap* g_pet0  = NULL;                   // build29.3：抚摸眯眼享受帧
 static Bitmap* g_pet1  = NULL;                   // build29.3：呼噜埋头帧
+static Bitmap* g_pet2  = NULL;                   // build29.3：拖拽悬挂帧
 static Bitmap* g_walk[4] = {NULL,NULL,NULL,NULL};
 static Bitmap* g_squat[3] = {NULL,NULL,NULL};    // 坐下动画中间帧
 static Bitmap* g_brIcon = NULL;                  // build28.5：浏览器标签条左侧的独立图标（猫头 + 地球）
@@ -146,6 +147,29 @@ static ULONGLONG g_purrUntil     = 0;       // 呼噜态结束时刻
 static ULONGLONG g_purrLastPlay  = 0;       // 上次呼噜循环播放时刻
 static BYTE*     g_purr          = NULL;    // 呼噜音效（WAV）
 static DWORD     g_purrSize      = 0;
+// ---------- 3.3 拖拽物理感（build29.3）----------
+// 阈值与惯性参数集中在这里，调手感只改这一块：
+static const double DRAG_VX_MAX   = 1300.0;   // 甩出时水平初速度上限 px/s
+static const double DRAG_VY_MAX   = 700.0;    // 甩出时垂直初速度上限 px/s
+static const double PHYS_GRAVITY  = 780.0;    // 重力加速度 px/s²
+static const double PHYS_AIR_DRAG = 0.985;    // 每帧（30ms）空气阻尼
+static const double PHYS_WALL_BNC = 0.18;     // 撞左右墙反弹系数
+static const double PHYS_FLOOR_K  = 0.90;     // 落地后每帧摩擦
+static const double PHYS_FLOOR_STOP = 90.0;   // 水平速度低于此值就停住 px/s
+static const int    PHYS_HANG_EDGE = 40;      // 松手位置距屏幕左右边缘 ≤40px 进入挂边
+static const int    SQUASH_FRAMES  = 12;      // 落地压扁回弹帧数（30ms/帧 ≈ 0.36 秒）
+
+static bool      g_physOn    = false;   // 惯性/下落中
+static double    g_velX      = 0.0;     // 当前速度 px/s
+static double    g_velY      = 0.0;
+static ULONGLONG g_physLastT = 0;       // 上一物理帧时刻
+static double    g_dragVX    = 0.0;     // 拖动速度估计（EMA）
+static double    g_dragVY    = 0.0;
+static POINT     g_velPt     = {0, 0};  // 上一鼠标屏幕位置（算速度用）
+static ULONGLONG g_velT      = 0;
+static bool      g_hangOn    = false;   // 挂边悬挂中
+static int       g_hangSide  = 0;       // -1=左边缘 1=右边缘
+static int       g_squashT   = 0;       // 落地压扁剩余帧
 static bool     g_touchDown  = false;   // 触摸长按检测：触点按下
 static POINT    g_touchPt;              // 触摸起点（移动超阈值取消长按）
 static bool     g_autoMeow   = true;    // 自动猫叫开关（行走时随机喵叫）
@@ -694,6 +718,7 @@ static bool LoadAllAssets() {
     g_squat[2]= LoadPngResource(IDR_SQUAT2);
     g_pet0   = LoadPngResource(IDR_PET0);      // build29.3：抚摸反应帧，缺失也不阻塞启动
     g_pet1   = LoadPngResource(IDR_PET1);
+    g_pet2   = LoadPngResource(IDR_PET2);      // build29.3：拖拽悬挂帧
     return g_idle0 && g_idle1 && g_happy
         && g_walk[0] && g_walk[1] && g_walk[2] && g_walk[3]
         && g_squat[0] && g_squat[1] && g_squat[2];
@@ -4174,6 +4199,57 @@ static void PetTrackMouse(int cx, int cy) {
     if (g_petStrokeAcc >= (double)PET_STROKE_PX) { g_petStrokeAcc = 0; PetStroke(r); }
 }
 
+// ============================================================
+//  3.3 拖拽物理感（build29.3）
+//  松手按拖动速度给初速度 → 重力下落 → 落地压扁回弹 → 水平摩擦停下；
+//  松手位置距左右边缘 40px 内改为「挂边」静止悬挂，点一下脱离。
+//  钳制仍沿用原有 SPI_GETWORKAREA（与既有贴边吸附/多屏钳制保持同一条口径）。
+// ============================================================
+static void PhysBegin(double vx, double vy) {
+    g_physOn = true; g_physLastT = 0; g_velX = vx; g_velY = vy; g_squashT = 0;
+}
+
+// 落地压扁量 0~1，用于绘制时横向撑开、纵向压扁
+static double SquashAmount() {
+    if (g_squashT <= 0) return 0.0;
+    double t = (double)(SQUASH_FRAMES - g_squashT) / (double)SQUASH_FRAMES;
+    return sin(3.14159 * t) * 0.42;
+}
+
+// 每帧物理推进；返回 true = 这一帧由物理接管，状态机别动
+static bool PhysTick(HWND hwnd) {
+    if (g_squashT > 0) g_squashT--;
+    if (!g_physOn) return false;
+    if (g_behavior == Behavior::TASKBAR_ONLY) { g_physOn = false; return false; }   // 任务栏模式强制贴底，物理不接管
+    ULONGLONG nowT = GetTickCount64();
+    double dt = g_physLastT ? (double)(nowT - g_physLastT) / 1000.0 : 0.03;
+    if (dt > 0.12) dt = 0.12;                    // 卡顿/锁屏回来不要一步跨太远
+    g_physLastT = nowT;
+    g_velY += PHYS_GRAVITY * dt;
+    g_x += g_velX * dt;
+    g_y += g_velY * dt;
+    g_velX *= PHYS_AIR_DRAG;
+
+    RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
+    int sz = (int)g_animSize;
+    if (sz <= 0) sz = g_curSize;
+    if (g_x < wa.left)         { g_x = (double)wa.left;       g_velX = fabs(g_velX) * PHYS_WALL_BNC; }
+    if (g_x + sz > wa.right)   { g_x = (double)wa.right - sz; g_velX = -fabs(g_velX) * PHYS_WALL_BNC; }
+    if (g_y < wa.top)          { g_y = (double)wa.top;        g_velY = fabs(g_velY) * 0.25; }
+    if (g_y + sz >= wa.bottom) {                 // 落地
+        g_y = (double)wa.bottom - sz;
+        if (g_velY > 0) {
+            if (g_squashT <= 0) g_squashT = SQUASH_FRAMES;      // 只有"真落下"才压扁，贴着地横甩不反复抖
+            g_velY = 0;
+            g_velX *= 0.55;
+        }
+        g_velX *= PHYS_FLOOR_K;
+        if (fabs(g_velX) < PHYS_FLOOR_STOP) { g_velX = 0; g_physOn = false; }
+    }
+    if (hwnd) Redraw(hwnd);
+    return true;
+}
+
 
 // ---------- 气泡 ----------
 static void AddRoundedRect(GraphicsPath& p, float x, float y, float w, float h, float r) {
@@ -4460,10 +4536,12 @@ static void Redraw(HWND hwnd) {    TracePhase(PH_REDRAW);
             if (g_sitAnim < 4) mirror = (g_dir < 0);
         } else { src = g_happy; }
 
-        // build29.3（3.2）：抚摸反应 / 呼噜态只覆盖画面，不动 g_mode
+        // build29.3（3.2 / 3.3）：拖拽悬挂 / 挂边 / 惯性下落 / 抚摸反应都只覆盖画面，不改 g_mode
         ULONGLONG petNow = GetTickCount64();
         int jx = 0;
-        if (g_purrOn && g_pet1) { src = g_pet1; mirror = false; }
+        if (g_dragging && g_dragMoved && g_pet2)      { src = g_pet2; mirror = false; }
+        else if ((g_hangOn || g_physOn) && g_pet2)    { src = g_pet2; mirror = false; }
+        else if (g_purrOn && g_pet1)                  { src = g_pet1; mirror = false; }
         else if (g_petUntil > petNow) {
             if (g_petRegion == 0 && g_pet0)      { src = g_pet0;  mirror = false; }
             else if (g_petRegion == 1 && g_pet1) { src = g_pet1;  mirror = false; }
@@ -4481,6 +4559,12 @@ static void Redraw(HWND hwnd) {    TracePhase(PH_REDRAW);
             effH = (float)size * (1.0f + 0.025f * (REAL)sin(g_feedT * 0.7));   // 轻微身体起伏
             if (mirror) { g.TranslateTransform((float)size, 0.0f); g.ScaleTransform(-1.0f, 1.0f); }
             RectF dest(0.0f, (float)bob + (size - effH) / 2.0f, (float)size, effH);
+            g.DrawImage(src, dest, 0, 0, (float)src->GetWidth(), (float)src->GetHeight(), UnitPixel);
+        } else if (SquashAmount() > 0.02) {                             // 3.3：落地压扁回弹（横向撑开、纵向压扁，底边对齐地面）
+            double sq = SquashAmount();
+            double w = (double)size * (1.0 + 0.42 * sq);
+            double h = (double)size * (1.0 - 0.62 * sq);
+            RectF dest((float)((size - w) / 2.0), (float)(size - h), (float)w, (float)h);
             g.DrawImage(src, dest, 0, 0, (float)src->GetWidth(), (float)src->GetHeight(), UnitPixel);
         } else {
             Bitmap* sc = ScaledFrame(src, size, mirror);                // 镜像与缩放都在缓存里，绘制按 1:1 走
@@ -4651,10 +4735,12 @@ static void OnTick(HWND hwnd) {
         }
     }
     bool petHold = PetHoldActive();
+    bool physBusy = PhysTick(hwnd);                                 // 3.3：惯性下落 / 落地回弹接管这一帧
+    if (g_hangOn) physBusy = true;                                  // 挂边悬挂期间不走状态机
 
-    if (!petHold) TickRandom(hwnd);
+    if (!petHold && !physBusy) TickRandom(hwnd);
 
-    if (g_mode == Mode::WALK && !g_dragging && !petHold) {
+    if (g_mode == Mode::WALK && !g_dragging && !petHold && !physBusy) {
         if (++g_frameT >= 3) { g_frameT = 0; g_frame = (g_frame + 1) % 4; }
         g_x += g_dir * g_speed;
         if (g_behavior == Behavior::FREE_RANDOM) {
@@ -4678,7 +4764,7 @@ static void OnTick(HWND hwnd) {
                 g_autoMeowT = base + (rand() % 640);
             }
         }
-    } else if (g_mode == Mode::IDLE && !petHold) {
+    } else if (g_mode == Mode::IDLE && !petHold && !physBusy) {
         if (g_sitAnim < 4) {
             if (++g_sitTick >= 4) { g_sitTick = 0; g_sitAnim++; }
         } else {
@@ -7554,7 +7640,6 @@ static UINT g_wmTaskbarCreated = 0;
 // 加成功后再 KillTimer(hwnd,1) 直接把动画定时器整个杀掉 —— 桌宠能拖动但完全不动。
 // 现在改用独立的 TIMER_TRAY，只影响自己的重试节奏。
 static UINT_PTR kTrayRetryId = TIMER_TRAY;
-
 static void TrayRemove() {
     if (g_trayAdded) { Shell_NotifyIconW(NIM_DELETE, &g_nid); g_trayAdded = false; }
 }
@@ -11820,10 +11905,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_LBUTTONDOWN:
+            if (g_hangOn) {                        // 3.3：挂边时点一下先脱离，自然落下
+                g_hangOn = false; g_hangSide = 0;
+                PhysBegin(0.0, 60.0);
+                PlayMeow();
+                Redraw(hwnd);
+                return 0;
+            }
+            g_physOn = false; g_velX = 0; g_velY = 0; g_squashT = 0;   // 半空/滑行中按住 = 改由拖拽接管
             g_dragging = true; g_dragMoved = false; SetCapture(hwnd);
             g_dragPt.x = GET_X_LPARAM(lp); g_dragPt.y = GET_Y_LPARAM(lp);
             ClientToScreen(hwnd, &g_dragPt);
             g_winAtDown[0] = g_x; g_winAtDown[1] = g_y;
+            g_velPt = g_dragPt; g_velT = GetTickCount64(); g_dragVX = 0.0; g_dragVY = 0.0;
             // build19：触摸被系统"提升"成鼠标消息时不会走 WM_POINTER 分支，长按菜单收不到，
             // 这里按 MI_WP_SIGNATURE 识别触摸来源兜底；手指按住不动 800ms 弹菜单。
             if (IsTouchInput()) {
@@ -11846,6 +11940,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 g_x = g_winAtDown[0] + (s.x - g_dragPt.x);
                 g_y = g_winAtDown[1] + (s.y - g_dragPt.y);
+                // 3.3：顺便估算拖动速度（给松手初速度用），快速划动才甩得出去
+                ULONGLONG nowT = GetTickCount64();
+                double dt = (double)(nowT - g_velT) / 1000.0;
+                if (dt < 0.004) dt = 0.004;
+                if (dt > 0.20)  dt = 0.20;
+                double vx = (double)(s.x - g_velPt.x) / dt;
+                double vy = (double)(s.y - g_velPt.y) / dt;
+                g_dragVX = g_dragVX * 0.65 + vx * 0.35;
+                g_dragVY = g_dragVY * 0.65 + vy * 0.35;
+                g_velPt = s; g_velT = nowT;
                 RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
                 int sz = g_curSize;
                 if (g_x < wa.left) g_x = (double)wa.left;
@@ -11864,6 +11968,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     g_faceUserT = 16;           // 回头看我一眼（转头面向用户）
                     g_mode = Mode::WALK;        // 继续保持走动，不停下
                     g_userStopped = false;      // 不保持停止，转头结束后继续走
+                } else {
+                    // 3.3：松手 → 按拖动速度给初速度；贴着左右边缘 40px 内则挂边悬挂
+                    RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
+                    int sz = (int)g_animSize; if (sz <= 0) sz = g_curSize;
+                    double vx = g_dragVX, vy = g_dragVY;
+                    if (vx >  DRAG_VX_MAX) vx =  DRAG_VX_MAX;
+                    if (vx < -DRAG_VX_MAX) vx = -DRAG_VX_MAX;
+                    if (vy >  DRAG_VY_MAX) vy =  DRAG_VY_MAX;
+                    if (vy < -DRAG_VY_MAX) vy = -DRAG_VY_MAX;
+                    g_hangOn = false; g_hangSide = 0;
+                    if (g_x - wa.left <= (double)PHYS_HANG_EDGE) {
+                        g_hangOn = true; g_hangSide = -1; g_x = (double)wa.left;
+                    } else if (wa.right - (g_x + sz) <= (double)PHYS_HANG_EDGE) {
+                        g_hangOn = true; g_hangSide = 1; g_x = (double)wa.right - sz;
+                    }
+                    if (g_y + sz > wa.bottom) g_y = (double)wa.bottom - sz;
+                    if (g_y < wa.top) g_y = (double)wa.top;
+                    if (g_hangOn) { ShowBubble(L"在这儿挂着歇会儿喵", 80); LogEvent(L"拖拽：进入挂边悬挂（点一下会脱离）"); }
+                    else          PhysBegin(vx, vy);
+                    Redraw(hwnd);
                 }
             }
             return 0;

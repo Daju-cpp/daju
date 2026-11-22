@@ -28,6 +28,9 @@
 #define IDR_PET1     114
 #define IDR_PURR     115
 
+// build29.3（3.3 拖拽物理感）：悬挂帧
+#define IDR_PET2     116
+
 // 菜单
 #define IDM_TOGGLE_WALK   200
 #define IDM_SMALL         201
