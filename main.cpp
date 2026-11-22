@@ -352,6 +352,8 @@ static const wchar_t* AffectionLevel(int n);   // build19：好感度关系档�
 static int AffectionTier(int n);               // build19：关系档序号（0..5），用于判断"晋升"
 static std::wstring AffectionText();    // 大橘菜单「好感度」格的文字
 static void ShowAffection();            // 点「好感度」：气泡给出数值与关系档
+static int AffUnlockCount();            // build29.3（3.4）：按 20 点一档算已解锁条数
+static void AffectionUnlockCheck(int n);// build29.3（3.4）：跨阈值时一次性提示 + 写日志
 static ULONGLONG g_lastFeedTick = 0;    // build19：上次加分投喂的时刻（投喂冷却）
 #define FEED_COOL_MS 30000ULL           // build19：两次加分投喂至少间隔 30 秒，防连点刷满好感
 static bool     g_silent = false;       // 全局静音（所有喵声/播报静音，气泡照常）
@@ -4159,9 +4161,9 @@ static int PetRegionAt(int cx, int cy) {
 
 static bool PetHoldActive() { return g_purrOn || g_petUntil > GetTickCount64(); }
 
-static void EnterPurr() {
+static void EnterPurr(int holdMs = PURR_HOLD_MS) {
     ULONGLONG now = GetTickCount64();
-    g_purrOn = true; g_purrUntil = now + PURR_HOLD_MS; g_purrLastPlay = 0;
+    g_purrOn = true; g_purrUntil = now + (ULONGLONG)holdMs; g_purrLastPlay = 0;
     g_petUntil = 0; g_petJitUntil = 0; g_petCount = 0;
     PlayPurr();
     ShowBubble(L"呼噜呼噜呼噜……", 260);
@@ -4172,6 +4174,8 @@ static void EnterPurr() {
 static void PetStroke(int r) {
     ULONGLONG now = GetTickCount64();
     if (g_purrOn) { g_purrUntil = now + PURR_HOLD_MS; return; }   // 呼噜中继续摸只续时，不重复表现
+    // build29.3（3.4）：80 点解锁「呼噜撒娇」——摸一下背就直接整段呼噜
+    if (r == 1 && AffUnlockCount() >= 4) { EnterPurr(); if (g_hwnd) Redraw(g_hwnd); return; }
     if (g_petLastStroke && now - g_petLastStroke > (ULONGLONG)PET_COMBO_MS) g_petCount = 0;
     g_petLastStroke = now;
     if (++g_petCount >= 3) { EnterPurr(); if (g_hwnd) Redraw(g_hwnd); return; }
@@ -4685,7 +4689,15 @@ static void OnTick(HWND hwnd) {
         g_moodT = 4000 + (rand() % 4000);
         if ((rand() % 100) < 25) {
             const wchar_t* msgs[] = { L"想你了喵", L"今天也要开心喵", L"摸摸头喵～", L"喝水时间到喵" };
-            ShowBubble(msgs[rand() % 4], 150);
+            const wchar_t* msg = msgs[rand() % 4];
+            // build29.3（3.4）：好感度解锁的台词混进来（20/60/100 三档）
+            int u = AffUnlockCount();
+            const wchar_t* extra[3]; int en = 0;
+            if (u >= 1) extra[en++] = L"你有好好吃饭吗喵";
+            if (u >= 3) extra[en++] = L"别太累了，我陪着你喵";
+            if (u >= 5) extra[en++] = L"又回头看你一眼喵";
+            if (en > 0 && (rand() % 100) < 45) msg = extra[rand() % en];
+            ShowBubble(msg, 150);
         }
     }
     RECT wa = WorkAreaCached();
@@ -4996,6 +5008,18 @@ static LRESULT OnHitTest(HWND hwnd, LPARAM lp) {
         src = SitFrame(g_sitAnim);
         flip = (g_sitAnim < 4 && g_dir < 0);
     } else { src = g_happy; }
+    // build29.3：命中区跟着"实际画出来的那一帧"走，悬挂/挂边/抚摸覆盖时才点得中。
+    ULONGLONG nowT = GetTickCount64();
+    if ((g_dragging && g_dragMoved) || g_hangOn || g_physOn) {
+        if (g_pet2) { src = g_pet2; flip = false; }
+    } else if (g_purrOn && g_pet1) {
+        src = g_pet1; flip = false;
+    } else if (g_petUntil > nowT) {
+        if (g_petRegion == 0 && g_pet0)       src = g_pet0;
+        else if (g_petRegion == 1 && g_pet1)  src = g_pet1;
+        else if (g_petRegion == 2 && g_happy) src = g_happy;
+        flip = false;
+    }
     if (flip) sx = CANVAS - 1 - sx;
     Color c;
     if (src->GetPixel(sx, sy, &c) != Ok) return HTTRANSPARENT;
@@ -5894,9 +5918,12 @@ static void FeedGained() {   // 投喂成功后：好感+1，随机台词/晋升
             L"好吃喵～", L"谢谢喵！", L"好香啊喵～", L"还有吗喵？", L"再来一口喵！"
         };
         int li = rand() % (int)(sizeof(kLines) / sizeof(kLines[0]));
-        swprintf(bb, 160, L"%ls 好感度 %d", kLines[li], after);
+        // build29.3（3.4）：120 点解锁鼓励台词
+        if (AffUnlockCount() >= 6) swprintf(bb, 160, L"你对我最好啦喵～ 好感度 %d", after);
+        else                       swprintf(bb, 160, L"%ls 好感度 %d", kLines[li], after);
         ShowBubble(bb, 140);
     }
+    AffectionUnlockCheck(after);                                 // build29.3（3.4）：跨档提示放最后，压过上面的随机台词气泡
 }
 
 // ---------- 好感度查看（数值就是累计投喂次数，注册表 FeedCount） ----------
@@ -5918,17 +5945,59 @@ static int AffectionTier(int n) {
     return 5;
 }
 static std::wstring AffectionText() {
+    int n = GetFeedCount();
+    AffectionUnlockCheck(n);                         // build29.3（3.4）：只在读好感度时按阈值查表
     wchar_t b[64];
-    swprintf(b, 64, L"好感度 %d", GetFeedCount());
+    swprintf(b, 64, L"好感度 %d", n);
     return std::wstring(b);
 }
 static void ShowAffection() {
     int n = GetFeedCount();
+    AffectionUnlockCheck(n);
     std::wstring msg = L"好感度 ";
     msg += std::to_wstring(n);
     msg += L" · ";
     msg += AffectionLevel(n);
     ShowBubble(msg, 150);
+}
+
+// ============================================================
+//  build29.3（3.4）好感度解锁
+//  每 20 点一档，解锁一项"看得见"的内容（台词 / 动作）。规则：
+//   · 不做新的存档：解锁档位只由 FeedCount 现算，清空数据自然回退；
+//   · 不改投喂 30 秒冷却，不动菜单「好感度」格的数值与文案；
+//   · 提示只出一次：g_affSeen 记住已提示到第几档，回退时静默跟随。
+// ============================================================
+struct AffUnlockItem { int at; const wchar_t* what; };
+static const AffUnlockItem kAffUnlocks[] = {
+    {  20, L"撒娇台词：心情气泡里会多几句黏人的话" },
+    {  40, L"歪头卖萌：点一下会眯眼歪头" },
+    {  60, L"关心台词：会提醒你别太累" },
+    {  80, L"呼噜撒娇：摸一下背就打呼噜" },
+    { 100, L"黏人台词：会时不时回头看你在干嘛" },
+    { 120, L"鼓励台词：吃完会多说两句夸奖" },
+};
+static const int kAffUnlockMax = (int)(sizeof(kAffUnlocks) / sizeof(kAffUnlocks[0]));
+static int g_affSeen = -1;          // 已提示到第几档（-1 = 还没读过好感度）
+
+static int AffUnlockCount() {
+    int cnt = GetFeedCount() / 20;
+    return cnt > kAffUnlockMax ? kAffUnlockMax : cnt;
+}
+static void AffectionUnlockCheck(int n) {
+    int cnt = n / 20;
+    if (cnt > kAffUnlockMax) cnt = kAffUnlockMax;
+    if (g_affSeen < 0)  { g_affSeen = cnt; return; }        // 首次读：已达成的记为"已见"，启动不刷屏
+    if (cnt <= g_affSeen) { if (cnt < g_affSeen) g_affSeen = cnt; return; }   // 清空数据：静默回退档位
+    for (int i = g_affSeen; i < cnt; ++i) {
+        wchar_t b[200];
+        swprintf(b, 200, L"解锁新内容喵：「%ls」（好感度 %d）", kAffUnlocks[i].what, kAffUnlocks[i].at);
+        ShowBubble(b, 240);
+        PlayMeow(true);
+        std::wstring lg = std::wstring(L"好感度解锁：") + kAffUnlocks[i].what + L"，当前好感度 " + std::to_wstring(n);
+        LogEvent(lg);
+    }
+    g_affSeen = cnt;
 }
 
 // ---------- 全局静音开关（默认关=正常发声） ----------
@@ -11972,6 +12041,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     g_faceUserT = 16;           // 回头看我一眼（转头面向用户）
                     g_mode = Mode::WALK;        // 继续保持走动，不停下
                     g_userStopped = false;      // 不保持停止，转头结束后继续走
+                    // build29.3（3.4）：40 点解锁「歪头卖萌」——点一下多一个眯眼歪头表现
+                    if (AffUnlockCount() >= 2) { g_petRegion = 0; g_petUntil = GetTickCount64() + 1300; g_petJitUntil = 0; }
                 } else {
                     // 3.3：松手 → 按拖动速度给初速度；贴着左右边缘 40px 内则挂边悬挂
                     RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
@@ -12639,6 +12710,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     if (!LoadAllAssets()) { MessageBoxW(NULL, L"素材加载失败，请重新安装。", L"大橘", MB_OK|MB_ICONERROR); GdiplusShutdown(g_gdiplusToken); return 1; }
     LoadMeow();
     LoadPurr();           // build29.3：抚摸反应呼噜音效
+    g_affSeen = AffUnlockCount();   // build29.3（3.4）：启动时把已达成的档位记为"已见"，不补发历史提示
     LoadPomoCfg();        // build25：先读番茄钟配置（档位/累计），LoadTomatoState 要靠档位反推起点
     LoadSummaryStat();    // build25：今日小结的喝水/久坐次数（跨天自动清零）
     LoadTomatoState();   // 恢复上次未结束的番茄钟
