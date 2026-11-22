@@ -549,6 +549,7 @@ static int g_clipImgSkip = 0;      // 今天被体积/像素上限拦下的张�
 static int g_clipImgSel = -1;      // 图片页最近点过的下标
 static int g_clipImgCopiedRow = -1;
 static DWORD g_clipImgCopiedTick = 0;
+static DWORD g_clipSelfUntil = 0;   // 面板自己写剪贴板的抑制窗口（防止把自己的记录又记一遍）
 static int g_clipTab = 0;          // 0=文字 1=图片
 static bool g_clipImgOn = true;    // 「记图片」开关（HKCU\Software\DajuPet ClipImgOn）
 static std::map<std::wstring, Gdiplus::Bitmap*> g_thumbCache;   // 文件名 → 缩略图（只读小图，不解码原图）
@@ -3827,6 +3828,7 @@ static bool CopyClipImage(const std::wstring& file, bool* hasAlpha = NULL) {
         }
         Sleep(20);
     }
+    if (okSet) g_clipSelfUntil = GetTickCount() + 400;   // 自己刚写进去的那次更新不要再记一遍
     if (!okSet) LogEvent(L"clip:img copy open clipboard failed");
     if (hdib) GlobalFree(hdib);
     if (h5) GlobalFree(h5);
@@ -3939,6 +3941,7 @@ static std::wstring ClipRowLabel(int i) {
 static void PollClipboard() {   // 读取剪贴板并加入历史（供 WM_CLIPBOARDUPDATE 调用）
     TracePhase(PH_CLIP);
     if (g_clipPaused) return;                                            // build25：用户手动暂停
+    if (g_clipSelfUntil && GetTickCount() < g_clipSelfUntil) return;      // 面板自己刚写进去的，别再记一遍
     // build26：先看来源进程。密码管理器/远程桌面贴进来的东西，连格式标记都不用等，直接不记。
     std::wstring owner = ClipOwnerProc();
     if (ClipProcBlacklisted(owner)) { ClipNoteSkip(L"proc=" + owner); return; }
@@ -3980,6 +3983,10 @@ static void PollClipboard() {   // 读取剪贴板并加入历史（供 WM_CLIPB
                     if (sp) GlobalUnlock(hd);
                     if (!okc) { GlobalFree(copy); copy = NULL; }
                 }
+            } else if (sz > 0) {                       // 超过 12MB 的 DIB 连拷贝都不做，直接记一次「跳过」
+                g_clipImgSkip++;
+                RegSetStrInt(L"ClipImgSkipCnt", g_clipImgSkip);
+                ClipNoteSkip(L"img-too-big");
             }
         }
         CloseClipboard();
