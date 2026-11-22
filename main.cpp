@@ -250,7 +250,7 @@ static int  BrFavH();                      // 书签栏高度（0 = 不显示）
 static RECT BrFavPillRect(int idx);        // 书签栏第 idx 个站点矩形；定义在后面
 static HWND g_resWnd   = NULL;
 static int g_hoverId = 0;        // 当前鼠标悬停的控件
-enum class SheetKind { NONE, HOME, ALARM, CALENDAR, NOTEBOOK, MENU, RESOURCE, WEATHER, TODO, ANNIVERSARY, CLIPBOARD, STICKYHIST, AI, AIMODE, FOCUS, TOMATO, POCKET, OVERVIEW, BROWSER, SKIN };
+enum class SheetKind { NONE, HOME, ALARM, CALENDAR, NOTEBOOK, MENU, RESOURCE, WEATHER, TODO, ANNIVERSARY, CLIPBOARD, STICKYHIST, AI, AIMODE, FOCUS, TOMATO, POCKET, OVERVIEW, BROWSER, SKIN, VOL };
 static HFONT g_uiFont = NULL;
 
 static std::map<HWND, Bitmap*>* g_panelBgMap = NULL;   // build19-fix：每个面板存自己的毛玻璃静态背景
@@ -776,6 +776,7 @@ static void BootMark(const wchar_t* tag);   // 启动/调试时间轴（定义�
 static std::wstring g_skinName;      // 当前皮肤目录名（空 = 内建）
 static std::vector<std::wstring> g_skinsList;   // 皮肤面板打开时刷新的已装皮肤列表
 static HWND g_skinWnd = NULL;                   // 皮肤面板窗口
+static HWND g_volWnd = NULL;                    // build29.5：音量小窗（选档位）
 static std::wstring SkinRoot();   // 定义在 g_dataDir 之后（约 2075 行）
 static std::wstring SkinGetSaved() {
     HKEY k; std::wstring s;
@@ -5931,6 +5932,26 @@ static std::wstring SkinRowText(int idx) {
     return disp;
 }
 
+// ---------- build29.5：音量小窗（点菜单「音量」弹出，4 档任选） ----------
+static const std::vector<GlassCtrl>& VolControls() {
+    static std::vector<GlassCtrl> v;
+    if (v.empty()) {
+        v.push_back({GC::LABEL, 0, {20,12,280,36}, L"音量", NULL});
+        for (int i = 0; i < 4; ++i)
+            v.push_back({GC::BUTTON, IDC_VOL_ROW0 + i, {20, 46 + 38 * i, 280, 78 + 38 * i}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_VOL_CLOSE, {20,204,280,236}, L"关闭", NULL});
+    }
+    return v;
+}
+static std::wstring VolRowText(int idx) {
+    if (idx < 0 || idx > 3) return L"";
+    wchar_t b[96];
+    swprintf(b, 96, L"%ls%ls", VolLevelName(idx), (g_volLevel == idx) ? L"（当前）" : L"");
+    std::wstring t = b;
+    if (idx > 0) { swprintf(b, 96, L"  · %d%%", VolPercent(idx)); t += b; }
+    return t;
+}
+
 static const std::vector<GlassCtrl>& MenuControls() {
     static std::vector<GlassCtrl> v;
     if (v.empty()) {
@@ -5961,16 +5982,12 @@ static const std::vector<GlassCtrl>& MenuControls() {
         // build25.5：AI 对话解封。左列 368 这一格原本空着，正好放回来（不挤占好感度那格）
         v.push_back({GC::BUTTON, IDM_AI,        {20,368,220,398}, L"AI 对话", NULL});
         // build29.4：新增一行（404..434）——左「静音」开关、右「皮肤」。导入/退出整体下移 36px，高度 496→532
-        // build29.5：404 这一行改成「音量」四档选择（点一下就切，选中项打勾），
-        // 皮肤挪到 440 行，导入/退出顺延，菜单高度 532 → 568。
-        v.push_back({GC::LABEL,  0,          {20,404,96,434},  L"音量", NULL});
-        v.push_back({GC::CHECK,  IDM_VOL0,   {100,404,176,434}, L"静音", NULL});
-        v.push_back({GC::CHECK,  IDM_VOL1,   {180,404,256,434}, L"小声", NULL});
-        v.push_back({GC::CHECK,  IDM_VOL2,   {260,404,336,434}, L"中等", NULL});
-        v.push_back({GC::CHECK,  IDM_VOL3,   {340,404,440,434}, L"大声", NULL});
-        v.push_back({GC::BUTTON, IDM_SKIN,   {20,440,440,470}, L"大橘皮肤", NULL});
-        v.push_back({GC::BUTTON, IDM_IMPORT, {20,476,440,506}, L"导入数据（换机恢复）", NULL});   // build26
-        v.push_back({GC::BUTTON, IDM_EXIT,   {20,512,440,546}, L"退出", NULL});   // 跨两列底部
+        // build29.5：404 这一行左格「音量」（点开弹出小窗选档位），右格「皮肤」。
+        // 用户要求"点一下就会出现一个小窗口，有几个档位可以选"，所以这里只放一个入口。
+        v.push_back({GC::BUTTON, IDM_VOLUME, {20,404,220,434}, L"", NULL});   // 动态：音量：中等
+        v.push_back({GC::BUTTON, IDM_SKIN,   {240,404,440,434}, L"大橘皮肤", NULL});
+        v.push_back({GC::BUTTON, IDM_IMPORT, {20,440,440,470}, L"导入数据（换机恢复）", NULL});   // build26
+        v.push_back({GC::BUTTON, IDM_EXIT,   {20,476,440,510}, L"退出", NULL});   // 跨两列底部
         v.push_back({GC::BUTTON, IDC_MENU_CLOSE, {416,15,442,41}, L"", NULL});   // 右上角圆形关闭钮
     }
     return v;
@@ -7837,6 +7854,7 @@ static void RenderGlassSheet(HWND hwnd) {
         else if (kind == SheetKind::CLIPBOARD) list = &ClipControls();
         else if (kind == SheetKind::MENU) list = &MenuControls();
         else if (kind == SheetKind::SKIN) list = &SkinControls();
+        else if (kind == SheetKind::VOL) list = &VolControls();
         else if (kind == SheetKind::AI) list = &AIControls();
         else if (kind == SheetKind::AIMODE) list = &AiModeControls();
         else if (kind == SheetKind::FOCUS) list = &FocusControls();
@@ -7851,10 +7869,15 @@ static void RenderGlassSheet(HWND hwnd) {
                 GlassCtrl t = c; t.text = SkinRowText(c.id - IDC_SKIN_ROW0); DrawGlassCtrl(g, t);
                 continue;
             }
+            if (kind == SheetKind::VOL && c.id >= IDC_VOL_ROW0 && c.id <= IDC_VOL_ROW3) {
+                GlassCtrl t = c; t.text = VolRowText(c.id - IDC_VOL_ROW0); DrawGlassCtrl(g, t);
+                continue;
+            }
             if (kind == SheetKind::MENU && c.id == IDM_TOGGLE_WALK) { GlassCtrl t = c; t.text = g_userStopped ? L"开始走动" : L"停止走动"; DrawGlassCtrl(g, t); }
             else if (kind == SheetKind::MENU && c.id == IDM_FOCUS) { GlassCtrl t = c; t.text = FocusModeText(); DrawGlassCtrl(g, t); }
             else if (kind == SheetKind::MENU && c.id == IDM_AFFECTION) { GlassCtrl t = c; t.text = AffectionText(); DrawGlassCtrl(g, t); }
             else if (kind == SheetKind::MENU && c.id == IDM_TOMATO) { GlassCtrl t = c; t.text = TomatoText(); DrawGlassCtrl(g, t); }
+            if (kind == SheetKind::MENU && c.id == IDM_VOLUME) { GlassCtrl t = c; t.text = std::wstring(L"音量：") + VolLevelName(g_volLevel); DrawGlassCtrl(g, t); }
             else if (kind == SheetKind::MENU && c.id == IDM_SILENT) { GlassCtrl t = c; t.text = IsSilent() ? L"静音：已开（全无声）" : L"静音：关"; DrawGlassCtrl(g, t); }
             else if (kind == SheetKind::MENU && c.id == IDM_SKIN) { GlassCtrl t = c; t.text = g_skinName.empty() ? L"大橘皮肤（内建）" : L"皮肤：" + SkinDisplayName(g_skinName); DrawGlassCtrl(g, t); }
             else if (kind == SheetKind::MENU && c.id == IDC_MENU_CLOSE) DrawMenuClose(g, c.r);
@@ -7905,6 +7928,7 @@ static int HitGlass(HWND hwnd, POINT pt) {
     else if (kind == SheetKind::CLIPBOARD) list = &ClipControls();
     else if (kind == SheetKind::MENU) list = &MenuControls();
     else if (kind == SheetKind::SKIN) list = &SkinControls();
+    else if (kind == SheetKind::VOL) list = &VolControls();
     else if (kind == SheetKind::BROWSER) {
         RECT wr2; GetClientRect(hwnd, &wr2);
         int W = wr2.right - wr2.left;
@@ -8186,11 +8210,17 @@ static void CreateSkinSheet() {
     g_skinWnd = CreateGlassSheet(L"大橘皮肤", 460, 400, SheetKind::SKIN);
 }
 
+// build29.5：点菜单「音量」→ 弹出这个小窗口，里面 4 个档位任选（选中项标（当前））
+static void CreateVolSheet() {
+    if (g_volWnd) { SetForegroundWindow(g_volWnd); return; }
+    g_volWnd = CreateGlassSheet(L"大橘音量", 300, 260, SheetKind::VOL);
+}
+
 static void CreateMenuSheet(POINT pt) {
     if (g_menuWnd) { SetForegroundWindow(g_menuWnd); return; }
     // build26：高度 420→460。新增「导入数据」一行（368..398），退出下移到 404..438，下方留 22px 边距。
     // build25.5：右列再补「大橘浏览器」一格（368..398），导入/退出整体下移 36px，高度 460→496
-    int W = 460, H = 568;   // build29.5：静音开关 → 音量四档，皮肤挪一行，532→568
+    int W = 460, H = 532;   // build29.5：音量入口占一格、皮肤并回同一行，回到 532
     RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
     int cx = wa.left + (wa.right - wa.left - W) / 2;   // 固定显示在屏幕中央，不可移动
     int cy = wa.top + (wa.bottom - wa.top - H) / 2;
@@ -11455,6 +11485,19 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 }
                 if (id == IDC_SKIN_CLOSE) { DestroyWindow(hwnd); return 0; }
                 return 0;
+            } else if (kind == SheetKind::VOL) {
+                // build29.5：音量小窗。点档位即时生效（并试听一声），窗口留着方便继续换
+                if (id >= IDC_VOL_ROW0 && id <= IDC_VOL_ROW3) {
+                    int lv = id - IDC_VOL_ROW0;
+                    ApplyVolLevel(lv, true);
+                    std::wstring msg = std::wstring(L"音量：") + VolLevelName(lv);
+                    msg += (lv == 0) ? L"（一点声音都不出）" : L"（喵叫和呼噜都按这档）";
+                    ShowBubble(msg.c_str(), 110);
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                }
+                if (id == IDC_VOL_CLOSE) { DestroyWindow(hwnd); return 0; }
+                return 0;
             } else if (kind == SheetKind::CLIPBOARD) {
                 // build22：每根小条就是一个按钮，点它立刻把该条写回系统剪贴板
                 // build25：单击=复制，双击=复制并粘贴回上一个窗口
@@ -11567,14 +11610,11 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                                 g_mode = Mode::IDLE; g_sitAnim = 0; g_sitTick = 0;
                             }
                             Redraw(g_hwnd); break;
-                        // build29.5：音量 4 档。点哪档就切哪档，并给一句语音反馈（静音除外）
-                        case IDM_VOL0: case IDM_VOL1: case IDM_VOL2: case IDM_VOL3: {
+                        // build29.5：音量入口 → 弹出独立小窗，窗内 4 档任选
+                        case IDM_VOLUME: CreateVolSheet(); break;
+                        case IDM_VOL0: case IDM_VOL1: case IDM_VOL2: case IDM_VOL3: {   // 兼容旧 ID
                             int lv = (id == IDM_VOL0) ? 0 : (id == IDM_VOL1 ? 1 : (id == IDM_VOL2 ? 2 : 3));
                             ApplyVolLevel(lv, true);
-                            std::wstring msg = std::wstring(L"音量：") + VolLevelName(lv);
-                            if (lv == 0) msg += L"（一点声音都不出）";
-                            else msg += L"（喵叫和呼噜都按这档）";
-                            ShowBubble(msg.c_str(), 120);
                             break;
                         }
                         case IDM_SILENT: {   // 兼容旧入口（任何残留调用都按"切静音"处理）
@@ -11841,6 +11881,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (g_pocketWnd == hwnd) g_pocketWnd = NULL;
             if (g_overviewWnd == hwnd) g_overviewWnd = NULL;
             if (g_skinWnd == hwnd)  g_skinWnd = NULL;   // build29.4
+            if (g_volWnd == hwnd)   g_volWnd = NULL;    // build29.5
             if (g_aiWnd == hwnd)    { g_aiWnd = NULL; KillTimer(hwnd, 30); }
             if (g_focusWnd == hwnd) g_focusWnd = NULL;
             if (g_browserWnd == hwnd) g_browserWnd = NULL;   // build25.5
