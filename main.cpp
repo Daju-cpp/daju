@@ -697,26 +697,19 @@ static Bitmap* LoadPngResource(int id) {
     if (!pmem) { GlobalFree(mem); return NULL; }
     memcpy(pmem, data, size);
     GlobalUnlock(mem);
-    // build18 修复（长期崩溃的根因之一）：原来用 CreateStreamOnHGlobal(mem, TRUE)，
-    // 第二个参数 TRUE 表示"流接管这块 HGLOBAL，Release 时由 COM 释放"；代码在
-    // st->Release() 之后又 GlobalFree(mem)，等于每张素材释放两次。启动时
-    // LoadAllAssets 连调 11 次 = 11 次 double free，堆的空闲链表从开机第一秒就被写脏，
-    // 之后每一次 new/delete 都可能踩到损坏的块；崩点却总落在 ntdll 的锁等待
-    // （RVA 0x649E6 = RtlWaitOnAddress）里，因为堆元数据坏了才轮到锁对象被写。
-    // 改为 FALSE：流不接管内存，由本函数唯一一次释放。
+    // build18 修复（长期崩溃的根因之一）：原来用 CreateStreamOnHGlobal(mem, TRUE)+Release 之后
+    // 又 GlobalFree(mem)，等于每张素材释放两次（启动 11 次连调 = 堆从第一秒就被写脏）。
+    // build29.5 再修正：GDI+ 的 FromStream 是懒解码，Bitmap 会保留对 IStream 的引用，
+    // 所以"Release 流 + 立刻 GlobalFree"必然 use-after-free。正确做法是让流接管这块内存
+    // （TRUE），先 Clone 成一份独立位图（像素已经落到新对象里），再删原图、最后 Release 流
+    // 让 COM 释放那块 HGLOBAL —— 全程只释放一次，且不再有悬空引用。
     IStream* st = NULL;
-    if (CreateStreamOnHGlobal(mem, FALSE, &st) != S_OK) { GlobalFree(mem); return NULL; }
+    if (CreateStreamOnHGlobal(mem, TRUE, &st) != S_OK) { GlobalFree(mem); return NULL; }   // TRUE：流接管
     Bitmap* bmp = Bitmap::FromStream(st);
-    st->Release();
-    GlobalFree(mem);
-    // build29.5 修复：GDI+ 的 FromStream 是"懒解码"，Bitmap 内部会保留对 IStream 的引用，
-    // 上面 st->Release()+GlobalFree(mem) 之后那块内存已经还回堆，Bitmap 后续绘制/析构时
-    // 再去读它就变成 use-after-free —— 表面现象是 ucrtbase 里 invalid free / read 0x0，
-    // 而且崩点随机（换皮肤时 delete 掉这批图才踩到）。这里立刻深拷贝成独立位图，
-    // 原对象当场销毁，之后不再依赖那块已被释放的流内存。
-    if (!bmp) return NULL;
+    if (!bmp) { st->Release(); return NULL; }        // Release 会顺手释放 mem
     Bitmap* flat = bmp->Clone(0, 0, (int)bmp->GetWidth(), (int)bmp->GetHeight(), PixelFormat32bppPARGB);
     delete bmp;
+    st->Release();
     return flat;
 }
 
