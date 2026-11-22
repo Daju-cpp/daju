@@ -3556,9 +3556,12 @@ static Bitmap* ClipDibToBitmap(HGLOBAL hDib, int& outW, int& outH) {
         while (!(m & 1)) { m >>= 1; ++sh; }
         return (BYTE)((v >> sh) & 0xFF);
     };
+    long long dstride = bd.Stride;
+    BYTE* dbase = (BYTE*)bd.Scan0;
+    if (dstride < 0) { dbase += (long long)(h - 1) * dstride; dstride = -dstride; }
     for (int y = 0; y < h; y++) {
         const BYTE* srow = pix + (size_t)(bottomUp ? (h - 1 - y) : y) * stride;
-        BYTE* drow = (BYTE*)bd.Scan0 + (size_t)y * bd.Stride;
+        BYTE* drow = dbase + (size_t)y * (size_t)dstride;
         for (int x = 0; x < w; x++) {
             if (bpp == 24) {
                 const BYTE* s = srow + x * 3;
@@ -3761,17 +3764,21 @@ static bool CopyClipImage(const std::wstring& file, bool* hasAlpha = NULL) {
     Rect rect(0, 0, w, h);
     BitmapData bd;
     if (bmp->LockBits(&rect, ImageLockModeRead, PixelFormat32bppARGB, &bd) != Ok) { delete bmp; return false; }
+    // GDI+ 解出来的图常常是负 stride（自下而上）：Scan0 指向最后一行，加 (h-1)*stride 回到首行再按正 stride 走
+    long long stride = bd.Stride;
+    const BYTE* base = (const BYTE*)bd.Scan0;
+    if (stride < 0) { base += (long long)(h - 1) * stride; stride = -stride; }
     bool alpha = false;
     for (int y = 0; y < h && !alpha; y++) {
-        const BYTE* row = (const BYTE*)bd.Scan0 + (size_t)y * bd.Stride;
+        const BYTE* row = base + (size_t)y * (size_t)stride;
         for (int x = 0; x < w; x++) if (row[x * 4 + 3] != 255) { alpha = true; break; }
     }
-    size_t stride = (((size_t)w * 4 + 3) / 4) * 4;
-    size_t pixBytes = stride * (size_t)h;
+    size_t stride4 = (((size_t)w * 4 + 3) / 4) * 4;
+    size_t pixBytes = stride4 * (size_t)h;
     std::vector<BYTE> pix(pixBytes, 0);
     for (int y = 0; y < h; y++) {
-        const BYTE* srow = (const BYTE*)bd.Scan0 + (size_t)y * bd.Stride;
-        memcpy(&pix[(size_t)(h - 1 - y) * stride], srow, (size_t)w * 4);   // DIB 自下而上
+        const BYTE* srow = base + (size_t)y * (size_t)stride;
+        memcpy(&pix[(size_t)(h - 1 - y) * stride4], srow, (size_t)w * 4);   // DIB 自下而上
     }
     bmp->UnlockBits(&bd);
     delete bmp;
@@ -5233,7 +5240,7 @@ static const std::vector<GlassCtrl>& ClipControls() {
         }
     }
     // 底栏：粘贴回上一个窗口 / 暂停记录 / 关闭；清空 / 翻页
-    v.push_back({GC::BUTTON, IDC_CLIP_PASTE, {20,392,200,422}, g_clipTab == 1 ? L"复制图片 / 粘贴回上一个窗口" : L"粘贴回上一个窗口", NULL});
+    v.push_back({GC::BUTTON, IDC_CLIP_PASTE, {20,392,200,422}, g_clipTab == 1 ? L"复制并粘贴回上一个窗口" : L"粘贴回上一个窗口", NULL});
     v.push_back({GC::BUTTON, IDC_CLIP_PAUSE, {206,392,294,422}, g_clipPaused ? L"恢复记录" : L"暂停记录", NULL});
     v.push_back({GC::BUTTON, IDC_CLIP_PAUSE30, {290,430,380,460}, L"暂停 30 分钟", NULL});   // build26
     v.push_back({GC::BUTTON, IDC_CLIP_CLOSE, {300,392,380,422}, L"关闭", NULL});
