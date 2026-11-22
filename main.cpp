@@ -245,7 +245,7 @@ static int  BrFavH();                      // 书签栏高度（0 = 不显示）
 static RECT BrFavPillRect(int idx);        // 书签栏第 idx 个站点矩形；定义在后面
 static HWND g_resWnd   = NULL;
 static int g_hoverId = 0;        // 当前鼠标悬停的控件
-enum class SheetKind { NONE, HOME, ALARM, CALENDAR, NOTEBOOK, MENU, RESOURCE, WEATHER, TODO, ANNIVERSARY, CLIPBOARD, STICKYHIST, AI, AIMODE, FOCUS, TOMATO, POCKET, OVERVIEW, BROWSER };
+enum class SheetKind { NONE, HOME, ALARM, CALENDAR, NOTEBOOK, MENU, RESOURCE, WEATHER, TODO, ANNIVERSARY, CLIPBOARD, STICKYHIST, AI, AIMODE, FOCUS, TOMATO, POCKET, OVERVIEW, BROWSER, SKIN };
 static HFONT g_uiFont = NULL;
 
 static std::map<HWND, Bitmap*>* g_panelBgMap = NULL;   // build19-fix：每个面板存自己的毛玻璃静态背景
@@ -752,6 +752,215 @@ static bool LoadPurr() {
     g_purr = new BYTE[size];
     memcpy(g_purr, data, size);
     g_purrSize = size;
+    return true;
+}
+
+// ============================================================
+//  build29.4：大橘皮肤（皮肤包）
+//  · 一个皮肤 = data\skins\<名字>\ 目录：skin.ini（可选，name=显示名作者）
+//      必需帧 idle0/idle1/happy/walk0..3/squat0..2（缺 pet0..2 用内建兜底）
+//      可选 meow.wav / purr.wav（整包替换叫声音效）
+//  · 分发形态是 xxx.daju-skin（其实就是 ZIP 改个扩展名），导入时用系统自带 tar.exe 解开
+//  · 当前皮肤记在 HKCU\Software\DajuPet\Skin，空串 = 内建大橘
+// ============================================================
+static void BuildMeowVolume();       // 定义在后面，这里先声明（换皮肤要重建音量副本）
+static void ResetScaledFrameCache(); // 同上：换皮肤必须清缩放缓存
+static std::wstring g_skinName;      // 当前皮肤目录名（空 = 内建）
+static std::vector<std::wstring> g_skinsList;   // 皮肤面板打开时刷新的已装皮肤列表
+static HWND g_skinWnd = NULL;                   // 皮肤面板窗口
+static std::wstring SkinRoot();   // 定义在 g_dataDir 之后（约 2075 行）
+static std::wstring SkinGetSaved() {
+    HKEY k; std::wstring s;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        wchar_t b[128] = {0}; DWORD sz = sizeof(b) - 2, type = REG_SZ;
+        if (RegQueryValueExW(k, L"Skin", NULL, &type, (BYTE*)b, &sz) == ERROR_SUCCESS && type == REG_SZ) s = b;
+        RegCloseKey(k);
+    }
+    return s;
+}
+static void SkinSetSaved(const std::wstring& name) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, NULL, REG_OPTION_NON_VOLATILE,
+                        KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
+        if (name.empty()) RegDeleteValueW(k, L"Skin");
+        else RegSetValueExW(k, L"Skin", 0, REG_SZ, (const BYTE*)name.c_str(),
+                            (DWORD)((name.size() + 1) * sizeof(wchar_t)));
+        RegCloseKey(k);
+    }
+}
+
+// 从目录里挑 PNG/WAV：优先 <base>.png，找不到再试 <base>_0.png 这类带序号的写法
+static std::wstring SkinPicPath(const std::wstring& dir, const wchar_t* base) {
+    std::vector<std::wstring> cand;
+    cand.push_back(dir + base + L".png");
+    cand.push_back(dir + L"frame_" + base + L".png");
+    for (auto& c : cand) if (GetFileAttributesW(c.c_str()) != INVALID_FILE_ATTRIBUTES) return c;
+    return L"";
+}
+static Bitmap* LoadPngFile(const std::wstring& path) {
+    if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return NULL;
+    return Bitmap::FromFile(path.c_str());
+}
+static bool LoadWavFile(const std::wstring& path, BYTE** out, DWORD* outSize) {
+    if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD sz = GetFileSize(f, NULL);
+    if (sz < 44 || sz > 8 * 1024 * 1024) { CloseHandle(f); return false; }
+    BYTE* buf = new BYTE[sz];
+    DWORD got = 0;
+    bool ok = ReadFile(f, buf, sz, &got, NULL) && got == sz;
+    CloseHandle(f);
+    if (!ok) { delete[] buf; return false; }
+    *out = buf; *outSize = sz;
+    return true;
+}
+
+static void FreePetAssets() {
+    if (g_idle0) { delete g_idle0; g_idle0 = NULL; }
+    if (g_idle1) { delete g_idle1; g_idle1 = NULL; }
+    if (g_happy) { delete g_happy; g_happy = NULL; }
+    for (int i = 0; i < 4; ++i) if (g_walk[i]) { delete g_walk[i]; g_walk[i] = NULL; }
+    for (int i = 0; i < 3; ++i) if (g_squat[i]) { delete g_squat[i]; g_squat[i] = NULL; }
+    if (g_pet0) { delete g_pet0; g_pet0 = NULL; }
+    if (g_pet1) { delete g_pet1; g_pet1 = NULL; }
+    if (g_pet2) { delete g_pet2; g_pet2 = NULL; }
+    ResetScaledFrameCache();     // 换皮肤必须清缩放缓存，否则可能命中旧图的缓存
+}
+
+// 换皮肤/换音效前把旧音频缓冲清掉，避免每换一次泄漏一份
+static void FreeSoundBuffers() {
+    if (g_meowVolData) { delete[] g_meowVolData; g_meowVolData = NULL; g_meowVolSize = 0; }
+    if (g_meow) { delete[] g_meow; g_meow = NULL; g_meowSize = 0; }
+    if (g_purr) { delete[] g_purr; g_purr = NULL; g_purrSize = 0; }
+}
+
+// 按目录加载一套皮肤：先全部读进局部变量，全齐了再替换，避免读一半失败留下半套图
+static bool ApplySkin(const std::wstring& name, std::wstring& err) {
+    err.clear();
+    if (name.empty()) {                       // 回内建
+        FreePetAssets();
+        bool ok = LoadAllAssets();
+        if (!ok) { err = L"内建素材加载失败"; return false; }
+        FreeSoundBuffers();
+        LoadMeow(); LoadPurr();
+        BuildMeowVolume();
+        g_skinName.clear(); SkinSetSaved(L"");
+        return true;
+    }
+    std::wstring dir = SkinRoot() + name + L"\\";
+    std::vector<Bitmap*> n;                   // 0..2 idle0,idle1,happy  3..6 walk  7..9 squat
+    const wchar_t* bases[] = { L"idle0", L"idle1", L"happy",
+                               L"walk0", L"walk1", L"walk2", L"walk3",
+                               L"squat0", L"squat1", L"squat2" };
+    for (int i = 0; i < 11; ++i) {
+        Bitmap* b = LoadPngFile(SkinPicPath(dir, bases[i]));
+        if (!b) {
+            for (auto* p : n) delete p;
+            err = std::wstring(L"皮肤缺帧：") + bases[i] + L".png";
+            return false;
+        }
+        n.push_back(b);
+    }
+    FreePetAssets();
+    g_idle0 = n[0]; g_idle1 = n[1]; g_happy = n[2];
+    for (int i = 0; i < 4; ++i) g_walk[i] = n[3 + i];
+    for (int i = 0; i < 3; ++i) g_squat[i] = n[7 + i];
+    // 抚摸/悬挂帧可以省，缺了就用内建那三张（肤色不一致但至少行为不丢）
+    g_pet0 = LoadPngFile(SkinPicPath(dir, L"pet0")); if (!g_pet0) g_pet0 = LoadPngResource(IDR_PET0);
+    g_pet1 = LoadPngFile(SkinPicPath(dir, L"pet1")); if (!g_pet1) g_pet1 = LoadPngResource(IDR_PET1);
+    g_pet2 = LoadPngFile(SkinPicPath(dir, L"pet2")); if (!g_pet2) g_pet2 = LoadPngResource(IDR_PET2);
+    // 音效：皮肤包给了就整套换掉，没给就继续用内建的（换之前先释放旧缓冲，避免泄漏）
+    FreeSoundBuffers();
+    if (LoadWavFile(dir + L"meow.wav", &g_meow, &g_meowSize)) { /* 用皮肤的喵叫 */ }
+    else LoadMeow();
+    BuildMeowVolume();
+    if (!LoadWavFile(dir + L"purr.wav", &g_purr, &g_purrSize)) LoadPurr();
+    g_skinName = name;
+    SkinSetSaved(name);
+    return true;
+}
+
+static void SkinList(std::vector<std::wstring>& out) {
+    out.clear();
+    std::wstring root = SkinRoot();
+    CreateDirectoryW(root.c_str(), NULL);
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileW((root + L"*").c_str(), &fd);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (fd.cFileName[0] == L'.') continue;
+            out.push_back(fd.cFileName);
+        }
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+}
+
+// 皮肤目录里 skin.ini 的 name= 优先，其次用目录名
+static std::wstring SkinDisplayName(const std::wstring& dirName) {
+    std::wstring ini = SkinRoot() + dirName + L"\\skin.ini";
+    HANDLE f = CreateFileW(ini.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        char buf[512] = {0};
+        DWORD got = 0;
+        ReadFile(f, buf, sizeof(buf) - 1, &got, NULL);
+        CloseHandle(f);
+        std::string s(buf);
+        size_t p = s.find("name=");
+        if (p != std::string::npos) {
+            size_t e = s.find_first_of("\r\n", p);
+            std::string v = s.substr(p + 5, (e == std::string::npos) ? std::string::npos : e - p - 5);
+            if (!v.empty()) {
+                std::wstring w;
+                MultiByteToWideChar(CP_UTF8, 0, v.c_str(), -1, NULL, 0);
+                int n = (int)v.size() + 1; wchar_t* t = new wchar_t[n];
+                MultiByteToWideChar(CP_UTF8, 0, v.c_str(), -1, t, n);
+                w = t; delete[] t;
+                return w;
+            }
+        }
+    }
+    return dirName;
+}
+
+// 导入 .daju-skin（ZIP）：解到 data\skins\<包名>\，Windows 10/11 自带 tar.exe 能解 zip
+static bool ImportSkinPack(HWND owner) {
+    wchar_t path[MAX_PATH] = {0};
+    OPENFILENAMEW o; ZeroMemory(&o, sizeof(o));
+    o.lStructSize = sizeof(o); o.hwndOwner = owner;
+    o.lpstrFilter = L"大橘皮肤包 (*.daju-skin;*.zip)\0*.daju-skin;*.zip\0所有文件 (*.*)\0*.*\0";
+    o.lpstrFile = path; o.nMaxFile = MAX_PATH;
+    o.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    o.lpstrTitle = L"选择皮肤包";
+    if (!GetOpenFileNameW(&o)) return false;
+    std::wstring p = path;
+    std::wstring file = p.substr(p.find_last_of(L"\\/") + 1);
+    size_t dot = file.find_last_of(L'.');
+    std::wstring name = (dot == std::wstring::npos) ? file : file.substr(0, dot);
+    if (name.empty()) name = L"skin";
+    std::wstring dest = SkinRoot() + name + L"\\";
+    CreateDirectoryW(SkinRoot().c_str(), NULL);
+    CreateDirectoryW(dest.c_str(), NULL);
+    std::wstring cmd = L"tar.exe -xf \"" + p + L"\" -C \"" + dest + L"\"";
+    STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end()); cmdBuf.push_back(L'\0');   // CreateProcessW 要可写命令行
+    if (!CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        MessageBoxW(owner, L"调用系统解压失败。可以手动把皮肤包的 zip 解开，复制到 data\\skins 目录里。",
+                    L"大橘皮肤", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, 20000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    if (code != 0) {
+        MessageBoxW(owner, L"皮肤包解压失败（可能不是有效的 daju-skin 包）。", L"大橘皮肤", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    LogEvent(std::wstring(L"皮肤：导入 ") + name);
     return true;
 }
 
@@ -1863,6 +2072,7 @@ static const std::wstring& SelfExe() {
     return p;
 }
 static std::wstring DP(const std::wstring& name) { return g_dataDir + name; }
+static std::wstring SkinRoot() { return g_dataDir + L"skins\\"; }   // build29.4：皮肤目录（g_dataDir 到位后才定义）
 static std::wstring AP(const std::wstring& name) { return g_baseDir + name; }
 
 // ---------- build19：自身资源曲线采样 ----------
@@ -4161,13 +4371,13 @@ static int PetRegionAt(int cx, int cy) {
 
 static bool PetHoldActive() { return g_purrOn || g_petUntil > GetTickCount64(); }
 
-static void EnterPurr(int holdMs = PURR_HOLD_MS) {
+static void EnterPurr(int holdMs = PURR_HOLD_MS, const wchar_t* why = L"连摸三次") {
     ULONGLONG now = GetTickCount64();
     g_purrOn = true; g_purrUntil = now + (ULONGLONG)holdMs; g_purrLastPlay = 0;
     g_petUntil = 0; g_petJitUntil = 0; g_petCount = 0;
     PlayPurr();
     ShowBubble(L"呼噜呼噜呼噜……", 260);
-    LogEvent(L"抚摸：连摸三次进入呼噜态（10 秒后回待机）");
+    LogEvent(std::wstring(L"抚摸：") + why + L"进入呼噜态（10 秒后回待机）");
     BootMark(L"pet_purr_on");
 }
 
@@ -4175,7 +4385,7 @@ static void PetStroke(int r) {
     ULONGLONG now = GetTickCount64();
     if (g_purrOn) { g_purrUntil = now + PURR_HOLD_MS; return; }   // 呼噜中继续摸只续时，不重复表现
     // build29.3（3.4）：80 点解锁「呼噜撒娇」——摸一下背就直接整段呼噜
-    if (r == 1 && AffUnlockCount() >= 4) { EnterPurr(); if (g_hwnd) Redraw(g_hwnd); return; }
+    if (r == 1 && AffUnlockCount() >= 4) { EnterPurr(PURR_HOLD_MS, L"好感度 80 解锁摸背"); if (g_hwnd) Redraw(g_hwnd); return; }
     if (g_petLastStroke && now - g_petLastStroke > (ULONGLONG)PET_COMBO_MS) g_petCount = 0;
     g_petLastStroke = now;
     if (++g_petCount >= 3) { EnterPurr(); if (g_hwnd) Redraw(g_hwnd); return; }
@@ -4489,15 +4699,19 @@ static void DrawBubble(Graphics& g, int size) {
 // ---------- 重绘 ----------
 // 预缩放帧缓存：同一张源帧 + 同一尺寸 + 同一朝向，缩放结果只算一次。
 // 走路时每 3 帧才换一次图，命中率极高；每帧只剩一次 1:1 位图拷贝。
+static Bitmap* s_scaleCache = NULL;      // build29.4：提到文件作用域，换皮肤时能整体作废
+static ULONG_PTR s_scaleKey = 0;
+static int s_scaleSize = 0;
+static bool s_scaleMirror = false;
+static void ResetScaledFrameCache() {
+    if (s_scaleCache) { delete s_scaleCache; s_scaleCache = NULL; }
+    s_scaleKey = 0; s_scaleSize = 0; s_scaleMirror = false;
+}
 static Bitmap* ScaledFrame(Bitmap* src, int size, bool mirror) {
-    static Bitmap* cache = NULL;
-    static ULONG_PTR ckey = 0;
-    static int csize = 0;
-    static bool cmirror = false;
     ULONG_PTR key = (ULONG_PTR)src;
-    if (cache && ckey == key && csize == size && cmirror == mirror) return cache;
-    if (cache) { delete cache; cache = NULL; }
-    cache = new Bitmap(size, size, PixelFormat32bppPARGB);
+    if (s_scaleCache && s_scaleKey == key && s_scaleSize == size && s_scaleMirror == mirror) return s_scaleCache;
+    if (s_scaleCache) { delete s_scaleCache; s_scaleCache = NULL; }
+    Bitmap* cache = (s_scaleCache = new Bitmap(size, size, PixelFormat32bppPARGB));
     {
         Graphics g2(cache);
         g2.Clear(Color(0, 0, 0, 0));
@@ -4506,7 +4720,7 @@ static Bitmap* ScaledFrame(Bitmap* src, int size, bool mirror) {
         g2.DrawImage(src, RectF(0, 0, (float)size, (float)size), 0, 0,
                      (float)src->GetWidth(), (float)src->GetHeight(), UnitPixel);
     }
-    ckey = key; csize = size; cmirror = mirror;
+    s_scaleKey = key; s_scaleSize = size; s_scaleMirror = mirror;
     return cache;
 }
 
@@ -5594,6 +5808,29 @@ static void LeaveFocus(HWND hwnd);
 static const std::vector<GlassCtrl>& PocketControls();
 
 // 右键一级菜单（毛玻璃面板）控件清单
+// ---------- build29.4：大橘皮肤面板（460×400） ----------
+// 第 0 行固定是「内建大橘」，后面按 data\skins 下实际存在的目录顺序排；文字在绘制时动态拼（带「当前」标记）
+static const std::vector<GlassCtrl>& SkinControls() {
+    static std::vector<GlassCtrl> v;
+    if (v.empty()) {
+        v.push_back({GC::LABEL, 0, {20,12,300,36}, L"大橘皮肤", NULL});
+        for (int i = 0; i < 6; ++i)
+            v.push_back({GC::BUTTON, IDC_SKIN_ROW0 + i, {20, 44 + 32 * i, 440, 74 + 32 * i}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_SKIN_IMPORT, {20,246,220,276}, L"导入皮肤包", NULL});
+        v.push_back({GC::BUTTON, IDC_SKIN_DIR,    {240,246,440,276}, L"打开皮肤目录", NULL});
+        v.push_back({GC::BUTTON, IDC_SKIN_CLOSE,  {20,318,440,352}, L"关闭", NULL});
+    }
+    return v;
+}
+static std::wstring SkinRowText(int idx) {
+    if (idx == 0) return g_skinName.empty() ? L"内建大橘（当前）" : L"内建大橘";
+    int k = idx - 1;
+    if (k < 0 || k >= (int)g_skinsList.size()) return L"";
+    std::wstring disp = SkinDisplayName(g_skinsList[k]);
+    if (g_skinName == g_skinsList[k]) disp += L"（当前）";
+    return disp;
+}
+
 static const std::vector<GlassCtrl>& MenuControls() {
     static std::vector<GlassCtrl> v;
     if (v.empty()) {
@@ -5623,8 +5860,11 @@ static const std::vector<GlassCtrl>& MenuControls() {
         v.push_back({GC::BUTTON, IDM_BROWSER,   {240,368,440,398}, L"大橘浏览器", NULL});
         // build25.5：AI 对话解封。左列 368 这一格原本空着，正好放回来（不挤占好感度那格）
         v.push_back({GC::BUTTON, IDM_AI,        {20,368,220,398}, L"AI 对话", NULL});
-        v.push_back({GC::BUTTON, IDM_IMPORT,    {20,404,440,434}, L"导入数据（换机恢复）", NULL});   // build26
-        v.push_back({GC::BUTTON, IDM_EXIT,      {20,440,440,474}, L"退出", NULL});   // 跨两列底部
+        // build29.4：新增一行（404..434）——左「静音」开关、右「皮肤」。导入/退出整体下移 36px，高度 496→532
+        v.push_back({GC::BUTTON, IDM_SILENT,    {20,404,220,434}, L"", NULL});          // 动态：静音开/关
+        v.push_back({GC::BUTTON, IDM_SKIN,      {240,404,440,434}, L"大橘皮肤", NULL});
+        v.push_back({GC::BUTTON, IDM_IMPORT,    {20,440,440,470}, L"导入数据（换机恢复）", NULL});   // build26
+        v.push_back({GC::BUTTON, IDM_EXIT,      {20,476,440,510}, L"退出", NULL});   // 跨两列底部
         v.push_back({GC::BUTTON, IDC_MENU_CLOSE, {416,15,442,41}, L"", NULL});   // 右上角圆形关闭钮
     }
     return v;
@@ -7489,6 +7729,7 @@ static void RenderGlassSheet(HWND hwnd) {
         else if (kind == SheetKind::ANNIVERSARY) list = &AnnivControls();
         else if (kind == SheetKind::CLIPBOARD) list = &ClipControls();
         else if (kind == SheetKind::MENU) list = &MenuControls();
+        else if (kind == SheetKind::SKIN) list = &SkinControls();
         else if (kind == SheetKind::AI) list = &AIControls();
         else if (kind == SheetKind::AIMODE) list = &AiModeControls();
         else if (kind == SheetKind::FOCUS) list = &FocusControls();
@@ -7499,10 +7740,16 @@ static void RenderGlassSheet(HWND hwnd) {
         g_uiScale = (kind == SheetKind::HOME && g_homeMax) ? g_homeScale : 1.0f;
         if (list) for (const auto& c : *list) {
             if (kind == SheetKind::NOTEBOOK && c.id == IDC_NOTE_TEXT) continue;
+            if (kind == SheetKind::SKIN && c.id >= IDC_SKIN_ROW0 && c.id <= IDC_SKIN_ROW5) {
+                GlassCtrl t = c; t.text = SkinRowText(c.id - IDC_SKIN_ROW0); DrawGlassCtrl(g, t);
+                continue;
+            }
             if (kind == SheetKind::MENU && c.id == IDM_TOGGLE_WALK) { GlassCtrl t = c; t.text = g_userStopped ? L"开始走动" : L"停止走动"; DrawGlassCtrl(g, t); }
             else if (kind == SheetKind::MENU && c.id == IDM_FOCUS) { GlassCtrl t = c; t.text = FocusModeText(); DrawGlassCtrl(g, t); }
             else if (kind == SheetKind::MENU && c.id == IDM_AFFECTION) { GlassCtrl t = c; t.text = AffectionText(); DrawGlassCtrl(g, t); }
             else if (kind == SheetKind::MENU && c.id == IDM_TOMATO) { GlassCtrl t = c; t.text = TomatoText(); DrawGlassCtrl(g, t); }
+            else if (kind == SheetKind::MENU && c.id == IDM_SILENT) { GlassCtrl t = c; t.text = IsSilent() ? L"静音：已开（全无声）" : L"静音：关"; DrawGlassCtrl(g, t); }
+            else if (kind == SheetKind::MENU && c.id == IDM_SKIN) { GlassCtrl t = c; t.text = g_skinName.empty() ? L"大橘皮肤（内建）" : L"皮肤：" + SkinDisplayName(g_skinName); DrawGlassCtrl(g, t); }
             else if (kind == SheetKind::MENU && c.id == IDC_MENU_CLOSE) DrawMenuClose(g, c.r);
             else DrawGlassCtrl(g, c);
             // build21：键盘焦点框（大面板专用）
@@ -7550,6 +7797,7 @@ static int HitGlass(HWND hwnd, POINT pt) {
     else if (kind == SheetKind::ANNIVERSARY) list = &AnnivControls();
     else if (kind == SheetKind::CLIPBOARD) list = &ClipControls();
     else if (kind == SheetKind::MENU) list = &MenuControls();
+    else if (kind == SheetKind::SKIN) list = &SkinControls();
     else if (kind == SheetKind::BROWSER) {
         RECT wr2; GetClientRect(hwnd, &wr2);
         int W = wr2.right - wr2.left;
@@ -7825,11 +8073,17 @@ static void QuitDajuFully() {
     if (g_hwnd) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);         // 主窗口 WM_CLOSE → DestroyWindow → PostQuitMessage
 }
 
+static void CreateSkinSheet() {
+    if (g_skinWnd) { SetForegroundWindow(g_skinWnd); return; }
+    SkinList(g_skinsList);                       // 每次打开都重扫目录，手工拷进去的皮肤也能看到
+    g_skinWnd = CreateGlassSheet(L"大橘皮肤", 460, 400, SheetKind::SKIN);
+}
+
 static void CreateMenuSheet(POINT pt) {
     if (g_menuWnd) { SetForegroundWindow(g_menuWnd); return; }
     // build26：高度 420→460。新增「导入数据」一行（368..398），退出下移到 404..438，下方留 22px 边距。
     // build25.5：右列再补「大橘浏览器」一格（368..398），导入/退出整体下移 36px，高度 460→496
-    int W = 460, H = 496;
+    int W = 460, H = 532;   // build29.4：多一行「静音/皮肤」，496→532
     RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
     int cx = wa.left + (wa.right - wa.left - W) / 2;   // 固定显示在屏幕中央，不可移动
     int cy = wa.top + (wa.bottom - wa.top - H) / 2;
@@ -11056,6 +11310,42 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     }
                     return 0;
                 }
+            } else if (kind == SheetKind::SKIN) {
+                // build29.4：皮肤面板：点一行即切换，成功才落注册表
+                if (id >= IDC_SKIN_ROW0 && id <= IDC_SKIN_ROW5) {
+                    int idx = id - IDC_SKIN_ROW0;
+                    std::wstring target;
+                    if (idx >= 1) {
+                        int k = idx - 1;
+                        if (k >= (int)g_skinsList.size()) { RenderGlassSheet(hwnd); return 0; }
+                        target = g_skinsList[k];
+                    }
+                    std::wstring err;
+                    if (ApplySkin(target, err)) {
+                        LogEvent(target.empty() ? L"皮肤：切回内建大橘" : (L"皮肤：切换到 " + target));
+                        ShowBubble(target.empty() ? L"换回内建大橘啦" : L"换好皮肤啦，看看合不合身", 120);
+                        if (g_hwnd) Redraw(g_hwnd);
+                    } else {
+                        MessageBoxW(hwnd, err.c_str(), L"大橘皮肤", MB_OK | MB_ICONWARNING);
+                    }
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                }
+                if (id == IDC_SKIN_IMPORT) {
+                    if (ImportSkinPack(hwnd)) {
+                        SkinList(g_skinsList);
+                        ShowBubble(L"皮肤包导进来了，点它的名字就能换", 130);
+                    }
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                }
+                if (id == IDC_SKIN_DIR) {
+                    CreateDirectoryW(SkinRoot().c_str(), NULL);
+                    ShellExecuteW(hwnd, L"open", SkinRoot().c_str(), NULL, NULL, SW_SHOWNORMAL);
+                    return 0;
+                }
+                if (id == IDC_SKIN_CLOSE) { DestroyWindow(hwnd); return 0; }
+                return 0;
             } else if (kind == SheetKind::CLIPBOARD) {
                 // build22：每根小条就是一个按钮，点它立刻把该条写回系统剪贴板
                 // build25：单击=复制，双击=复制并粘贴回上一个窗口
@@ -11168,6 +11458,15 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                                 g_mode = Mode::IDLE; g_sitAnim = 0; g_sitTick = 0;
                             }
                             Redraw(g_hwnd); break;
+                        case IDM_SILENT: {   // build29.4：全局静音（喵叫/呼噜/播报一起关）
+                            bool on = !IsSilent();
+                            SetSilent(on); g_silent = on;
+                            if (g_purrOn && on) { g_purrOn = false; g_purrUntil = 0; }   // 静音时立刻停掉正在播的呼噜
+                            if (on) PlaySoundW(NULL, NULL, 0);                            // 掐断当前正在播的声音
+                            ShowBubble(on ? L"静音啦，一点声音都不出" : L"声音回来啦", 110);
+                            break;
+                        }
+                        case IDM_SKIN: CreateSkinSheet(); break;   // build29.4：皮肤面板
                         case IDM_FEED:
                             g_feedMove = false; g_feedTimeout = 0; g_feedPath.clear();   // 取消残留投喂
                             PlayMeow(); g_mode = Mode::HAPPY; g_happyT = 75; g_feedT = 75; Redraw(g_hwnd); FeedGained(); break;
@@ -11426,12 +11725,13 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (g_clipWnd == hwnd)  g_clipWnd = NULL;
             if (g_pocketWnd == hwnd) g_pocketWnd = NULL;
             if (g_overviewWnd == hwnd) g_overviewWnd = NULL;
+            if (g_skinWnd == hwnd)  g_skinWnd = NULL;   // build29.4
             if (g_aiWnd == hwnd)    { g_aiWnd = NULL; KillTimer(hwnd, 30); }
             if (g_focusWnd == hwnd) g_focusWnd = NULL;
             if (g_browserWnd == hwnd) g_browserWnd = NULL;   // build25.5
             if (g_focusEdit == hwnd) g_focusEdit = NULL;
             FreePanelBg(hwnd);   // 该面板销毁，释放它自己的静态背景
-            if (g_hwnd && !g_focusActive && !g_homeWnd && !g_alarmWnd && !g_calWnd && !g_noteWnd && !g_menuWnd && !g_resWnd && !g_weatherWnd && !g_todoWnd && !g_annivWnd && !g_stickyHistWnd && !g_clipWnd && !g_aiWnd && !g_focusWnd && !g_overviewWnd && !g_browserWnd) {   // 所有面板关闭后恢复桌宠（收缩态例外）
+            if (g_hwnd && !g_focusActive && !g_homeWnd && !g_alarmWnd && !g_calWnd && !g_noteWnd && !g_menuWnd && !g_resWnd && !g_weatherWnd && !g_todoWnd && !g_annivWnd && !g_stickyHistWnd && !g_clipWnd && !g_aiWnd && !g_focusWnd && !g_overviewWnd && !g_browserWnd && !g_skinWnd) {   // 所有面板关闭后恢复桌宠（收缩态例外）
                 ShowWindow(g_hwnd, SW_SHOW);
                 Redraw(g_hwnd);
             }
@@ -12710,6 +13010,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     if (!LoadAllAssets()) { MessageBoxW(NULL, L"素材加载失败，请重新安装。", L"大橘", MB_OK|MB_ICONERROR); GdiplusShutdown(g_gdiplusToken); return 1; }
     LoadMeow();
     LoadPurr();           // build29.3：抚摸反应呼噜音效
+    {   // build29.4：恢复上次选的皮肤；皮肤目录不存在/缺帧时静默回落到内建，不弹框打断启动
+        std::wstring sk = SkinGetSaved();
+        if (!sk.empty()) {
+            std::wstring err;
+            if (ApplySkin(sk, err)) BootMark(L"skin_loaded");
+            else { std::wstring lg = L"皮肤加载失败，回落到内建："; lg += err; LogEvent(lg); ApplySkin(L"", err); }
+        } else g_skinName.clear();
+    }
     g_affSeen = AffUnlockCount();   // build29.3（3.4）：启动时把已达成的档位记为"已见"，不补发历史提示
     LoadPomoCfg();        // build25：先读番茄钟配置（档位/累计），LoadTomatoState 要靠档位反推起点
     LoadSummaryStat();    // build25：今日小结的喝水/久坐次数（跨天自动清零）
