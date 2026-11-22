@@ -56,7 +56,13 @@ static void CertShowPendingWarn();
 static bool CertErrFallback(const std::wstring& url);
 static std::wstring g_pendingBuiltin;
 static std::wstring g_certPending, g_certPendingKey;
-static std::set<std::wstring> g_certAllow;   // 已点「确定访问」的 host:port（本次会话内）
+static std::set<std::wstring> g_certAllow;   // 已点「确定访问」的 host:port#证书指纹
+static bool g_certLoaded = false;            // 是否已从注册表读过放行名单（避免每次导航都读盘）
+static void CertAllowLoad();                 // HKCU\Software\DajuPet\CertAllow → g_certAllow
+static void CertAllowSave(const std::wstring& key);
+static void CertAllowClearAll();
+static int CertAllowCount();
+static std::wstring CertAllowSummary();      // 设置页里那一行「已放行」摘要
 static bool HttpGetBody(const std::wstring& url, std::wstring& body);
 // ---- build26.5：Agent 三档权限（定义在文件末尾，MsgEv 要用到其中几个）----
 #define AGM_ASK   0u   // 始终询问
@@ -1496,6 +1502,13 @@ static std::wstring SettingsHtml() {
                   EscapeHtml(sc.url) + L"</span><button class=\"del\" onclick=\"send('shortcut-del:" +
                   std::to_wstring(i) + L"')\">删除</button></div>";
     }
+    // 证书放行摘要：条数 + 前几个站点（设置页一眼能看到自己放行过谁）
+    CertAllowLoad();
+    std::wstring certLine;
+    if (CertAllowCount() > 0)
+        certLine = std::to_wstring(CertAllowCount()) + L" 条 · " + CertAllowSummary();
+    else
+        certLine = L"无";
 
     std::wstring h = LR"HTML(<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>大橘浏览器设置</title>
@@ -1572,6 +1585,11 @@ __ROWS__
 <div class="opts"><label class="opt"><input type="checkbox" id="inco" __INCO__ onchange="send('incognito:'+(this.checked?1:0))">不记录浏览历史（下载记录照常保存）</label></div>
 <div class="note">开启后：访问过的网页、下载条目都不再写入本机配置；下载的文件本身照常保存。收藏夹不受影响。</div></div>
 
+<div class="sec"><h2>安全 · 证书放行</h2>
+<div class="note" style="margin:0 0 10px">点过「确定访问」的自签 / 不受信任证书会记在这里，重启浏览器仍生效。放行绑定到证书指纹，对方换了证书就要重新确认。</div>
+<div class="row"><span class="nm">已放行</span><span class="ur">__CERT__</span>
+<button class="del" onclick="send('cert:clearall')">全部清除</button></div></div>
+
 <div class="sec"><h2>网页信息保存</h2>
 <div class="btns"><button class="btn danger" onclick="send('clear:all')">一键清空收藏 / 历史 / 下载记录</button></div>
 <div class="note">只清本机保存的这三类记录，不动浏览器缓存文件、不动下载好的文件。</div></div>
@@ -1590,6 +1608,7 @@ function addShortcut(){
     ReplaceAll(h, L"__WP__", wpHtml);
     ReplaceAll(h, L"__SOLID__", g_cfg.solid);
     ReplaceAll(h, L"__ROWS__", scRows);
+    ReplaceAll(h, L"__CERT__", EscapeHtml(certLine));
     ReplaceAll(h, L"__INCO__", g_cfg.incognito ? L"checked" : L"");
     ReplaceAll(h, L"__FBAR__", g_cfg.favbar ? L"checked" : L"");
     ReplaceAll(h, L"__SESS__", g_cfg.sessionOn ? L"checked" : L"");
@@ -2257,9 +2276,14 @@ struct MsgEv : Cb<ICoreWebView2WebMessageReceivedEventHandler> {
         } else if (m == L"cert:go") {
             std::wstring u = g_certPending, k = g_certPendingKey;
             g_certPending.clear(); g_certPendingKey.clear();
-            if (!u.empty()) { g_certAllow.insert(k); Blog("cert allow %s", W2A(u).c_str()); NavToUrl(u); }
+            // 放行要落盘：绑定 host:port + 证书指纹，重启后仍有效（可在设置里一键清空）
+            if (!u.empty()) { g_certAllow.insert(k); CertAllowSave(k); Blog("cert allow %s", W2A(u).c_str()); NavToUrl(u); }
         } else if (m == L"cert:home") {
             g_certPending.clear(); g_certPendingKey.clear(); GoHome();
+        } else if (m == L"cert:clearall") {
+            CertAllowClearAll();
+            PageToast(L"证书放行记录已清空，下次访问会重新确认");
+            RefreshSettings();
         } else if (StartsWith(m, L"agent:save:")) {      // agent:save:<mode>:<mask>
             std::wstring rest = m.substr(11);
             size_t c = rest.find(L':');
@@ -5130,8 +5154,11 @@ static void CertWarnPage(const CertProbe& cp, const std::wstring& u) {
     if (!cp.subject.empty()) h += L"<div class='kv'>主体：<b>" + cp.subject + L"</b></div>";
     if (!cp.issuer.empty())  h += L"<div class='kv'>颁发者：<b>" + cp.issuer + L"</b></div>";
     if (!cp.valid.empty())   h += L"<div class='kv'>有效期：<b>" + cp.valid + L"</b></div>";
+    if (!cp.fp.empty())      h += L"<div class='kv'>证书指纹（SHA-256）：<b>" + cp.fp.substr(0, 32) + L"…</b></div>";
     h += L"<div class='kv' style='margin-top:12px'>如果你很清楚自己在访问什么（例如自家的 NAS / 路由器 / 打印机），"
-         L"可以点「确定访问」继续；不确定就点「回首页」。</div><br>"
+         L"可以点「确定访问」继续；不确定就点「回首页」。</div>"
+         L"<div class='kv' style='color:#8E8E8E'>点过「确定访问」后，这本证书会被记住（重启浏览器仍生效），"
+         L"可在 设置 → 安全 · 证书放行 里清除；对方换了证书，这张警告页会重新出现。</div><br>"
          L"<button onclick=\"chrome.webview.postMessage('cert:go')\">确定访问</button>"
          L"<button class='ghost' onclick=\"chrome.webview.postMessage('cert:home')\">回首页</button></div>";
     g_curKind = L"certwarn";
@@ -5146,7 +5173,78 @@ static std::wstring CertKeyOf(const std::wstring& host, INTERNET_PORT port, cons
     return host + L":" + std::to_wstring((int)port) + L"#" +
            (cp.fp.empty() ? std::wstring(L"nofp") : cp.fp);
 }
+
+// ---- 放行名单持久化 ----
+// 老实现只放内存里（进程一退就清空），重启后同一个自签站点又要重新点一次同意。
+// 现在落 HKCU\Software\DajuPet\CertAllow：值名 = 放行键（host:port#证书SHA256），值 = 放行时间。
+// 只认「这一本证书」：换证（中间人、设备重签、证书过期）指纹就变，会重新弹警告页。
+// 用户可在 设置 → 安全 · 证书放行 里一键清空。
+static const wchar_t* kCertAllowKey = L"Software\\DajuPet\\CertAllow";
+
+static void CertAllowLoad() {
+    if (g_certLoaded) return;
+    g_certLoaded = true;
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kCertAllowKey, 0, KEY_READ, &k) != ERROR_SUCCESS) return;
+    wchar_t name[520]; BYTE data[80];
+    for (DWORD i = 0; ; ++i) {
+        DWORD nlen = (DWORD)(sizeof(name) / sizeof(name[0]));
+        DWORD dlen = sizeof(data); DWORD type = 0;
+        LONG r = RegEnumValueW(k, i, name, &nlen, nullptr, &type, data, &dlen);
+        if (r != ERROR_SUCCESS) break;
+        if (nlen > 0) g_certAllow.insert(std::wstring(name, nlen));
+    }
+    RegCloseKey(k);
+    if (!g_certAllow.empty()) Blog("cert allow loaded n=%d", (int)g_certAllow.size());
+}
+
+static void CertAllowSave(const std::wstring& key) {
+    HKEY k = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kCertAllowKey, 0, nullptr, 0,
+                        KEY_WRITE, nullptr, &k, nullptr) != ERROR_SUCCESS) return;
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t ts[40];
+    swprintf(ts, 40, L"%04d-%02d-%02d %02d:%02d:%02d",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    RegSetValueExW(k, key.c_str(), 0, REG_SZ, (const BYTE*)ts,
+                   (DWORD)((wcslen(ts) + 1) * sizeof(wchar_t)));
+    RegCloseKey(k);
+}
+
+static void CertAllowClearAll() {
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kCertAllowKey, 0, KEY_READ | KEY_WRITE, &k) == ERROR_SUCCESS) {
+        wchar_t name[520];
+        for (;;) {
+            DWORD nlen = (DWORD)(sizeof(name) / sizeof(name[0]));
+            if (RegEnumValueW(k, 0, name, &nlen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            RegDeleteValueW(k, name);
+        }
+        RegCloseKey(k);
+    }
+    g_certAllow.clear();
+    g_certLoaded = true;
+    Blog("cert allow cleared");
+}
+
+static int CertAllowCount() { return (int)g_certAllow.size(); }
+
+static std::wstring CertAllowSummary() {
+    if (g_certAllow.empty()) return L"无";
+    std::wstring s; int n = 0;
+    for (const auto& k : g_certAllow) {
+        if (n >= 3) break;
+        std::wstring host = k.substr(0, k.find(L'#'));
+        if (!s.empty()) s += L"、";
+        s += host;
+        ++n;
+    }
+    if (CertAllowCount() > 3) s += L" 等 " + std::to_wstring(CertAllowCount()) + L" 个站点";
+    return s;
+}
+
 static bool CertGate(const std::wstring& u) {
+    CertAllowLoad();
     std::wstring scheme, host, path; INTERNET_PORT port = 0; bool hasPort = false;
     if (!ParseUrlParts(u, scheme, host, port, hasPort)) return true;
     if (scheme != L"https") return true;
@@ -5169,6 +5267,7 @@ static bool CertGate(const std::wstring& u) {
 
 // ---- 内核证书错误自管：决策 / 换页 / 兜底 ----
 static int CertKernelDecide(const std::wstring& uri) {
+    CertAllowLoad();
     std::wstring scheme, host, path; INTERNET_PORT port = 0; bool hasPort = false;
     if (!ParseUrlParts(uri, scheme, host, port, hasPort)) return 0;
     if (scheme != L"https") return 0;
@@ -5199,6 +5298,7 @@ static void CertShowPendingWarn() {
 
 // 导航完成时兜底：内核已经报证书错误（这时可能闪出过微软原生页），立刻换成大橘警告页
 static bool CertErrFallback(const std::wstring& url) {
+    CertAllowLoad();
     std::wstring scheme, host, path; INTERNET_PORT port = 0; bool hasPort = false;
     if (!ParseUrlParts(url, scheme, host, port, hasPort)) return false;
     if (scheme != L"https") return false;

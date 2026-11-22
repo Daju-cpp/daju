@@ -7,7 +7,9 @@
 
 #include "ai_engine.h"
 #include <windows.h>
+#include <wincrypt.h>
 #include <wininet.h>
+#include <cwctype>
 #include <cstdio>
 #include <cwchar>
 #include <string>
@@ -37,11 +39,83 @@ static void RegWriteStr(const wchar_t* name, const std::wstring& v) {
     }
 }
 
+// ---------- API Key 存储：DPAPI 加密 ----------
+// 旧版把 Key 明文写在 HKCU\Software\DajuPet\AI\ApiKey（REG_SZ），任何能读 HKCU 的进程都能拿走。
+// 现在写 REG_BINARY + CryptProtectData（绑定当前用户与本机）；读到旧的 REG_SZ 明文会自动
+// 重写成密文，用户不需要重新填 Key。
+static bool DpapiProtect(const std::wstring& plain, std::vector<BYTE>& out) {
+    out.clear();
+    if (plain.empty()) return true;
+    DATA_BLOB in = { (DWORD)(plain.size() * sizeof(wchar_t)), (BYTE*)plain.data() };
+    DATA_BLOB enc = { 0, nullptr };
+    if (!CryptProtectData(&in, L"DajuPet AI Key", nullptr, nullptr, nullptr,
+                          CRYPTPROTECT_UI_FORBIDDEN, &enc)) return false;
+    out.assign(enc.pbData, enc.pbData + enc.cbData);
+    LocalFree(enc.pbData);
+    return true;
+}
+
+static std::wstring DpapiUnprotect(const BYTE* p, DWORD n) {
+    if (!p || n == 0) return L"";
+    DATA_BLOB in = { n, (BYTE*)p };
+    DATA_BLOB dec = { 0, nullptr };
+    if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr,
+                            CRYPTPROTECT_UI_FORBIDDEN, &dec)) return L"";
+    std::wstring s((wchar_t*)dec.pbData, dec.cbData / sizeof(wchar_t));
+    LocalFree(dec.pbData);
+    return s;
+}
+
+static void RegWriteApiKey(const std::wstring& v) {
+    std::vector<BYTE> blob;
+    if (!DpapiProtect(v, blob)) { RegWriteStr(L"ApiKey", v); return; }   // 加密失败别把 Key 弄丢
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, AI_REG_KEY, 0, NULL, REG_OPTION_NON_VOLATILE,
+                        KEY_SET_VALUE, NULL, &k, NULL) != ERROR_SUCCESS) return;
+    if (blob.empty()) RegDeleteValueW(k, L"ApiKey");
+    else RegSetValueExW(k, L"ApiKey", 0, REG_BINARY, blob.data(), (DWORD)blob.size());
+    RegCloseKey(k);
+}
+
+static std::wstring RegReadApiKey() {
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, AI_REG_KEY, 0, KEY_READ, &k) != ERROR_SUCCESS) return L"";
+    BYTE buf[4096]; DWORD sz = sizeof(buf); DWORD type = 0;
+    LONG r = RegQueryValueExW(k, L"ApiKey", NULL, &type, buf, &sz);
+    RegCloseKey(k);
+    if (r != ERROR_SUCCESS) return L"";
+    if (type == REG_BINARY) return DpapiUnprotect(buf, sz);
+    if (type == REG_SZ) {
+        std::wstring legacy((const wchar_t*)buf);        // 旧明文
+        if (!legacy.empty()) RegWriteApiKey(legacy);     // 一次性迁移成密文
+        return legacy;
+    }
+    return L"";
+}
+
+// 明文 http 只允许本机 / 内网：这些地址本来就在同一台机器或同一网段。
+// 把 Key 发往公网 http:// 等于在链路上广播，同网段抓包就能拿走。
+static bool IsLoopbackOrLan(const std::wstring& host) {
+    std::wstring h;
+    h.reserve(host.size());
+    for (wchar_t c : host) h.push_back((wchar_t)towlower(c));
+    if (h == L"localhost" || h == L"127.0.0.1" || h == L"0.0.0.0" ||
+        h == L"::1" || h == L"[::1]") return true;
+    unsigned a = 0, b = 0, c2 = 0, d = 0;
+    if (swscanf(h.c_str(), L"%u.%u.%u.%u", &a, &b, &c2, &d) == 4) {
+        if (a == 10) return true;
+        if (a == 192 && b == 168) return true;
+        if (a == 172 && b >= 16 && b <= 31) return true;
+        if (a == 169 && b == 254) return true;
+    }
+    return false;
+}
+
 AiConfig AiLoadConfig() {
     AiConfig c;
     c.engine   = _wtoi(RegReadStr(L"Engine", L"0").c_str());
     c.baseUrl  = RegReadStr(L"BaseUrl", L"https://api.deepseek.com");
-    c.apiKey   = RegReadStr(L"ApiKey",  L"");
+    c.apiKey   = RegReadApiKey();
     c.model    = RegReadStr(L"Model",   L"deepseek-chat");
     return c;
 }
@@ -50,7 +124,7 @@ void AiSaveConfig(const AiConfig& cfg) {
     wchar_t e[8]; swprintf(e, 8, L"%d", cfg.engine);
     RegWriteStr(L"Engine",  e);
     RegWriteStr(L"BaseUrl", cfg.baseUrl);
-    RegWriteStr(L"ApiKey",  cfg.apiKey);
+    RegWriteApiKey(cfg.apiKey);
     RegWriteStr(L"Model",   cfg.model);
 }
 
@@ -201,6 +275,7 @@ static bool AiHttpGetAuth(const std::wstring& url, const std::wstring& token,
                           std::string& outBody, DWORD timeoutMs) {
     AiUrl u;
     if (!AiParseUrl(url, u)) return false;
+    if (!u.secure && !IsLoopbackOrLan(u.host)) return false;   // 公网明文不送 Bearer
     HINTERNET hNet = InternetOpenW(L"大橘桌宠/1.0 (AI)", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
     if (!hNet) return false;
     InternetSetOptionW(hNet, INTERNET_OPTION_CONNECT_TIMEOUT, &timeoutMs, sizeof(timeoutMs));
@@ -280,6 +355,12 @@ std::wstring AiChat(const AiConfig& cfg,
 
     AiUrl u;
     if (!AiParseUrl(path, u)) { err = L"接口地址格式错误：" + base; return L""; }
+    // 公网明文 http：Key 会以明文过链路，直接不发。本机 / 内网（Ollama、局域网服务）照旧允许。
+    if (!u.secure && !IsLoopbackOrLan(u.host)) {
+        err = L"接口地址是明文 HTTP（" + base + L"），API Key 会以明文走链路。请改成 https:// 开头，"
+              L"或改用本机 127.0.0.1 / 局域网服务。";
+        return L"";
+    }
 
     std::wstring model = cfg.model;
     if (model.empty()) model = (cfg.engine == 1) ? L"qwen2.5:3b" : L"deepseek-chat";
