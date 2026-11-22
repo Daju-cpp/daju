@@ -185,6 +185,11 @@ static BYTE*    g_meowVolData = NULL;    // 缩放后的 WAV（音量=100 时为
 static DWORD    g_meowVolSize = 0;
 static bool     g_memWarnOn   = true;    // 内存告警气泡开关（关掉只是不弹气泡，降速保护照旧生效）
 static bool     g_quietOn     = false;   // 夜间免打扰：开启后安静时段内不自动喵叫（主动点击/投喂照常出声）
+// build29.5：把"静音开关"升级成 4 档音量（0=静音 1=小声 2=中等 3=大声），喵叫与呼噜一起走同一档，
+// 档位存 HKCU\VolLevel。g_silent 退化为"档位 0"的派生值，所有 Play* 的门控不用改。
+static int      g_volLevel    = 2;       // 默认中等（原先固定 100% 太吵，尤其呼噜）
+static BYTE*    g_purrVolData = NULL;    // 呼噜音量缩放副本（100% 时为 NULL，直接播原声）
+static DWORD    g_purrVolSize = 0;
 static int      g_quietFrom   = 23;      // 安静时段起点（小时，含）
 static int      g_quietTo     = 7;       // 安静时段终点（小时，不含）
 // 当前是否处于安静时段（起点 → 次日终点，跨零点）
@@ -704,7 +709,15 @@ static Bitmap* LoadPngResource(int id) {
     Bitmap* bmp = Bitmap::FromStream(st);
     st->Release();
     GlobalFree(mem);
-    return bmp;
+    // build29.5 修复：GDI+ 的 FromStream 是"懒解码"，Bitmap 内部会保留对 IStream 的引用，
+    // 上面 st->Release()+GlobalFree(mem) 之后那块内存已经还回堆，Bitmap 后续绘制/析构时
+    // 再去读它就变成 use-after-free —— 表面现象是 ucrtbase 里 invalid free / read 0x0，
+    // 而且崩点随机（换皮肤时 delete 掉这批图才踩到）。这里立刻深拷贝成独立位图，
+    // 原对象当场销毁，之后不再依赖那块已被释放的流内存。
+    if (!bmp) return NULL;
+    Bitmap* flat = bmp->Clone(0, 0, (int)bmp->GetWidth(), (int)bmp->GetHeight(), PixelFormat32bppPARGB);
+    delete bmp;
+    return flat;
 }
 
 static bool LoadAllAssets() {
@@ -764,6 +777,7 @@ static bool LoadPurr() {
 //  · 当前皮肤记在 HKCU\Software\DajuPet\Skin，空串 = 内建大橘
 // ============================================================
 static void BuildMeowVolume();       // 定义在后面，这里先声明（换皮肤要重建音量副本）
+static void BuildPurrVolume();       // build29.5：呼噜音量副本，换皮肤/换档都要重建
 static void ResetScaledFrameCache(); // 同上：换皮肤必须清缩放缓存
 static void BootMark(const wchar_t* tag);   // 启动/调试时间轴（定义在后面）
 static std::wstring g_skinName;      // 当前皮肤目录名（空 = 内建）
@@ -800,7 +814,13 @@ static std::wstring SkinPicPath(const std::wstring& dir, const wchar_t* base) {
 }
 static Bitmap* LoadPngFile(const std::wstring& path) {
     if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return NULL;
-    return Bitmap::FromFile(path.c_str());
+    // build29.5 修复：FromFile 同样懒解码，Bitmap 会一直攥着文件句柄和文件内容；
+    // 这里立刻深拷贝独立位图并销毁原对象，皮肤帧不再依赖磁盘文件，换皮肤 delete 时才安全。
+    Bitmap* bmp = Bitmap::FromFile(path.c_str());
+    if (!bmp) return NULL;
+    Bitmap* flat = bmp->Clone(0, 0, (int)bmp->GetWidth(), (int)bmp->GetHeight(), PixelFormat32bppPARGB);
+    delete bmp;
+    return flat;
 }
 static bool LoadWavFile(const std::wstring& path, BYTE** out, DWORD* outSize) {
     if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
@@ -832,6 +852,7 @@ static void FreePetAssets() {
 // 换皮肤/换音效前把旧音频缓冲清掉，避免每换一次泄漏一份
 static void FreeSoundBuffers() {
     if (g_meowVolData) { delete[] g_meowVolData; g_meowVolData = NULL; g_meowVolSize = 0; }
+    if (g_purrVolData) { delete[] g_purrVolData; g_purrVolData = NULL; g_purrVolSize = 0; }
     if (g_meow) { delete[] g_meow; g_meow = NULL; g_meowSize = 0; }
     if (g_purr) { delete[] g_purr; g_purr = NULL; g_purrSize = 0; }
 }
@@ -846,6 +867,7 @@ static bool ApplySkin(const std::wstring& name, std::wstring& err) {
         FreeSoundBuffers();
         LoadMeow(); LoadPurr();
         BuildMeowVolume();
+        BuildPurrVolume();
         g_skinName.clear(); SkinSetSaved(L"");
         return true;
     }
@@ -855,7 +877,14 @@ static bool ApplySkin(const std::wstring& name, std::wstring& err) {
     const wchar_t* bases[] = { L"idle0", L"idle1", L"happy",
                                L"walk0", L"walk1", L"walk2", L"walk3",
                                L"squat0", L"squat1", L"squat2" };
-    for (int i = 0; i < 11; ++i) {
+    // build29.5 修复（夜色蓝猫切皮肤必崩 0xC0000005 的真凶）：
+    // 这里原来是 for (i < 11)，但 bases 只有 10 项。i 走到 10 时 bases[10] 越界，
+    // 读到的是 .rdata 后面一段随机内存，被当成 wchar_t* 拼进路径 → GDI+ 收到野指针路径，
+    // 崩点随机落在 ucrtbase 的 free 里（read 0x0 / 0xCF），日志里甚至还出现过
+    // 「皮肤缺帧：Software\DajuPet.png」这种把注册表路径当文件名的怪串。
+    // 改成按数组真实长度循环，越界自然消失。
+    const int kBases = (int)(sizeof(bases) / sizeof(bases[0]));
+    for (int i = 0; i < kBases; ++i) {
         Bitmap* b = LoadPngFile(SkinPicPath(dir, bases[i]));
         if (!b) {
             for (auto* p : n) delete p;
@@ -883,6 +912,7 @@ static bool ApplySkin(const std::wstring& name, std::wstring& err) {
     BuildMeowVolume();
     BootMark(L"skin_F");
     if (!LoadWavFile(dir + L"purr.wav", &g_purr, &g_purrSize)) LoadPurr();
+    BuildPurrVolume();            // build29.5：换皮肤后按当前音量档重建呼噜副本
     g_skinName = name;
     SkinSetSaved(name);
     return true;
@@ -975,48 +1005,59 @@ static void PlayPurr() {
     TracePhase(PH_SOUND);
     if (g_silent) return;                       // 只受全局静音约束（抚摸是用户主动交互，不受自动猫叫/免打扰门控）
     if (!g_purr || !g_purrSize) return;
-    PlaySoundW((LPCWSTR)g_purr, NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+    // build29.5：呼噜也走音量档，用缩放副本（100% 档为 NULL，直接播原声）
+    PlaySoundW((LPCWSTR)(g_purrVolData ? g_purrVolData : g_purr), NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
     g_purrLastPlay = GetTickCount64();
 }
 
-// build19：按 g_meowVol 生成"调过音量"的 WAV 副本。
-// 只处理最常见的 PCM 16bit；遇到别的编码就放弃缩放（播原声），绝不猜格式硬改数据，
-// 避免改坏音频头导致 PlaySound 直接静音。
-static void BuildMeowVolume() {
-    if (g_meowVolData) { delete[] g_meowVolData; g_meowVolData = NULL; }
-    g_meowVolSize = 0;
-    if (!g_meow || g_meowSize < 44 || g_meowVol >= 100) return;   // 100 = 原样播，不用副本
-    if (memcmp(g_meow, "RIFF", 4) != 0 || memcmp(g_meow + 8, "WAVE", 4) != 0) return;
+// build29.5：把 16bit PCM WAV 按百分比缩放的通用实现（喵叫与呼噜共用）
+// 只处理最常见的 PCM 16bit；遇到别的编码就放弃缩放（播原声），绝不猜格式硬改数据头。
+static BYTE* ScaleWavPcm(const BYTE* src, DWORD srcSize, int percent, DWORD* outSize) {
+    *outSize = 0;
+    if (!src || srcSize < 44 || percent >= 100 || percent <= 0) return NULL;
+    if (memcmp(src, "RIFF", 4) != 0 || memcmp(src + 8, "WAVE", 4) != 0) return NULL;
 
     DWORD dataOff = 0, dataLen = 0;
     WORD fmtTag = 0, bits = 0;
     DWORD p = 12;
-    while (p + 8 <= g_meowSize) {
-        const BYTE* cid = g_meow + p;
-        DWORD csz = *(const DWORD*)(g_meow + p + 4);
-        if (memcmp(cid, "fmt ", 4) == 0 && p + 8 + 16 <= g_meowSize) {
-            fmtTag = *(const WORD*)(g_meow + p + 8);
-            bits   = *(const WORD*)(g_meow + p + 8 + 14);
+    while (p + 8 <= srcSize) {
+        const BYTE* cid = src + p;
+        DWORD csz = *(const DWORD*)(src + p + 4);
+        if (memcmp(cid, "fmt ", 4) == 0 && p + 8 + 16 <= srcSize) {
+            fmtTag = *(const WORD*)(src + p + 8);
+            bits   = *(const WORD*)(src + p + 8 + 14);
         } else if (memcmp(cid, "data", 4) == 0) {
             dataOff = p + 8; dataLen = csz;
-            if (dataOff + dataLen > g_meowSize) dataLen = g_meowSize - dataOff;
+            if (dataOff + dataLen > srcSize) dataLen = srcSize - dataOff;
             break;
         }
         p += 8 + csz + (csz & 1);        // WAV chunk 按偶数字节对齐
     }
-    if (fmtTag != 1 || bits != 16 || !dataOff || !dataLen) return;
+    if (fmtTag != 1 || bits != 16 || !dataOff || !dataLen) return NULL;
 
-    g_meowVolData = new BYTE[g_meowSize];
-    memcpy(g_meowVolData, g_meow, g_meowSize);
-    short* s = (short*)(g_meowVolData + dataOff);
+    BYTE* out = new BYTE[srcSize];
+    memcpy(out, src, srcSize);
+    short* s = (short*)(out + dataOff);
     DWORD n = dataLen / 2;
-    int factor = g_meowVol;                    // 40 / 70 / 100
     for (DWORD i = 0; i < n; ++i) {
-        int v = ((int)s[i] * factor) / 100;
+        int v = ((int)s[i] * percent) / 100;
         if (v > 32767) v = 32767; else if (v < -32768) v = -32768;
         s[i] = (short)v;
     }
-    g_meowVolSize = g_meowSize;
+    *outSize = srcSize;
+    return out;
+}
+
+static void BuildMeowVolume() {
+    if (g_meowVolData) { delete[] g_meowVolData; g_meowVolData = NULL; }
+    g_meowVolSize = 0;
+    g_meowVolData = ScaleWavPcm(g_meow, g_meowSize, g_meowVol, &g_meowVolSize);
+}
+
+static void BuildPurrVolume() {
+    if (g_purrVolData) { delete[] g_purrVolData; g_purrVolData = NULL; }
+    g_purrVolSize = 0;
+    g_purrVolData = ScaleWavPcm(g_purr, g_purrSize, g_meowVol, &g_purrVolSize);   // 与喵叫同档
 }
 
 static void PlayMeow(bool autoM = false) {
@@ -1057,6 +1098,64 @@ static void PlayMeowPattern(int kind) {
     }, arg, 0, NULL);
     if (h) CloseHandle(h);
     else delete[] arg;   // 线程没起来就自己回收参数，避免小泄漏
+}
+
+// ============================================================
+//  build29.5：音量 4 档（0 静音 / 1 小声 / 2 中等 / 3 大声）
+//  用户原话："你这调音量的也不算数、没有调整音量的按钮，目前只有一个静音或不静音选项，
+//  需要改成可以选择的"。所以这里把档位做成菜单里一排可选按钮，喵叫/呼噜/播报统一走它。
+// ============================================================
+static int VolPercent(int lv) { return lv <= 0 ? 0 : (lv == 1 ? 40 : (lv == 2 ? 70 : 100)); }
+static int VolLevelFromPercent(int pct) { return pct <= 0 ? 0 : (pct <= 40 ? 1 : (pct <= 70 ? 2 : 3)); }
+
+static int GetVolLevelReg() {
+    HKEY k; DWORD v = 2, sz = sizeof(v), type = 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        RegQueryValueExW(k, L"VolLevel", NULL, &type, (BYTE*)&v, &sz);
+        RegCloseKey(k);
+    }
+    if (type != REG_DWORD || v > 3) {
+        // 老用户没有 VolLevel：退回按旧的静音/喵叫音量推断，保证升级后听感不变
+        HKEY k2;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, KEY_READ, &k2) == ERROR_SUCCESS) {
+            DWORD mv = 100, msz = sizeof(mv);
+            RegQueryValueExW(k2, L"MeowVolume", NULL, NULL, (BYTE*)&mv, &msz);
+            RegCloseKey(k2);
+            v = (DWORD)VolLevelFromPercent((int)mv);
+        }
+    }
+    return (int)(v > 3 ? 2 : v);
+}
+static void SetVolLevelReg(int lv) {
+    if (lv < 0 || lv > 3) lv = 2;
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, NULL, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
+        DWORD d = (DWORD)lv;
+        RegSetValueExW(k, L"VolLevel", 0, REG_DWORD, (BYTE*)&d, sizeof(d));
+        // 老键 Silent 继续同步，免得旧版本/外部工具读到过期状态
+        const wchar_t* s = (lv == 0) ? L"1" : L"0";
+        RegSetValueExW(k, L"Silent", 0, REG_SZ, (const BYTE*)s, (DWORD)((wcslen(s) + 1) * sizeof(wchar_t)));
+        // 喵叫音量旧键也同步，保留兼容
+        DWORD mv = (DWORD)VolPercent(lv);
+        RegSetValueExW(k, L"MeowVolume", 0, REG_DWORD, (BYTE*)&mv, sizeof(mv));
+        RegCloseKey(k);
+    }
+}
+// 应用一档音量：preview=true 时播一声作为试听
+static void ApplyVolLevel(int lv, bool preview) {
+    if (lv < 0 || lv > 3) lv = 2;
+    g_volLevel = lv;
+    g_silent   = (lv == 0);
+    g_meowVol  = VolPercent(lv);
+    SetVolLevelReg(lv);
+    PlaySoundW(NULL, NULL, 0);                 // 先掐断正在播的声音，避免旧缓冲边播边被释放
+    if (lv == 0) { g_purrOn = false; g_purrUntil = 0; }
+    BuildMeowVolume();
+    BuildPurrVolume();
+    if (preview && lv != 0) PlayMeow();
+}
+static const wchar_t* VolLevelName(int lv) {
+    switch (lv) { case 0: return L"静音"; case 1: return L"小声"; case 2: return L"中等"; default: return L"大声"; }
 }
 
 // ============================================================
@@ -5311,7 +5410,8 @@ static const std::vector<GlassCtrl>& HomeControls() {
         v.push_back({GC::RADIO, IDC_HOME_BUBBLE_SHORT, {140,412,218,438}, L"短", NULL});
         v.push_back({GC::RADIO, IDC_HOME_BUBBLE_NORM,  {222,412,340,438}, L"标准（推荐）", NULL});
         v.push_back({GC::RADIO, IDC_HOME_BUBBLE_LONG,  {346,412,440,438}, L"长", NULL});
-        v.push_back({GC::LABEL, 0, {20,448,120,472}, L"喵叫音量", NULL});
+        // build29.5：喵叫音量 → 整体音量（喵叫 + 呼噜 + 播报一起生效）
+        v.push_back({GC::LABEL, 0, {20,448,120,472}, L"音量", NULL});
         v.push_back({GC::RADIO, IDC_HOME_MEOW_LO,  {130,446,190,472}, L"小", NULL});
         v.push_back({GC::RADIO, IDC_HOME_MEOW_MID, {196,446,256,472}, L"中", NULL});
         v.push_back({GC::RADIO, IDC_HOME_MEOW_HI,  {262,446,322,472}, L"大", NULL});
@@ -5868,10 +5968,16 @@ static const std::vector<GlassCtrl>& MenuControls() {
         // build25.5：AI 对话解封。左列 368 这一格原本空着，正好放回来（不挤占好感度那格）
         v.push_back({GC::BUTTON, IDM_AI,        {20,368,220,398}, L"AI 对话", NULL});
         // build29.4：新增一行（404..434）——左「静音」开关、右「皮肤」。导入/退出整体下移 36px，高度 496→532
-        v.push_back({GC::BUTTON, IDM_SILENT,    {20,404,220,434}, L"", NULL});          // 动态：静音开/关
-        v.push_back({GC::BUTTON, IDM_SKIN,      {240,404,440,434}, L"大橘皮肤", NULL});
-        v.push_back({GC::BUTTON, IDM_IMPORT,    {20,440,440,470}, L"导入数据（换机恢复）", NULL});   // build26
-        v.push_back({GC::BUTTON, IDM_EXIT,      {20,476,440,510}, L"退出", NULL});   // 跨两列底部
+        // build29.5：404 这一行改成「音量」四档选择（点一下就切，选中项打勾），
+        // 皮肤挪到 440 行，导入/退出顺延，菜单高度 532 → 568。
+        v.push_back({GC::LABEL,  0,          {20,404,96,434},  L"音量", NULL});
+        v.push_back({GC::CHECK,  IDM_VOL0,   {100,404,176,434}, L"静音", NULL});
+        v.push_back({GC::CHECK,  IDM_VOL1,   {180,404,256,434}, L"小声", NULL});
+        v.push_back({GC::CHECK,  IDM_VOL2,   {260,404,336,434}, L"中等", NULL});
+        v.push_back({GC::CHECK,  IDM_VOL3,   {340,404,440,434}, L"大声", NULL});
+        v.push_back({GC::BUTTON, IDM_SKIN,   {20,440,440,470}, L"大橘皮肤", NULL});
+        v.push_back({GC::BUTTON, IDM_IMPORT, {20,476,440,506}, L"导入数据（换机恢复）", NULL});   // build26
+        v.push_back({GC::BUTTON, IDM_EXIT,   {20,512,440,546}, L"退出", NULL});   // 跨两列底部
         v.push_back({GC::BUTTON, IDC_MENU_CLOSE, {416,15,442,41}, L"", NULL});   // 右上角圆形关闭钮
     }
     return v;
@@ -6247,8 +6353,12 @@ static void AffectionUnlockCheck(int n) {
     g_affSeen = cnt;
 }
 
-// ---------- 全局静音开关（默认关=正常发声） ----------
-static bool IsSilent() {
+// ---------- 全局静音 ----------
+// build29.5：静音不再是一个独立开关，而是音量 4 档里的第 0 档（0=静音）。
+// 这样「大橘的家」里的静音勾选框和菜单里的 4 档按钮永远是同一份状态，不会打架。
+static bool IsSilent() { return g_volLevel == 0; }
+static void SetSilent(bool on) { ApplyVolLevel(on ? 0 : (g_volLevel == 0 ? 2 : g_volLevel), false); }
+static bool SilentRegRead() {   // 仍保留旧键读取，供启动时判断是否首次升级
     HKEY k;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, KEY_READ, &k) == ERROR_SUCCESS) {
         wchar_t buf[16] = {0}; DWORD sz = sizeof(buf), type = 0;
@@ -6257,14 +6367,6 @@ static bool IsSilent() {
         if (r == ERROR_SUCCESS) return wcscmp(buf, L"1") == 0;
     }
     return false;
-}
-static void SetSilent(bool on) {
-    HKEY k;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, NULL, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
-        const wchar_t* v = on ? L"1" : L"0";
-        RegSetValueExW(k, L"Silent", 0, REG_SZ, (const BYTE*)v, (DWORD)((wcslen(v)+1)*sizeof(wchar_t)));
-        RegCloseKey(k);
-    }
 }
 
 // ---------- 久坐提醒开关（默认关） ----------
@@ -6824,9 +6926,14 @@ static bool ControlChecked(int id) {
     if (id == IDC_HOME_BUBBLE_SHORT) return g_bubbleScale == 60;
     if (id == IDC_HOME_BUBBLE_NORM)  return g_bubbleScale == 100;
     if (id == IDC_HOME_BUBBLE_LONG)  return g_bubbleScale == 150;
-    if (id == IDC_HOME_MEOW_LO)  return g_meowVol == 40;
-    if (id == IDC_HOME_MEOW_MID) return g_meowVol == 70;
-    if (id == IDC_HOME_MEOW_HI)  return g_meowVol == 100;
+    if (id == IDC_HOME_MEOW_LO)  return g_volLevel == 1;
+    if (id == IDC_HOME_MEOW_MID) return g_volLevel == 2;
+    if (id == IDC_HOME_MEOW_HI)  return g_volLevel == 3;
+    // build29.5：静音勾选框 = 音量档 0
+    if (id == IDM_VOL0) return g_volLevel == 0;
+    if (id == IDM_VOL1) return g_volLevel == 1;
+    if (id == IDM_VOL2) return g_volLevel == 2;
+    if (id == IDM_VOL3) return g_volLevel == 3;
     if (id == IDC_HOME_MEMWARN)  return g_memWarnOn;
     if (id == IDC_HOME_QUIET)    return g_quietOn;
     if (id == IDC_SIZE_SMALL) return g_curSize == SIZE_SMALL;
@@ -8090,7 +8197,7 @@ static void CreateMenuSheet(POINT pt) {
     if (g_menuWnd) { SetForegroundWindow(g_menuWnd); return; }
     // build26：高度 420→460。新增「导入数据」一行（368..398），退出下移到 404..438，下方留 22px 边距。
     // build25.5：右列再补「大橘浏览器」一格（368..398），导入/退出整体下移 36px，高度 460→496
-    int W = 460, H = 532;   // build29.4：多一行「静音/皮肤」，496→532
+    int W = 460, H = 568;   // build29.5：静音开关 → 音量四档，皮肤挪一行，532→568
     RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
     int cx = wa.left + (wa.right - wa.left - W) / 2;   // 固定显示在屏幕中央，不可移动
     int cy = wa.top + (wa.bottom - wa.top - H) / 2;
@@ -11031,7 +11138,8 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     case IDC_HOME_CLOSE: DestroyWindow(hwnd); return 0;
                     case IDC_HOME_AUTOSTART: SetAutoStart(!IsAutoStart()); break;
                     case IDC_HOME_AUTOMEOW: g_autoMeow = !IsAutoMeow(); SetAutoMeow(g_autoMeow); break;
-                    case IDC_HOME_SILENT: g_silent = !IsSilent(); SetSilent(g_silent); break;
+                    // build29.5：静音勾选框与"小/中/大"三档统一走 4 档音量，勾静音=0 档，取消=回中等
+                    case IDC_HOME_SILENT: SetSilent(!IsSilent()); RenderGlassSheet(hwnd); break;
                     case IDC_HOME_SITREMIND: g_sitRemind = !IsSitRemind(); SetSitRemind(g_sitRemind); break;
                     case IDC_HOME_WATER: g_waterRemind = !IsWaterRemind(); SetWaterRemind(g_waterRemind); break;
                     case IDC_HOME_WEATHERBAR:
@@ -11065,9 +11173,10 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     case IDC_HOME_BUBBLE_SHORT: g_bubbleScale = 60;  SetBubbleScaleReg(60);  ShowBubble(L"气泡停留：短", 120); break;
                     case IDC_HOME_BUBBLE_NORM:  g_bubbleScale = 100; SetBubbleScaleReg(100); ShowBubble(L"气泡停留：标准", 120); break;
                     case IDC_HOME_BUBBLE_LONG:  g_bubbleScale = 150; SetBubbleScaleReg(150); ShowBubble(L"气泡停留：长", 120); break;
-                    case IDC_HOME_MEOW_LO:  g_meowVol = 40;  SetMeowVolReg(40);  BuildMeowVolume(); PlayMeow(); break;
-                    case IDC_HOME_MEOW_MID: g_meowVol = 70;  SetMeowVolReg(70);  BuildMeowVolume(); PlayMeow(); break;
-                    case IDC_HOME_MEOW_HI:  g_meowVol = 100; SetMeowVolReg(100); BuildMeowVolume(); PlayMeow(); break;
+                    // build29.5：三档音量统一走 ApplyVolLevel（喵叫/呼噜/播报一起生效，并试听一声）
+                    case IDC_HOME_MEOW_LO:  ApplyVolLevel(1, true); RenderGlassSheet(hwnd); break;
+                    case IDC_HOME_MEOW_MID: ApplyVolLevel(2, true); RenderGlassSheet(hwnd); break;
+                    case IDC_HOME_MEOW_HI:  ApplyVolLevel(3, true); RenderGlassSheet(hwnd); break;
                     case IDC_HOME_MEMWARN: {
                         g_memWarnOn = !g_memWarnOn;
                         SetMemWarnOn(g_memWarnOn);
@@ -11465,12 +11574,18 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                                 g_mode = Mode::IDLE; g_sitAnim = 0; g_sitTick = 0;
                             }
                             Redraw(g_hwnd); break;
-                        case IDM_SILENT: {   // build29.4：全局静音（喵叫/呼噜/播报一起关）
-                            bool on = !IsSilent();
-                            SetSilent(on); g_silent = on;
-                            if (g_purrOn && on) { g_purrOn = false; g_purrUntil = 0; }   // 静音时立刻停掉正在播的呼噜
-                            if (on) PlaySoundW(NULL, NULL, 0);                            // 掐断当前正在播的声音
-                            ShowBubble(on ? L"静音啦，一点声音都不出" : L"声音回来啦", 110);
+                        // build29.5：音量 4 档。点哪档就切哪档，并给一句语音反馈（静音除外）
+                        case IDM_VOL0: case IDM_VOL1: case IDM_VOL2: case IDM_VOL3: {
+                            int lv = (id == IDM_VOL0) ? 0 : (id == IDM_VOL1 ? 1 : (id == IDM_VOL2 ? 2 : 3));
+                            ApplyVolLevel(lv, true);
+                            std::wstring msg = std::wstring(L"音量：") + VolLevelName(lv);
+                            if (lv == 0) msg += L"（一点声音都不出）";
+                            else msg += L"（喵叫和呼噜都按这档）";
+                            ShowBubble(msg.c_str(), 120);
+                            break;
+                        }
+                        case IDM_SILENT: {   // 兼容旧入口（任何残留调用都按"切静音"处理）
+                            ApplyVolLevel(IsSilent() ? 2 : 0, false);
                             break;
                         }
                         case IDM_SKIN: CreateSkinSheet(); break;   // build29.4：皮肤面板
@@ -12924,14 +13039,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     }
     g_autoMeow = IsAutoMeow();                                 // 读取自动猫叫开关（默认开）
     g_bubbleScale = GetBubbleScaleReg();                       // build19：读取气泡停留倍率（默认标准）
-    g_meowVol = GetMeowVolReg();                               // build19：读取喵叫音量（默认 100）
-    BuildMeowVolume();                                         // 立即生成对应音量的 WAV 副本
+    // build29.5：音量改成 4 档（0 静音 / 1 小 / 2 中 / 3 大），喵叫 + 呼噜 + 播报统一走这一档
+    // 注意：这里还在素材加载之前，只读档位，缩放副本等音效加载完再建（见 LoadPurr 之后那段）
+    g_volLevel = GetVolLevelReg();
+    g_meowVol  = VolPercent(g_volLevel);
+    g_silent   = (g_volLevel == 0);
     g_memWarnOn = IsMemWarnOn();                               // build19：读取内存告警气泡开关
     AppendMemLogIfMissing();                                   // build19：资源曲线基线行（验证通道通路）
     g_quietOn = IsQuietOn();                                   // build19：夜间免打扰
     g_hotKeyOn = IsHotKey();                                   // 读取全局热键开关（默认开）
     g_autoMeowT = 300 + (rand() % 300);                        // 启动后约 9~18 秒才开始第一次自动喵叫
-    g_silent = IsSilent();                                     // 读取全局静音（默认关）
+    // g_silent 已在上面随音量档一起置好，这里不再单独读静音键
     g_sitRemind = IsSitRemind();                               // 读取久坐提醒（默认关）
     g_waterRemind = IsWaterRemind();                           // 读取喝水提醒（默认开）
     // 解析 --feed "路径" 投喂参数
@@ -13017,6 +13135,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     if (!LoadAllAssets()) { MessageBoxW(NULL, L"素材加载失败，请重新安装。", L"大橘", MB_OK|MB_ICONERROR); GdiplusShutdown(g_gdiplusToken); return 1; }
     LoadMeow();
     LoadPurr();           // build29.3：抚摸反应呼噜音效
+    // build29.5：音量档必须在音效加载之后应用，否则缩放副本拿到的是空指针（等于没调音量）
+    g_volLevel = GetVolLevelReg();
+    g_meowVol  = VolPercent(g_volLevel);
+    g_silent   = (g_volLevel == 0);
+    BuildMeowVolume();
+    BuildPurrVolume();
     {   // build29.4：恢复上次选的皮肤；皮肤目录不存在/缺帧时静默回落到内建，不弹框打断启动
         std::wstring sk = SkinGetSaved();
         if (!sk.empty()) {

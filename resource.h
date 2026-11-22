@@ -253,7 +253,11 @@
 #define IDM_EXPORT        229   // build25：导出备份（zip 打到另一块盘/文档目录）
 
 // build25.5：大橘浏览器（Browser 模块由 browser.cpp 提供，本体只负责外壳与外观）
-#define IDM_SILENT        233   // build29.4：大橘菜单 → 全局静音开关（所有声响一起关）
+#define IDM_SILENT        233   // build29.4：大橘菜单 → 全局静音开关（已并入音量档，保留兼容）
+#define IDM_VOL0          235   // build29.5：音量档 0 = 静音
+#define IDM_VOL1          236   // build29.5：音量档 1 = 小声
+#define IDM_VOL2          237   // build29.5：音量档 2 = 中等
+#define IDM_VOL3          238   // build29.5：音量档 3 = 大声
 #define IDM_SKIN          234   // build29.4：大橘菜单 → 大橘皮肤（皮肤包选择/导入）
 #define IDC_SKIN_ROW0     3200  // 皮肤列表第 1 行（点击即切换）
 #define IDC_SKIN_ROW1     3201
