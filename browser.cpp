@@ -1617,6 +1617,8 @@ struct Sheet {    HWND host = nullptr;
     DWORD lastNavTick = 0;     // 最近一次导航的 tick（去重节流用）
     int failStreak = 0;        // 连续导航失败次数（熔断用，杜绝失败反复重试刷屏）
     DWORD failFirstTick = 0;   // 本轮连续失败起点（熔断窗口起点）
+    int failBurstN = 0;        // build28.7：1 秒内进入失败处理的次数（与 URL 无关的自激硬闸）
+    DWORD failBurstTick = 0;   // 硬闸统计窗口起点
     bool navFrozen = false;    // 熔断后冻结自动导航，必须用户手动再点才解冻
     bool builtinNav = false;   // 本次导航是内置字符串页（错误页/首页/设置页），其“成功”不算真实页面成功
     // build28.6-hotfix：内置页身份要“保持住”，不能只在导航瞬间为真。
@@ -1767,11 +1769,31 @@ struct NavDoneEv : Cb<ICoreWebView2NavigationCompletedEventHandler> {
         g_sh.builtinNav = false;
         COREWEBVIEW2_WEB_ERROR_STATUS st = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
         args->get_WebErrorStatus(&st);
-        // build28.6-hotfix2：st=9 是 OPERATION_CANCELED —— 上一次导航被我们自己打断（弹错误页、
-        // 点刷新、切标签都会产生）。以前这里照样当成“打不开”再弹一次错误页，
-        // 弹页又打断刚发起的请求，形成自激循环：实测 browser.log 一秒内刷出上万条
-        // “nav fail st=9”，CPU/磁盘一起被拖死。取消不是故障，直接忽略。
+        // build28.6-hotfix2：真·取消（OPERATION_CANCELED=14）是上一次导航被我们自己打断（弹错误页、
+        // 点刷新、切标签都会产生），不是故障，直接忽略。
+        // build28.7 修正（2026-11-22 巡检）：原注释写“st=9 是 OPERATION_CANCELED”是记错了 ——
+        // 查 WebView2.h 枚举，9 = CONNECTION_ABORTED，OPERATION_CANCELED 是 14。实测 11-21 22:02
+        // 那批 4630 条“nav fail st=9”是连接被中断，上面这条判断从来没挡住过它。
+        // CONNECTION_ABORTED 仍按故障处理（否则死端口就只剩白屏、没有错误页）；
+        // 但“内置页正在渲染时被中断”是我们自己的动作（NavigateToString 顶掉了旧请求），不算故障。
         if (st == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) return S_OK;
+        if (st == COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED && g_sh.onBuiltin) {
+            Blog("nav aborted by builtin swap st=%d ignored", (int)st);
+            return S_OK;
+        }
+        // build28.7：与 URL 无关的自激硬闸。下面那段 4 秒去抖只对“同一地址”生效，
+        // 跳转链里地址一变就绕过去了；熔断（failStreak）又是在错误页画完之后才置位。
+        // 这里限死 1 秒内最多处理 6 次失败，第 7 次起只留一条 clipped 记录并丢弃事件 ——
+        // 任何形态的自激（失败→弹页→打断→再失败）都不可能把日志刷穿。
+        {
+            DWORD bt = GetTickCount();
+            if (bt - g_sh.failBurstTick >= 1000) { g_sh.failBurstTick = bt; g_sh.failBurstN = 0; }
+            if (++g_sh.failBurstN > 6) {
+                if (g_sh.failBurstN == 7)
+                    Blog("nav fail burst clipped (>6/s) st=%d url=%s", (int)st, W2A(g_sh.url).c_str());
+                return S_OK;
+            }
+        }
         // 证书类错误：绝不让内核的微软原生错误页留在界面上，改由大橘全屏警告页接管
         if (st == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT ||
             st == COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED ||
