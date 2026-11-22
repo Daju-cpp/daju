@@ -5240,10 +5240,10 @@ static const std::vector<GlassCtrl>& ClipControls() {
         if (g_clipCount == 0) sub = L"还没有记录 · 复制文字后自动记一条";
     } else {
         sub = L"共 " + std::to_wstring((int)g_clipImg.size()) + L" 张";
-        if (g_clipImgSkip > 0) sub += L" · 已跳过 " + std::to_wstring(g_clipImgSkip) + L" 张大图";       // build29.4
+        if (g_clipImgSkip > 0) sub += L" · 跳过 " + std::to_wstring(g_clipImgSkip);         // build29.4
         if (g_clipImg.empty()) sub = L"还没有图片 · 截图或复制图片后自动记一张";
     }
-    if (pages > 1) sub += L" · 第 " + std::to_wstring(g_clipPage + 1) + L"/" + std::to_wstring(pages) + L" 页";
+    if (pages > 1) sub += L" · " + std::to_wstring(g_clipPage + 1) + L"/" + std::to_wstring(pages) + L" 页";
     v.push_back({GC::LABEL, 0, {20,44,286,64}, sub, NULL});
     // build29.4：文字 / 图片两个页签（数据分文件存，零迁移）
     v.push_back({GC::BUTTON, IDC_CLIP_TAB_TEXT, {20,68,150,96}, L"文字 " + std::to_wstring(g_clipCount), NULL});
