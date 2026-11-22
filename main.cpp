@@ -4219,7 +4219,11 @@ static double SquashAmount() {
 // 每帧物理推进；返回 true = 这一帧由物理接管，状态机别动
 static bool PhysTick(HWND hwnd) {
     if (g_squashT > 0) g_squashT--;
-    if (!g_physOn) return false;
+    if (!g_physOn) {
+        // 落地压扁回弹期间继续重绘、继续冻结状态机，否则压扁效果一帧都看不到
+        if (g_squashT > 0) { if (hwnd) Redraw(hwnd); return true; }
+        return false;
+    }
     if (g_behavior == Behavior::TASKBAR_ONLY) { g_physOn = false; return false; }   // 任务栏模式强制贴底，物理不接管
     ULONGLONG nowT = GetTickCount64();
     double dt = g_physLastT ? (double)(nowT - g_physLastT) / 1000.0 : 0.03;
