@@ -3600,10 +3600,12 @@ static bool ClipMakeThumb(const std::wstring& src, const std::wstring& dst) {
     return ok;
 }
 static void ClipImgDropFiles(const ClipImgRec& r) {
-    DeleteFileW((ClipImgDir() + r.file).c_str());
-    DeleteFileW(ClipThumbPath(r.file).c_str());
+    // 先销毁缓存里的缩略图对象，再去删文件：GDI+ 的 Bitmap 只要还活着就会把 PNG 句柄占住，
+    // 顺序反了 DeleteFile 会静默失败，缩略图目录就会攒下一堆孤儿文件。
     auto it = g_thumbCache.find(r.file);
     if (it != g_thumbCache.end()) { delete it->second; g_thumbCache.erase(it); }
+    DeleteFileW(ClipThumbPath(r.file).c_str());
+    DeleteFileW((ClipImgDir() + r.file).c_str());
 }
 static void ClipImgFreeCache() {
     for (auto& kv : g_thumbCache) delete kv.second;
@@ -3679,6 +3681,25 @@ static void LoadClipImg() {
         }
     }
     if (purged) { SaveClipImg(); LogEvent(L"clip: purge images (keep 3 days)"); }
+    // 顺手清一次缩略图目录里的孤儿文件（旧版本删除顺序不对时留下的，不占多少空间但会一直攒）
+    {
+        WIN32_FIND_DATAW fd;
+        HANDLE hf = FindFirstFileW((ClipThumbDir() + L"*.png").c_str(), &fd);
+        if (hf != INVALID_HANDLE_VALUE) {
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                std::wstring nm = fd.cFileName;
+                std::wstring orig = nm;
+                size_t p96 = orig.rfind(L"_96.png");
+                if (p96 == std::wstring::npos) { DeleteFileW((ClipThumbDir() + nm).c_str()); continue; }
+                orig = orig.substr(0, p96) + L".png";
+                bool keep = false;
+                for (const auto& r : g_clipImg) if (r.file == orig) { keep = true; break; }
+                if (!keep) DeleteFileW((ClipThumbDir() + nm).c_str());
+            } while (FindNextFileW(hf, &fd));
+            FindClose(hf);
+        }
+    }
 }
 static long long ClipImgTotalBytes() {
     long long t = 0;
