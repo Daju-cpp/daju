@@ -765,6 +765,7 @@ static bool LoadPurr() {
 // ============================================================
 static void BuildMeowVolume();       // 定义在后面，这里先声明（换皮肤要重建音量副本）
 static void ResetScaledFrameCache(); // 同上：换皮肤必须清缩放缓存
+static void BootMark(const wchar_t* tag);   // 启动/调试时间轴（定义在后面）
 static std::wstring g_skinName;      // 当前皮肤目录名（空 = 内建）
 static std::vector<std::wstring> g_skinsList;   // 皮肤面板打开时刷新的已装皮肤列表
 static HWND g_skinWnd = NULL;                   // 皮肤面板窗口
@@ -849,6 +850,7 @@ static bool ApplySkin(const std::wstring& name, std::wstring& err) {
         return true;
     }
     std::wstring dir = SkinRoot() + name + L"\\";
+    BootMark(L"skin_A");
     std::vector<Bitmap*> n;                   // 0..2 idle0,idle1,happy  3..6 walk  7..9 squat
     const wchar_t* bases[] = { L"idle0", L"idle1", L"happy",
                                L"walk0", L"walk1", L"walk2", L"walk3",
@@ -862,7 +864,9 @@ static bool ApplySkin(const std::wstring& name, std::wstring& err) {
         }
         n.push_back(b);
     }
+    BootMark(L"skin_B");
     FreePetAssets();
+    BootMark(L"skin_C");
     g_idle0 = n[0]; g_idle1 = n[1]; g_happy = n[2];
     for (int i = 0; i < 4; ++i) g_walk[i] = n[3 + i];
     for (int i = 0; i < 3; ++i) g_squat[i] = n[7 + i];
@@ -870,11 +874,14 @@ static bool ApplySkin(const std::wstring& name, std::wstring& err) {
     g_pet0 = LoadPngFile(SkinPicPath(dir, L"pet0")); if (!g_pet0) g_pet0 = LoadPngResource(IDR_PET0);
     g_pet1 = LoadPngFile(SkinPicPath(dir, L"pet1")); if (!g_pet1) g_pet1 = LoadPngResource(IDR_PET1);
     g_pet2 = LoadPngFile(SkinPicPath(dir, L"pet2")); if (!g_pet2) g_pet2 = LoadPngResource(IDR_PET2);
+    BootMark(L"skin_D");
     // 音效：皮肤包给了就整套换掉，没给就继续用内建的（换之前先释放旧缓冲，避免泄漏）
     FreeSoundBuffers();
+    BootMark(L"skin_E");
     if (LoadWavFile(dir + L"meow.wav", &g_meow, &g_meowSize)) { /* 用皮肤的喵叫 */ }
     else LoadMeow();
     BuildMeowVolume();
+    BootMark(L"skin_F");
     if (!LoadWavFile(dir + L"purr.wav", &g_purr, &g_purrSize)) LoadPurr();
     g_skinName = name;
     SkinSetSaved(name);
