@@ -528,6 +528,32 @@ static DWORD g_clipRowTick = 0;
 static HWND g_clipPrevWnd = NULL;             // 打开面板前的前台窗口（粘贴目标）
 static HWND g_stickyHistWnd = NULL;
 
+// ---------- 剪贴板图片（build29.4） ----------
+// 关键决策：clip.dat / clip_day.dat 的格式一行不改，图片走独立索引 + 独立文件，
+// 这样既没有迁移风险，也不需要给旧数据补字段。
+#define CLIP_IMG_MAX       20
+#define CLIP_IMG_BYTES_MAX 12582912LL      // 单张 12 MB
+#define CLIP_IMG_PIX_MAX   80000000LL      // 单张 8000 万像素
+#define CLIP_IMG_TOTAL     31457280LL      // 原图 + 缩略图总占用 30 MB
+#define CLIP_THUMB         96              // 缩略图长边（px）
+struct ClipImgRec {
+    bool fav = false;              // 收藏（存储 1/0）
+    std::wstring day;              // yyyymmdd
+    std::wstring file;             // 只存文件名，路径由 ClipImgDir() 拼
+    int w = 0, h = 0;
+    long long bytes = 0;           // 原图字节数（面板上标注体积）
+    std::wstring src;              // 来源程序名
+};
+static std::vector<ClipImgRec> g_clipImg;
+static int g_clipImgSkip = 0;      // 今天被体积/像素上限拦下的张大数（面板可见）
+static int g_clipImgSel = -1;      // 图片页最近点过的下标
+static int g_clipImgCopiedRow = -1;
+static DWORD g_clipImgCopiedTick = 0;
+static int g_clipTab = 0;          // 0=文字 1=图片
+static bool g_clipImgOn = true;    // 「记图片」开关（HKCU\Software\DajuPet ClipImgOn）
+static std::map<std::wstring, Gdiplus::Bitmap*> g_thumbCache;   // 文件名 → 缩略图（只读小图，不解码原图）
+static void LoadClipImg();
+
 // ---------- AI 对话（build17） ----------
 static AiConfig   g_aiCfg;                 // 当前配置（打开面板时从注册表载入，可编辑）
 static HWND       g_aiWnd = NULL;          // AI 面板窗口
@@ -3411,6 +3437,7 @@ static void LoadClip() {
         }
     }
     if (purged) { SaveClip(); LogEvent(L"clip: purge (keep " + std::to_wstring(CLIP_KEEP_DAYS) + L" days)"); }
+    LoadClipImg();   // build29.4：图片索引与文字分开存，各读各的，互不迁移
 }
 static void SaveClip() {
     CreateDirectoryW(g_dataDir.c_str(), NULL);
@@ -3442,6 +3469,412 @@ static void AddClip(const std::wstring& txt) {
     if (g_clipCount < CLIP_MAX) g_clipCount++;
     g_clipPage = 0;   // build23：新记录插在最前，翻页位置回到第 1 页
     SaveClip();
+}
+
+// ============================================================================
+//  剪贴板图片（build29.4）
+//  索引 data\clip_img.dat（制表符分隔）；原图 data\clipimg\*.png；缩略图 data\clipimg\thumb\*_96.png
+//  绘制只读 96px 小图，绝不在面板里解码 4K 原图 —— 否则翻一页解八张，4GB 机器直接顶红线。
+// ============================================================================
+static std::wstring ClipImgDir() { return DP(L"clipimg\\"); }
+static std::wstring ClipThumbDir() { return DP(L"clipimg\\thumb\\"); }
+static std::wstring ClipThumbPath(const std::wstring& file) {
+    std::wstring t = file;
+    size_t dot = t.rfind(L".png");
+    if (dot != std::wstring::npos) t = t.substr(0, dot) + L"_96.png";
+    return ClipThumbDir() + t;
+}
+static std::wstring ClipSizeText(long long b) {
+    wchar_t buf[48];
+    if (b >= 1048576) swprintf(buf, 48, L"%.1fMB", b / 1048576.0);
+    else if (b >= 1024) swprintf(buf, 48, L"%.0fKB", b / 1024.0);
+    else swprintf(buf, 48, L"%lldB", b);
+    return buf;
+}
+static int ClipEncoderClsid(const wchar_t* mime, CLSID* clsid) {
+    UINT num = 0, size = 0;
+    GetImageEncodersSize(&num, &size);
+    if (!size) return -1;
+    ImageCodecInfo* p = (ImageCodecInfo*)malloc(size);
+    if (!p) return -1;
+    GetImageEncoders(num, size, p);
+    int r = -1;
+    for (UINT i = 0; i < num; i++) if (!wcscmp(p[i].MimeType, mime)) { *clsid = p[i].Clsid; r = 0; break; }
+    free(p);
+    return r;
+}
+static bool ClipSavePng(Bitmap* bmp, const std::wstring& path) {
+    CLSID c;
+    if (ClipEncoderClsid(L"image/png", &c) != 0) return false;
+    return bmp->Save(path.c_str(), &c, NULL) == Ok;
+}
+// CF_DIB → GDI+ 位图。24/32 位统一走手工拷贝：BI_RGB 的 32 位 alpha 常常是 0（无意义），
+// 直接给 GDI+ 会让整张图变成全透明；BI_BITFIELDS（截图工具带 alpha）按 mask 逐通道取。
+static Bitmap* ClipDibToBitmap(HGLOBAL hDib, int& outW, int& outH) {
+    outW = outH = 0;
+    if (!hDib) return NULL;
+    const BYTE* base = (const BYTE*)GlobalLock(hDib);
+    if (!base) return NULL;
+    const BITMAPINFOHEADER* bih = (const BITMAPINFOHEADER*)base;
+    int w = (int)bih->biWidth;
+    int hraw = (int)bih->biHeight;
+    int h = hraw < 0 ? -hraw : hraw;
+    bool bottomUp = hraw > 0;
+    WORD bpp = bih->biBitCount;
+    if (w <= 0 || h <= 0 || (bpp != 24 && bpp != 32)) { GlobalUnlock(hDib); return NULL; }
+    DWORD hdr = bih->biSize < 40 ? 40 : bih->biSize;
+    DWORD maskR = 0x00FF0000, maskG = 0x0000FF00, maskB = 0x000000FF, maskA = 0;
+    if (bih->biCompression == BI_BITFIELDS) {
+        const DWORD* mk = (const DWORD*)(base + 40);
+        maskR = mk[0]; maskG = mk[1]; maskB = mk[2];
+        if (bih->biSize == 40) hdr += 12;
+        if (bih->biSize >= 108) maskA = ((const BITMAPV4HEADER*)base)->bV4AlphaMask;
+    }
+    const BYTE* pix = base + hdr + (bpp <= 8 ? (1 << bpp) * 4 : 0);
+    DWORD stride = (((DWORD)w * bpp + 31) / 32) * 4;
+    bool anyAlpha = false;
+    if (bpp == 32) {
+        for (int y = 0; y < h && !anyAlpha; y++) {
+            const BYTE* row = pix + (size_t)y * stride;
+            for (int x = 0; x < w; x++) {
+                DWORD v = ((const DWORD*)row)[x];
+                DWORD a = maskA ? (v & maskA) : (v >> 24);
+                if (a) { anyAlpha = true; break; }
+            }
+        }
+    }
+    Bitmap* bmp = new Bitmap(w, h, PixelFormat32bppARGB);
+    if (!bmp) { GlobalUnlock(hDib); return NULL; }
+    Rect rect(0, 0, w, h);
+    BitmapData bd;
+    if (bmp->LockBits(&rect, ImageLockModeWrite, PixelFormat32bppARGB, &bd) != Ok) {
+        delete bmp; GlobalUnlock(hDib); return NULL;
+    }
+    auto chan = [](DWORD v, DWORD m) -> BYTE {
+        if (!m) return 0;
+        int sh = 0;
+        while (!(m & 1)) { m >>= 1; ++sh; }
+        return (BYTE)((v >> sh) & 0xFF);
+    };
+    for (int y = 0; y < h; y++) {
+        const BYTE* srow = pix + (size_t)(bottomUp ? (h - 1 - y) : y) * stride;
+        BYTE* drow = (BYTE*)bd.Scan0 + (size_t)y * bd.Stride;
+        for (int x = 0; x < w; x++) {
+            if (bpp == 24) {
+                const BYTE* s = srow + x * 3;
+                drow[x * 4 + 0] = s[0]; drow[x * 4 + 1] = s[1]; drow[x * 4 + 2] = s[2]; drow[x * 4 + 3] = 255;
+            } else {
+                DWORD v = ((const DWORD*)srow)[x];
+                drow[x * 4 + 0] = chan(v, maskB);
+                drow[x * 4 + 1] = chan(v, maskG);
+                drow[x * 4 + 2] = chan(v, maskR);
+                drow[x * 4 + 3] = anyAlpha ? (maskA ? chan(v, maskA) : (BYTE)(v >> 24)) : 255;
+            }
+        }
+    }
+    bmp->UnlockBits(&bd);
+    GlobalUnlock(hDib);
+    outW = w; outH = h;
+    return bmp;
+}
+static bool ClipMakeThumb(const std::wstring& src, const std::wstring& dst) {
+    Bitmap* b = Bitmap::FromFile(src.c_str());
+    if (!b) return false;
+    if (b->GetLastStatus() != Ok) { delete b; return false; }
+    int w = (int)b->GetWidth(), h = (int)b->GetHeight();
+    if (w <= 0 || h <= 0) { delete b; return false; }
+    double s = (double)CLIP_THUMB / (double)(w > h ? w : h);
+    if (s > 1.0) s = 1.0;
+    int tw = (int)(w * s); if (tw < 1) tw = 1;
+    int th = (int)(h * s); if (th < 1) th = 1;
+    Bitmap tb(tw, th, PixelFormat32bppARGB);
+    Graphics g(&tb);
+    g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+    g.DrawImage(b, 0, 0, tw, th);
+    bool ok = ClipSavePng(&tb, dst);
+    delete b;
+    return ok;
+}
+static void ClipImgDropFiles(const ClipImgRec& r) {
+    DeleteFileW((ClipImgDir() + r.file).c_str());
+    DeleteFileW(ClipThumbPath(r.file).c_str());
+    auto it = g_thumbCache.find(r.file);
+    if (it != g_thumbCache.end()) { delete it->second; g_thumbCache.erase(it); }
+}
+static void ClipImgFreeCache() {
+    for (auto& kv : g_thumbCache) delete kv.second;
+    g_thumbCache.clear();
+}
+static void SaveClipImg() {
+    CreateDirectoryW(ClipImgDir().c_str(), NULL);
+    CreateDirectoryW(ClipThumbDir().c_str(), NULL);
+    std::wstring s;
+    for (const auto& r : g_clipImg) {
+        std::wstring src = r.src;
+        for (auto& c : src) if (c == L'\t' || c == L'\r' || c == L'\n') c = L' ';
+        s += (r.fav ? L"1" : L"0"); s += L'\t';
+        s += (r.day.size() == 8 ? r.day : std::to_wstring(ClipDayKey())); s += L'\t';
+        s += r.file; s += L'\t';
+        s += std::to_wstring(r.w); s += L'\t';
+        s += std::to_wstring(r.h); s += L'\t';
+        s += std::to_wstring(r.bytes); s += L'\t';
+        s += src; s += L'\n';
+    }
+    WriteUtf8File(DP(L"clip_img.dat"), s);
+}
+static void LoadClipImg() {
+    g_clipImg.clear();
+    ClipImgFreeCache();
+    g_clipImgOn = RegGetStrInt(L"ClipImgOn", 1) != 0;
+    g_clipTab = RegGetStrInt(L"ClipTab", 0) == 1 ? 1 : 0;       // 记住上次停在哪个页签
+    int skipDay = RegGetStrInt(L"ClipImgSkipDate", 0);        // 跨天清零，和文字那边同口径
+    if (skipDay != ClipDayKey()) {
+        g_clipImgSkip = 0;
+        RegSetStrInt(L"ClipImgSkipDate", ClipDayKey());
+        RegSetStrInt(L"ClipImgSkipCnt", 0);
+    } else {
+        g_clipImgSkip = RegGetStrInt(L"ClipImgSkipCnt", 0);
+    }
+    std::wstring s = ReadUtf8File(DP(L"clip_img.dat"));
+    size_t p = 0;
+    while (p < s.size() && (int)g_clipImg.size() < CLIP_IMG_MAX) {
+        size_t e = s.find(L'\n', p);
+        if (e == std::wstring::npos) e = s.size();
+        std::wstring line = s.substr(p, e - p);
+        while (!line.empty() && line.back() == L'\r') line.pop_back();
+        p = e + 1;
+        if (line.empty()) continue;
+        std::vector<std::wstring> f;
+        size_t q = 0;
+        while (true) {
+            size_t t = line.find(L'\t', q);
+            f.push_back(line.substr(q, t == std::wstring::npos ? std::wstring::npos : t - q));
+            if (t == std::wstring::npos) break;
+            q = t + 1;
+        }
+        if (f.size() < 6 || f[2].empty()) continue;
+        ClipImgRec r;
+        r.fav = (f[0] == L"1");
+        r.day = f[1]; r.file = f[2];
+        r.w = _wtoi(f[3].c_str()); r.h = _wtoi(f[4].c_str());
+        r.bytes = _wtoi64(f[5].c_str());
+        if (f.size() >= 7) r.src = f[6];
+        if (GetFileAttributesW((ClipImgDir() + r.file).c_str()) == INVALID_FILE_ATTRIBUTES) continue;   // 图被外部删了，索引不留死引用
+        g_clipImg.push_back(r);
+    }
+    int today = ClipDayKey();
+    long long nowDay = ClipDayNum(today);
+    bool purged = false;
+    for (int i = (int)g_clipImg.size() - 1; i >= 0; --i) {          // 按天过期，收藏不删
+        int ymd = _wtoi(g_clipImg[i].day.c_str());
+        bool old = (ymd > 0) && (nowDay - ClipDayNum(ymd) > CLIP_KEEP_DAYS);
+        if (old && !g_clipImg[i].fav) {
+            ClipImgDropFiles(g_clipImg[i]);
+            g_clipImg.erase(g_clipImg.begin() + i);
+            purged = true;
+        }
+    }
+    if (purged) { SaveClipImg(); LogEvent(L"clip: purge images (keep 3 days)"); }
+}
+static long long ClipImgTotalBytes() {
+    long long t = 0;
+    for (const auto& r : g_clipImg) t += r.bytes;
+    return t;
+}
+static void ClipImgPurge() {
+    while ((int)g_clipImg.size() > CLIP_IMG_MAX) {                  // 条数上限：删最旧的未收藏
+        int victim = -1;
+        for (int i = (int)g_clipImg.size() - 1; i >= 0; --i) if (!g_clipImg[i].fav) { victim = i; break; }
+        if (victim < 0) break;
+        ClipImgDropFiles(g_clipImg[victim]);
+        g_clipImg.erase(g_clipImg.begin() + victim);
+    }
+    while (ClipImgTotalBytes() > CLIP_IMG_TOTAL) {                  // 总占用上限
+        int victim = -1;
+        for (int i = (int)g_clipImg.size() - 1; i >= 0; --i) if (!g_clipImg[i].fav) { victim = i; break; }
+        if (victim < 0) break;
+        ClipImgDropFiles(g_clipImg[victim]);
+        g_clipImg.erase(g_clipImg.begin() + victim);
+    }
+}
+static std::wstring ClipImgNewName() {
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t b[128];
+    swprintf(b, 128, L"%04d%02d%02d_%02d%02d%02d_%03d.png", st.wYear, st.wMonth, st.wDay,
+             st.wHour, st.wMinute, st.wSecond, (int)(GetTickCount() % 1000));
+    return b;
+}
+// 入库：体积/像素超限不进（跳过计数 +1，面板可见）；超限判断放在解码之前，避免白解码一张 8K 图
+static bool ClipImgAddDib(HGLOBAL hDib, const std::wstring& srcName) {
+    if (!hDib) return false;
+    int w = 0, hh = 0, bpp = 0;
+    {
+        const BITMAPINFOHEADER* bih = (const BITMAPINFOHEADER*)GlobalLock(hDib);
+        if (!bih) return false;
+        w = (int)bih->biWidth; hh = bih->biHeight < 0 ? -bih->biHeight : bih->biHeight; bpp = bih->biBitCount;
+        GlobalUnlock(hDib);
+    }
+    if (w <= 0 || hh <= 0) return false;
+    if ((long long)w * hh > CLIP_IMG_PIX_MAX || (long long)GlobalSize(hDib) > CLIP_IMG_BYTES_MAX) {
+        g_clipImgSkip++;
+        RegSetStrInt(L"ClipImgSkipCnt", g_clipImgSkip);
+        ClipNoteSkip(L"img-too-big");
+        return false;
+    }
+    Bitmap* bmp = ClipDibToBitmap(hDib, w, hh);
+    if (!bmp) { ClipNoteSkip(L"img-decode"); return false; }
+    CreateDirectoryW(ClipImgDir().c_str(), NULL);
+    CreateDirectoryW(ClipThumbDir().c_str(), NULL);
+    ClipImgRec r;
+    r.file = ClipImgNewName();
+    r.w = w; r.h = hh;
+    r.day = std::to_wstring(ClipDayKey());
+    r.src = srcName;
+    std::wstring path = ClipImgDir() + r.file;
+    bool ok = ClipSavePng(bmp, path);
+    delete bmp;
+    if (!ok) { DeleteFileW(path.c_str()); ClipNoteSkip(L"img-write"); return false; }
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad))
+        r.bytes = ((long long)fad.nFileSizeHigh << 32) | (long long)fad.nFileSizeLow;
+    ClipMakeThumb(path, ClipThumbPath(r.file));
+    for (const auto& x : g_clipImg) {                              // 同尺寸同字节数视为同一张，不重复记
+        if (x.w == r.w && x.h == r.h && x.bytes == r.bytes) {
+            DeleteFileW(path.c_str()); DeleteFileW(ClipThumbPath(r.file).c_str());
+            return false;
+        }
+    }
+    g_clipImg.insert(g_clipImg.begin(), r);
+    ClipImgPurge();
+    g_clipPage = 0;
+    SaveClipImg();
+    LogEvent(L"clip: image add " + std::to_wstring(r.w) + L"x" + std::to_wstring(r.h) +
+             L" " + ClipSizeText(r.bytes));
+    return true;
+}
+static bool CopyClipImage(const std::wstring& file, bool* hasAlpha = NULL) {
+    if (hasAlpha) *hasAlpha = false;
+    Bitmap* bmp = Bitmap::FromFile((ClipImgDir() + file).c_str());
+    if (!bmp) return false;
+    if (bmp->GetLastStatus() != Ok) { delete bmp; return false; }
+    int w = (int)bmp->GetWidth(), h = (int)bmp->GetHeight();
+    Rect rect(0, 0, w, h);
+    BitmapData bd;
+    if (bmp->LockBits(&rect, ImageLockModeRead, PixelFormat32bppARGB, &bd) != Ok) { delete bmp; return false; }
+    bool alpha = false;
+    for (int y = 0; y < h && !alpha; y++) {
+        const BYTE* row = (const BYTE*)bd.Scan0 + (size_t)y * bd.Stride;
+        for (int x = 0; x < w; x++) if (row[x * 4 + 3] != 255) { alpha = true; break; }
+    }
+    size_t stride = (((size_t)w * 4 + 3) / 4) * 4;
+    size_t pixBytes = stride * (size_t)h;
+    std::vector<BYTE> pix(pixBytes, 0);
+    for (int y = 0; y < h; y++) {
+        const BYTE* srow = (const BYTE*)bd.Scan0 + (size_t)y * bd.Stride;
+        memcpy(&pix[(size_t)(h - 1 - y) * stride], srow, (size_t)w * 4);   // DIB 自下而上
+    }
+    bmp->UnlockBits(&bd);
+    delete bmp;
+    HGLOBAL hdib = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + pixBytes);
+    HGLOBAL h5 = NULL;
+    if (!hdib) return false;
+    {
+        BYTE* p = (BYTE*)GlobalLock(hdib);
+        BITMAPINFOHEADER* bih = (BITMAPINFOHEADER*)p;
+        ZeroMemory(bih, sizeof(BITMAPINFOHEADER));
+        bih->biSize = sizeof(BITMAPINFOHEADER);
+        bih->biWidth = w; bih->biHeight = h; bih->biPlanes = 1; bih->biBitCount = 32;
+        bih->biCompression = BI_RGB; bih->biSizeImage = (DWORD)pixBytes;
+        memcpy(p + sizeof(BITMAPINFOHEADER), pix.data(), pixBytes);
+        GlobalUnlock(hdib);
+    }
+    if (alpha) {                                     // 带透明的另设 DIBV5，目标程序不支持 alpha 时也不会变黑边
+        h5 = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPV5HEADER) + pixBytes);
+        if (h5) {
+            BYTE* q = (BYTE*)GlobalLock(h5);
+            BITMAPV5HEADER* v5 = (BITMAPV5HEADER*)q;
+            ZeroMemory(v5, sizeof(BITMAPV5HEADER));
+            v5->bV5Size = sizeof(BITMAPV5HEADER);
+            v5->bV5Width = w; v5->bV5Height = h; v5->bV5Planes = 1; v5->bV5BitCount = 32;
+            v5->bV5Compression = BI_BITFIELDS; v5->bV5SizeImage = (DWORD)pixBytes;
+            v5->bV5RedMask = 0x00FF0000; v5->bV5GreenMask = 0x0000FF00;
+            v5->bV5BlueMask = 0x000000FF; v5->bV5AlphaMask = 0xFF000000;
+            v5->bV5CSType = LCS_WINDOWS_COLOR_SPACE; v5->bV5Intent = LCS_GM_IMAGES;
+            memcpy(q + sizeof(BITMAPV5HEADER), pix.data(), pixBytes);
+            GlobalUnlock(h5);
+        }
+    }
+    bool okSet = false;
+    for (int tryN = 0; tryN < 5; tryN++) {
+        if (OpenClipboard(NULL)) {
+            EmptyClipboard();
+            bool ok1 = SetClipboardData(CF_DIB, hdib) != NULL;
+            if (ok1) hdib = NULL;
+            if (h5 && SetClipboardData(CF_DIBV5, h5)) h5 = NULL;
+            CloseClipboard();
+            okSet = ok1;
+            break;
+        }
+        Sleep(20);
+    }
+    if (hdib) GlobalFree(hdib);
+    if (h5) GlobalFree(h5);
+    if (hasAlpha) *hasAlpha = alpha;
+    return okSet;
+}
+static std::wstring ClipImgRowLabel(int idx) {
+    if (idx < 0 || idx >= (int)g_clipImg.size()) return L"";
+    const ClipImgRec& r = g_clipImg[idx];
+    std::wstring s;
+    if (r.fav) s += L"★ ";
+    if (idx == g_clipImgCopiedRow && (GetTickCount() - g_clipImgCopiedTick) < 2500) s += L"✓ 已复制 · ";
+    s += L"图片 " + std::to_wstring(r.w) + L"×" + std::to_wstring(r.h) + L" · " + ClipSizeText(r.bytes);
+    if (!r.src.empty()) {
+        std::wstring src = r.src;
+        if (src.size() > 12) src = src.substr(0, 12) + L"…";
+        s += L" · " + src;
+    }
+    return s;
+}
+static int ClipImgVisCount() { return (int)g_clipImg.size(); }
+static int ClipImgVisAt(int k) {                       // 收藏置顶，同类保持原顺序
+    if (k < 0) return -1;
+    for (int fav = 1; fav >= 0; fav--)
+        for (int i = 0; i < (int)g_clipImg.size(); i++) {
+            if ((g_clipImg[i].fav ? 1 : 0) != fav) continue;
+            if (k == 0) return i;
+            k--;
+        }
+    return -1;
+}
+static int ClipImgPageCount() {
+    int n = (int)g_clipImg.size();
+    int p = (n + IDC_CLIP_ROWMAX - 1) / IDC_CLIP_ROWMAX;
+    return p < 1 ? 1 : p;
+}
+static void ClipPasteToPrevImage(const std::wstring& file) {
+    if (!CopyClipImage(file)) { ShowBubble(L"复制图片失败，剪贴板可能被占用", 100); return; }
+    HWND tgt = g_clipPrevWnd;
+    if (!tgt || !IsWindow(tgt)) { ShowBubble(L"没有可粘贴的上一个窗口，图片已复制", 120); return; }
+    SetForegroundWindow(tgt);
+    Sleep(160);
+    keybd_event(VK_CONTROL, 0, 0, 0);
+    keybd_event(L'V', 0, 0, 0);
+    keybd_event(L'V', 0, KEYEVENTF_KEYUP, 0);
+    keybd_event(VK_CONTROL, 0, 0, 0);
+    keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0);
+    ShowBubble(L"已把图片粘贴到上一个窗口", 90);
+}
+static void ClipImgClearAll() {
+    for (const auto& r : g_clipImg) ClipImgDropFiles(r);
+    g_clipImg.clear();
+    ClipImgFreeCache();
+    g_clipImgSel = -1; g_clipImgCopiedRow = -1;
+    SaveClipImg();
+}
+static void ClipSetImgOn(bool on) {
+    g_clipImgOn = on;
+    RegSetStrInt(L"ClipImgOn", on ? 1 : 0);
 }
 static bool CopyClipText(const std::wstring& t) {   // 把指定历史写回系统剪贴板（不新增历史）
     // build22：剪贴板常被别的程序短暂占用，OpenClipboard 失败时重试几次，避免“点了没反应”
@@ -3492,7 +3925,7 @@ static std::wstring ClipRowLabel(int i) {
     if (i == g_clipCopiedRow && (GetTickCount() - g_clipCopiedTick) < 2500) tag += L"✓ 已复制 · ";
     return tag + t;
 }
-static void PollClipboard() {   // 读取剪贴板文本并加入历史（供 WM_CLIPBOARDUPDATE 调用）
+static void PollClipboard() {   // 读取剪贴板并加入历史（供 WM_CLIPBOARDUPDATE 调用）
     TracePhase(PH_CLIP);
     if (g_clipPaused) return;                                            // build25：用户手动暂停
     // build26：先看来源进程。密码管理器/远程桌面贴进来的东西，连格式标记都不用等，直接不记。
@@ -3505,7 +3938,12 @@ static void PollClipboard() {   // 读取剪贴板文本并加入历史（供 WM
         ClipNoteSkip(L"exclude-format");
         return;
     }
-    if (IsClipboardFormatAvailable(CF_UNICODETEXT) == FALSE) return;
+    // build29.4：格式判定顺序按任务说明 2.3 落地
+    //   黑名单/排除标记（上面已过） → CF_DIB 且图片开关开 → 图片分支（同批文本丢弃）
+    //   → CF_DIB 但开关关 → 退回文本分支 → 都没有 → 不入库
+    bool hasDib = IsClipboardFormatAvailable(CF_DIB) != FALSE;
+    bool hasText = IsClipboardFormatAvailable(CF_UNICODETEXT) != FALSE;
+    if (!hasDib && !hasText) return;
     if (!OpenClipboard(NULL)) return;
     UINT fmtHist = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
     if (fmtHist && IsClipboardFormatAvailable(fmtHist)) {
@@ -3514,6 +3952,34 @@ static void PollClipboard() {   // 读取剪贴板文本并加入历史（供 WM
         if (hh) { DWORD* pd = (DWORD*)GlobalLock(hh); if (pd) { allow = *pd; GlobalUnlock(hh); } }
         if (allow == 0) { CloseClipboard(); ClipNoteSkip(L"history-off"); return; }
     }
+    if (hasDib && g_clipImgOn) {
+        // Word/浏览器里「复制一张图」常常同时给 CF_DIB + CF_UNICODETEXT，按文档只留图，文本这一批丢弃
+        HGLOBAL hd = (HGLOBAL)GetClipboardData(CF_DIB);
+        HGLOBAL copy = NULL;
+        if (hd) {
+            SIZE_T sz = GlobalSize(hd);
+            if (sz > 0 && (long long)sz <= CLIP_IMG_BYTES_MAX) {
+                copy = GlobalAlloc(GMEM_MOVEABLE, sz);
+                if (copy) {
+                    const void* sp = GlobalLock(hd);
+                    void* dp = GlobalLock(copy);
+                    bool okc = (sp && dp);
+                    if (okc) memcpy(dp, sp, sz);
+                    if (dp) GlobalUnlock(copy);
+                    if (sp) GlobalUnlock(hd);
+                    if (!okc) { GlobalFree(copy); copy = NULL; }
+                }
+            }
+        }
+        CloseClipboard();
+        if (copy) {
+            bool added = ClipImgAddDib(copy, owner);
+            GlobalFree(copy);
+            if (added && g_clipWnd && IsWindow(g_clipWnd)) RenderGlassSheet(g_clipWnd);
+        }
+        return;
+    }
+    if (!hasText) { CloseClipboard(); return; }
     HANDLE h = GetClipboardData(CF_UNICODETEXT);
     std::wstring txt;
     if (h) {
@@ -4711,7 +5177,7 @@ static const std::vector<GlassCtrl>& AnnivControls() {
 static std::wstring ClipRowLabel(int i);   // 前向声明
 static int ClipPageSize() { return IDC_CLIP_ROWMAX; }
 static int ClipPageCount() {
-    int total = ClipVisCount();
+    int total = (g_clipTab == 1) ? ClipImgVisCount() : ClipVisCount();   // build29.4：页数按当前页签算
     int pages = (total + IDC_CLIP_ROWMAX - 1) / IDC_CLIP_ROWMAX;
     return pages < 1 ? 1 : pages;
 }
@@ -4725,28 +5191,49 @@ static const std::vector<GlassCtrl>& ClipControls() {
     v.clear();
     ClipClampPage();
     v.push_back({GC::LABEL, 0, {20,14,300,40}, L"剪贴板历史", NULL});
-    int vis = ClipVisCount();
     std::wstring sub;
-    if (!g_clipSearch.empty()) sub = L"找到 " + std::to_wstring(vis) + L" 条";
-    else sub = L"共 " + std::to_wstring(g_clipCount) + L" 条 · 收藏置顶";
     int pages = ClipPageCount();
+    if (g_clipTab == 0) {
+        int vis = ClipVisCount();
+        if (!g_clipSearch.empty()) sub = L"找到 " + std::to_wstring(vis) + L" 条";
+        else sub = L"共 " + std::to_wstring(g_clipCount) + L" 条 · 收藏置顶";
+        if (g_clipSkipCnt > 0) sub += L" · 已跳过 " + std::to_wstring(g_clipSkipCnt) + L" 条敏感内容";   // build26
+        if (g_clipCount == 0) sub = L"还没有记录 · 复制文字后自动记一条";
+    } else {
+        sub = L"共 " + std::to_wstring((int)g_clipImg.size()) + L" 张";
+        if (g_clipImgSkip > 0) sub += L" · 已跳过 " + std::to_wstring(g_clipImgSkip) + L" 张大图";       // build29.4
+        if (g_clipImg.empty()) sub = L"还没有图片 · 截图或复制图片后自动记一张";
+    }
     if (pages > 1) sub += L" · 第 " + std::to_wstring(g_clipPage + 1) + L"/" + std::to_wstring(pages) + L" 页";
-    if (g_clipSkipCnt > 0) sub += L" · 已跳过 " + std::to_wstring(g_clipSkipCnt) + L" 条敏感内容";   // build26
-    if (g_clipCount == 0) sub = L"还没有记录 · 复制文字后自动记一条";
-    v.push_back({GC::LABEL, 0, {20,44,380,64}, sub, NULL});
-    // build25：搜索框 + 收藏按钮
-    v.push_back({GC::EDIT,   IDC_CLIP_SEARCH, {20,70,300,98}, L"", NULL});
-    bool favSel = (g_clipLastSel >= 0 && g_clipLastSel < g_clipCount && ClipFav(g_clip[g_clipLastSel]));
-    v.push_back({GC::BUTTON, IDC_CLIP_FAV,    {308,70,380,98}, favSel ? L"取消收藏" : L"★ 收藏", NULL});
+    v.push_back({GC::LABEL, 0, {20,44,286,64}, sub, NULL});
+    // build29.4：文字 / 图片两个页签（数据分文件存，零迁移）
+    v.push_back({GC::BUTTON, IDC_CLIP_TAB_TEXT, {20,68,150,96}, L"文字 " + std::to_wstring(g_clipCount), NULL});
+    v.push_back({GC::BUTTON, IDC_CLIP_TAB_IMG,  {156,68,286,96}, L"图片 " + std::to_wstring((int)g_clipImg.size()), NULL});
+    v.push_back({GC::BUTTON, IDC_CLIP_IMGON,    {292,44,380,66}, g_clipImgOn ? L"记图片：开" : L"记图片：关", NULL});
+    bool favSel = false;
+    if (g_clipTab == 0) {
+        // build25：搜索框 + 收藏按钮（图片页不搜索，位置留给收藏）
+        v.push_back({GC::EDIT, IDC_CLIP_SEARCH, {20,100,300,126}, L"", NULL});
+        favSel = (g_clipLastSel >= 0 && g_clipLastSel < g_clipCount && ClipFav(g_clip[g_clipLastSel]));
+    } else {
+        favSel = (g_clipImgSel >= 0 && g_clipImgSel < (int)g_clipImg.size() && g_clipImg[g_clipImgSel].fav);
+    }
+    v.push_back({GC::BUTTON, IDC_CLIP_FAV, {308,100,380,126}, favSel ? L"取消收藏" : L"★ 收藏", NULL});
     int first = g_clipPage * ClipPageSize();
     for (int i = 0; i < ClipPageSize(); i++) {
-        int idx = ClipVisAt(first + i);
-        if (idx < 0) break;   // 只画有内容的条
-        int top = 106 + i * 34;
-        v.push_back({GC::BUTTON, IDC_CLIP_ROWBASE + i, {20, top, 380, top + 30}, ClipRowLabel(idx), NULL});
+        int top = 132 + i * 32;
+        if (g_clipTab == 0) {
+            int idx = ClipVisAt(first + i);
+            if (idx < 0) break;   // 只画有内容的条
+            v.push_back({GC::BUTTON, IDC_CLIP_ROWBASE + i, {20, top, 380, top + 28}, ClipRowLabel(idx), NULL});
+        } else {
+            int idx = ClipImgVisAt(first + i);
+            if (idx < 0) break;
+            v.push_back({GC::BUTTON, IDC_CLIP_ROWBASE + i, {20, top, 380, top + 28}, ClipImgRowLabel(idx), NULL});
+        }
     }
     // 底栏：粘贴回上一个窗口 / 暂停记录 / 关闭；清空 / 翻页
-    v.push_back({GC::BUTTON, IDC_CLIP_PASTE, {20,392,200,422}, L"粘贴回上一个窗口", NULL});
+    v.push_back({GC::BUTTON, IDC_CLIP_PASTE, {20,392,200,422}, g_clipTab == 1 ? L"复制图片 / 粘贴回上一个窗口" : L"粘贴回上一个窗口", NULL});
     v.push_back({GC::BUTTON, IDC_CLIP_PAUSE, {206,392,294,422}, g_clipPaused ? L"恢复记录" : L"暂停记录", NULL});
     v.push_back({GC::BUTTON, IDC_CLIP_PAUSE30, {290,430,380,460}, L"暂停 30 分钟", NULL});   // build26
     v.push_back({GC::BUTTON, IDC_CLIP_CLOSE, {300,392,380,422}, L"关闭", NULL});
@@ -4756,6 +5243,41 @@ static const std::vector<GlassCtrl>& ClipControls() {
         v.push_back({GC::BUTTON, IDC_CLIP_NEXT, {218,430,282,460}, L"下页", NULL});
     }
     return v;
+}
+// build29.4：图片行的 26×26 缩略图。放在控件循环之后自绘，避免把 GlassCtrl 结构再加字段。
+static void DrawClipThumbs(Graphics& g, int w, int h) {
+    if (g_clipTab != 1) return;
+    (void)w; (void)h;
+    int first = g_clipPage * ClipPageSize();
+    for (int i = 0; i < ClipPageSize(); i++) {
+        int idx = ClipImgVisAt(first + i);
+        if (idx < 0) break;
+        const ClipImgRec& r = g_clipImg[idx];
+        Bitmap* b = NULL;
+        auto it = g_thumbCache.find(r.file);
+        if (it != g_thumbCache.end()) b = it->second;
+        else {
+            std::wstring tp = ClipThumbPath(r.file);
+            if (GetFileAttributesW(tp.c_str()) == INVALID_FILE_ATTRIBUTES)
+                ClipMakeThumb(ClipImgDir() + r.file, tp);      // 缩略图丢了就地补一张
+            b = Bitmap::FromFile(tp.c_str());
+            if (b && (b->GetLastStatus() != Ok || b->GetWidth() == 0)) { delete b; b = NULL; }
+            g_thumbCache[r.file] = b;                          // 失败也缓存 NULL，避免每帧重试解码
+        }
+        if (!b) continue;
+        int tw = (int)b->GetWidth(), th = (int)b->GetHeight();
+        double s = 26.0 / (double)(tw > th ? tw : th);
+        int dw = (int)(tw * s), dh = (int)(th * s);
+        if (dw < 1) dw = 1;
+        if (dh < 1) dh = 1;
+        int boxRight = 374;
+        int x = boxRight - dw, y = 132 + i * 32 + (28 - dh) / 2;
+        SolidBrush white(Color(255, 255, 255, 255));           // 透明底图在深色面板上会糊成一团，垫白
+        g.FillRectangle(&white, x - 1, y - 1, dw + 2, dh + 2);
+        g.DrawImage(b, x, y, dw, dh);
+        Pen pn(Color(210, 190, 175, 160), 1.0f);
+        g.DrawRectangle(&pn, x - 1, y - 1, dw + 2, dh + 2);
+    }
 }
 
 // 资源看护面板：数值行全部动态绘制（DrawResourceSheet），此处仅保留关闭按钮供点击命中
@@ -6661,6 +7183,7 @@ static void RenderGlassSheet(HWND hwnd) {
         if (kind == SheetKind::CALENDAR) DrawCalendarGrid(g);
         if (kind == SheetKind::NOTEBOOK) DrawNoteText(g);
         if (kind == SheetKind::STICKYHIST) DrawStickyHistory(g, w, h);
+        if (kind == SheetKind::CLIPBOARD) DrawClipThumbs(g, w, h);   // build29.4：图片页行尾缩略图
         if (kind == SheetKind::RESOURCE) DrawResourceSheet(g, w, h);
         if (kind == SheetKind::WEATHER) DrawWeatherSheet(g, w, h);
         if (kind == SheetKind::AI) DrawAISheet(g, w, h);
@@ -10203,27 +10726,57 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             } else if (kind == SheetKind::CLIPBOARD) {
                 // build22：每根小条就是一个按钮，点它立刻把该条写回系统剪贴板
                 // build25：单击=复制，双击=复制并粘贴回上一个窗口
-                if (id >= IDC_CLIP_ROWBASE && id < IDC_CLIP_ROWBASE + IDC_CLIP_ROWMAX) {
+                if (id == IDC_CLIP_TAB_TEXT || id == IDC_CLIP_TAB_IMG) {
+                    // build29.4：切页签只改显示，两边数据互不影响；翻页位置各自回到第 1 页
+                    g_clipTab = (id == IDC_CLIP_TAB_IMG) ? 1 : 0;
+                    RegSetStrInt(L"ClipTab", g_clipTab);
+                    g_clipPage = 0;
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                } else if (id == IDC_CLIP_IMGON) {
+                    ClipSetImgOn(!g_clipImgOn);
+                    ShowBubble(g_clipImgOn ? L"开始记录复制的图片" : L"不再记录图片，文字照常记", 110);
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                } else if (id >= IDC_CLIP_ROWBASE && id < IDC_CLIP_ROWBASE + IDC_CLIP_ROWMAX) {
                     int row = id - IDC_CLIP_ROWBASE;
-                    int idx = ClipVisAt(g_clipPage * ClipPageSize() + row);   // 过滤/收藏置顶后的真实下标
-                    if (idx >= 0) {
-                        std::wstring body = ClipBody(g_clip[idx]);
-                        DWORD now = GetTickCount();
-                        bool dbl = (g_clipRowIdx == idx && (now - g_clipRowTick) < 700);
-                        g_clipRowIdx = idx; g_clipRowTick = now; g_clipLastSel = idx;
-                        if (dbl) {
-                            ClipPasteToPrev(body);
-                        } else if (CopyClipText(body)) {
-                            g_clipSel = idx; g_clipCopiedRow = idx; g_clipCopiedTick = now;
-                            ShowBubble(L"已复制到剪贴板", 90);
-                        } else {
-                            ShowBubble(L"剪贴板正被别的程序占用，复制失败，再来一次", 90);
+                    DWORD now = GetTickCount();
+                    if (g_clipTab == 1) {
+                        int idx = ClipImgVisAt(g_clipPage * ClipPageSize() + row);
+                        if (idx >= 0) {
+                            std::wstring file = g_clipImg[idx].file;
+                            bool dbl = (g_clipImgCopiedRow == idx && (now - g_clipImgCopiedTick) < 700);
+                            g_clipImgSel = idx; g_clipImgCopiedRow = idx; g_clipImgCopiedTick = now;
+                            if (dbl) ClipPasteToPrevImage(file);
+                            else if (CopyClipImage(file)) ShowBubble(L"已复制图片到剪贴板", 90);
+                            else ShowBubble(L"复制图片失败，剪贴板可能被别的程序占用", 90);
+                        }
+                    } else {
+                        int idx = ClipVisAt(g_clipPage * ClipPageSize() + row);   // 过滤/收藏置顶后的真实下标
+                        if (idx >= 0) {
+                            std::wstring body = ClipBody(g_clip[idx]);
+                            bool dbl = (g_clipRowIdx == idx && (now - g_clipRowTick) < 700);
+                            g_clipRowIdx = idx; g_clipRowTick = now; g_clipLastSel = idx;
+                            if (dbl) {
+                                ClipPasteToPrev(body);
+                            } else if (CopyClipText(body)) {
+                                g_clipSel = idx; g_clipCopiedRow = idx; g_clipCopiedTick = now;
+                                ShowBubble(L"已复制到剪贴板", 90);
+                            } else {
+                                ShowBubble(L"剪贴板正被别的程序占用，复制失败，再来一次", 90);
+                            }
                         }
                     }
                 } else if (id == IDC_CLIP_SEARCH) {
                     g_editTarget = IDC_CLIP_SEARCH; g_focusEdit = hwnd; g_editLen = 0; SetFocus(hwnd);
                 } else if (id == IDC_CLIP_FAV) {
-                    if (g_clipLastSel >= 0 && g_clipLastSel < g_clipCount) {
+                    if (g_clipTab == 1) {
+                        if (g_clipImgSel >= 0 && g_clipImgSel < (int)g_clipImg.size()) {
+                            g_clipImg[g_clipImgSel].fav = !g_clipImg[g_clipImgSel].fav;
+                            SaveClipImg();
+                            ShowBubble(g_clipImg[g_clipImgSel].fav ? L"已收藏，置顶显示" : L"已取消收藏", 90);
+                        } else ShowBubble(L"先点一张图片再收藏", 90);
+                    } else if (g_clipLastSel >= 0 && g_clipLastSel < g_clipCount) {
                         std::wstring body = ClipBody(g_clip[g_clipLastSel]);
                         if (ClipFav(g_clip[g_clipLastSel])) g_clip[g_clipLastSel] = body;
                         else g_clip[g_clipLastSel] = std::wstring(1, L'\x01') + body;
@@ -10231,7 +10784,11 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                         ShowBubble(ClipFav(g_clip[g_clipLastSel]) ? L"已收藏，置顶显示" : L"已取消收藏", 90);
                     } else ShowBubble(L"先点一条记录再收藏", 90);
                 } else if (id == IDC_CLIP_PASTE) {
-                    if (g_clipLastSel >= 0 && g_clipLastSel < g_clipCount)
+                    if (g_clipTab == 1) {
+                        if (g_clipImgSel >= 0 && g_clipImgSel < (int)g_clipImg.size())
+                            ClipPasteToPrevImage(g_clipImg[g_clipImgSel].file);
+                        else ShowBubble(L"先点一张图片再粘贴", 90);
+                    } else if (g_clipLastSel >= 0 && g_clipLastSel < g_clipCount)
                         ClipPasteToPrev(ClipBody(g_clip[g_clipLastSel]));
                     else ShowBubble(L"先点一条记录再粘贴", 90);
                 } else if (id == IDC_CLIP_PREV) {
@@ -10252,9 +10809,13 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     RenderGlassSheet(hwnd);
                     return 0;
                 } else if (id == IDC_CLIP_CLEAR) {
-                    if (g_clipCount > 0 && MessageBoxW(hwnd, L"确定清空全部剪贴板历史吗？该操作不可恢复。", L"大橘剪贴板", MB_YESNO | MB_ICONWARNING) == IDYES) {
+                    // build29.4：文字与图片一起清，clipimg 下的原图和缩略图一并删掉，不留孤儿文件
+                    bool any = (g_clipCount > 0 || !g_clipImg.empty());
+                    if (any && MessageBoxW(hwnd, L"确定清空全部剪贴板历史吗？图片文件会一起删除，该操作不可恢复。", L"大橘剪贴板", MB_YESNO | MB_ICONWARNING) == IDYES) {
                         g_clipCount = 0; g_clipSel = -1; g_clipCopiedRow = -1; g_clipPage = 0;
                         g_clipLastSel = -1; g_clipSearch.clear(); SaveClip();
+                        ClipImgClearAll();
+                        LogEvent(L"clip: clear text+images");
                     }
                 } else if (id == IDC_CLIP_CLOSE) { DestroyWindow(hwnd); return 0; }
                 RenderGlassSheet(hwnd);   // 立即刷新：小条上出现「✓ 已复制」、统计数字跟着变

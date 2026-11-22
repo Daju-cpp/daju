@@ -132,6 +132,10 @@
 #define IDC_CLIP_PASTE    1102
 #define IDC_CLIP_PAUSE    1103   // build25：暂停/恢复剪贴板记录
 #define IDC_CLIP_PAUSE30  1104   // build26：暂停记录 30 分钟（到期自动恢复）
+// build29.4：剪贴板图片（文字 / 图片两个页签 + 独立开关）
+#define IDC_CLIP_IMGON     1105
+#define IDC_CLIP_TAB_TEXT  1106
+#define IDC_CLIP_TAB_IMG   1107
 #define IDM_CLIPBOARD     218
 
 // 大橘菜单 → 便签入口
