@@ -5236,7 +5236,7 @@ static const std::vector<GlassCtrl>& ClipControls() {
         int vis = ClipVisCount();
         if (!g_clipSearch.empty()) sub = L"找到 " + std::to_wstring(vis) + L" 条";
         else sub = L"共 " + std::to_wstring(g_clipCount) + L" 条 · 收藏置顶";
-        if (g_clipSkipCnt > 0) sub += L" · 已跳过 " + std::to_wstring(g_clipSkipCnt) + L" 条敏感内容";   // build26
+        if (g_clipSkipCnt > 0) sub += L" · 跳过 " + std::to_wstring(g_clipSkipCnt) + L" 条敏感";   // build26
         if (g_clipCount == 0) sub = L"还没有记录 · 复制文字后自动记一条";
     } else {
         sub = L"共 " + std::to_wstring((int)g_clipImg.size()) + L" 张";
