@@ -3777,33 +3777,7 @@ static void LogEvent(const std::wstring& what);   // 定义在托盘区，这里
 static void ClipSetPaused(bool v) { g_clipPaused = v; RegSetStrInt(L"ClipPaused", v ? 1 : 0); }
 // 敏感内容识别：宁可漏存也不要把密码/密钥留在明文文件里。
 // 只对短文本（<=200 字）判定，避免把整段代码/日志误判成敏感。
-static bool LooksSensitive(const std::wstring& t) {
-    if (t.empty() || t.size() > 200) return false;
-    std::wstring lc = t;
-    for (auto& c : lc) c = (c >= L'A' && c <= L'Z') ? (wchar_t)(c + 32) : c;
-    static const wchar_t* kKeys[] = {
-        L"password", L"passwd", L"pwd=", L"密码", L"口令", L"token", L"secret",
-        L"api_key", L"apikey", L"access_key", L"private key", L"-----begin", L"验证码", L"校验码"
-    };
-    for (auto k : kKeys) if (lc.find(k) != std::wstring::npos) return true;
-    // 整串是 16~19 位纯数字：银行卡/证件号一类，不存
-    if (t.size() >= 16 && t.size() <= 19) {
-        bool allDigit = true;
-        for (auto c : t) if (c < L'0' || c > L'9') { allDigit = false; break; }
-        if (allDigit) return true;
-    }
-    // 无空格的 16 位以上字母数字混合串：像密钥/哈希，不存
-    if (t.size() >= 16 && t.size() <= 128) {
-        bool hasSpace = false, hasDigit = false, hasAlpha = false;
-        for (auto c : t) {
-            if (c == L' ') hasSpace = true;
-            else if (c >= L'0' && c <= L'9') hasDigit = true;
-            else if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z')) hasAlpha = true;
-        }
-        if (!hasSpace && hasDigit && hasAlpha) return true;
-    }
-    return false;
-}
+// build29.7：旧的 build25 判定已并入 ClipLooksSensitive，这里不再保留第二套规则
 static bool ClipFav(const std::wstring& s) { return !s.empty() && s[0] == L'\x01'; }
 static std::wstring ClipBody(const std::wstring& s) { return ClipFav(s) ? s.substr(1) : s; }
 static wchar_t ClipLc(wchar_t c) { return (c >= L'A' && c <= L'Z') ? (wchar_t)(c + 32) : c; }
@@ -3978,7 +3952,7 @@ static bool ClipLooksSensitive(const std::wstring& t) {
         L"密码", L"口令", L"验证码", L"校验码", L"动态码", L"身份证", L"银行卡", L"卡号", L"安全码", L"私钥",
         L"password", L"passwd", L"pwd", L"verification code", L"verify code", L"security code",
         L"captcha", L"one-time password", L"otp", L"api key", L"apikey", L"api_key",
-        L"access token", L"access_token", L"private key", L"cvv", L"secret key"
+        L"access token", L"access_token", L"private key", L"cvv", L"secret key", L"-----begin"
     };
     for (size_t i = 0; i < sizeof(kw) / sizeof(kw[0]); i++)
         if (s.find(kw[i]) != std::wstring::npos) return true;
@@ -4000,6 +3974,16 @@ static bool ClipLooksSensitive(const std::wstring& t) {
         int d = 0;
         for (int i = 0; i < 17; i++) if (t[i] >= L'0' && t[i] <= L'9') d++;
         if (d == 17 && (t[17] == L'x' || t[17] == L'X')) return true;
+    }
+    // 32 位以上、整串只有字母和数字（无空格无标点）：哈希 / token 一类
+    if (t.size() >= 32) {
+        bool alnumOnly = true, hasA = false, hasD = false;
+        for (wchar_t c : t) {
+            if (c >= L'0' && c <= L'9') hasD = true;
+            else if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z')) hasA = true;
+            else { alnumOnly = false; break; }
+        }
+        if (alnumOnly && hasA && hasD) return true;
     }
     return false;
 }
@@ -4662,7 +4646,7 @@ static void PollClipboard() {   // 读取剪贴板并加入历史（供 WM_CLIPB
         if (p) { txt = p; GlobalUnlock(h); }
     }
     CloseClipboard();
-    if (LooksSensitive(txt)) {   // build25：像密码/密钥的，记进明文历史是不负责任的
+    if (ClipLooksSensitive(txt)) {   // build29.7：统一走一套判定，命中就提示一句、不入历史
         ClipNoteSkip(L"sensitive");
         ShowBubble(L"这条像密码或密钥，我没往历史里存喵", 120);
         return;
