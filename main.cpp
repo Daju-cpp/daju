@@ -37,6 +37,8 @@
 #include <iphlpapi.h>
 #include <commdlg.h>
 #include <zlib.h>
+#include <dpapi.h>      // build29.7：剪贴板历史加密落盘（CryptProtectData）
+#include <cwctype>
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
@@ -3901,10 +3903,129 @@ static int ClipVisAt(int k) {                  // 第 k 个可见项 → 真实�
         }
     return -1;
 }
+// ---------- build29.7：剪贴板历史隐私加固 ----------
+// 两个问题一起修：
+//   ① clip.dat 原来是明文 UTF-8，用户复制的密码/验证码/卡号全在里面，被任何程序读到就是明文泄露；
+//   ② 这类凭证本来就不该进历史。
+// 现在：疑似凭证不再入历史；clip.dat 改成 DPAPI 密文（绑定当前 Windows 账号 + 本机，拷到别的机器解不开）。
+// 兼容：旧明文文件照常能读，第一次读完立刻重写成密文，不需要用户手动迁移。
+static const char kClipEncMagic[] = "DJENC1\n";
+static const int  kClipEncMagicLen = 7;
+
+static std::string ClipUtf8FromWide(const std::wstring& s) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), NULL, 0, NULL, NULL);
+    std::string u(n > 0 ? n : 0, '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), &u[0], n, NULL, NULL);
+    return u;
+}
+static std::wstring ClipWideFromUtf8(const std::string& u) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, u.c_str(), (int)u.size(), NULL, 0);
+    std::wstring s(n > 0 ? n : 0, L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, u.c_str(), (int)u.size(), &s[0], n);
+    return s;
+}
+static std::string ClipDpapiProtect(const std::string& plain) {
+    DATA_BLOB in = { (DWORD)plain.size(), (BYTE*)plain.data() };
+    DATA_BLOB out = { 0, NULL };
+    if (!CryptProtectData(&in, L"大橘剪贴板历史", NULL, NULL, NULL,
+                          CRYPTPROTECT_UI_FORBIDDEN, &out)) return std::string();
+    std::string r((const char*)out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return r;
+}
+static bool ClipDpapiUnprotect(const std::string& blob, std::string& plain) {
+    if (blob.empty()) return false;
+    DATA_BLOB in = { (DWORD)blob.size(), (BYTE*)blob.data() };
+    DATA_BLOB out = { 0, NULL };
+    if (!CryptUnprotectData(&in, NULL, NULL, NULL, NULL,
+                            CRYPTPROTECT_UI_FORBIDDEN, &out)) return false;
+    plain.assign((const char*)out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return true;
+}
+static std::string ReadBlobFile(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return std::string();
+    DWORD sz = GetFileSize(h, NULL);
+    std::string b(sz > 0 ? (size_t)sz : 0, '\0');
+    if (sz > 0) { DWORD rd = 0; ReadFile(h, &b[0], sz, &rd, NULL); b.resize(rd); }
+    CloseHandle(h);
+    return b;
+}
+static void WriteBlobFile(const std::wstring& path, const std::string& data) {
+    // 与 WriteUtf8File 同样的原子写：先 .tmp + Flush，再 rename，断电不留半截文件
+    std::wstring tmp = path + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, NULL,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0;
+    if (!data.empty()) WriteFile(h, data.c_str(), (DWORD)data.size(), &wr, NULL);
+    FlushFileBuffers(h);
+    CloseHandle(h);
+    MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+}
+// 疑似凭证判定：宁可少记一条，也别把密码留在盘上。
+// 说明：4~8 位纯数字（验证码最常见形态）与 15 位以上纯数字（卡号/证件号）一律跳过，
+// 代价是「1234」这类短编号也不进历史 —— 这是刻意的取舍，要放宽就改这里的位数阈值。
+static bool ClipLooksSensitive(const std::wstring& t) {
+    std::wstring s;
+    s.reserve(t.size());
+    for (wchar_t c : t) s.push_back((wchar_t)towlower((int)c));
+
+    static const wchar_t* kw[] = {
+        L"密码", L"口令", L"验证码", L"校验码", L"动态码", L"身份证", L"银行卡", L"卡号", L"安全码", L"私钥",
+        L"password", L"passwd", L"pwd", L"verification code", L"verify code", L"security code",
+        L"captcha", L"one-time password", L"otp", L"api key", L"apikey", L"api_key",
+        L"access token", L"access_token", L"private key", L"cvv", L"secret key"
+    };
+    for (size_t i = 0; i < sizeof(kw) / sizeof(kw[0]); i++)
+        if (s.find(kw[i]) != std::wstring::npos) return true;
+
+    if (s.rfind(L"sk-", 0) == 0 || s.rfind(L"ghp_", 0) == 0 || s.rfind(L"gho_", 0) == 0 ||
+        s.rfind(L"akia", 0) == 0 || s.rfind(L"xoxb-", 0) == 0 || s.rfind(L"bearer ", 0) == 0)
+        return true;
+
+    int digits = 0;
+    bool onlyDigits = true;
+    for (wchar_t c : t) {
+        if (c == L' ' || c == L'-' || c == L'\t') continue;
+        if (c >= L'0' && c <= L'9') digits++;
+        else { onlyDigits = false; break; }
+    }
+    if (onlyDigits && digits > 0) {
+        if (digits >= 15) return true;          // 卡号 / 证件号
+        if (digits >= 4) return true;            // 验证码（4~8 位；更长的纯数字也在此拦下）
+        return false;
+    }
+    if (t.size() == 18) {                        // 身份证末位 X
+        int d = 0;
+        for (int i = 0; i < 17; i++) if (t[i] >= L'0' && t[i] <= L'9') d++;
+        if (d == 17 && (t[17] == L'x' || t[17] == L'X')) return true;
+    }
+    return false;
+}
+
 static void SaveClip();   // build26：LoadClip 里的按天清理要落盘
 static void LoadClip() {
     g_clipCount = 0;
-    std::wstring s = ReadUtf8File(DP(L"clip.dat"));
+    // build29.7：clip.dat 现在是 DPAPI 密文；旧明文文件照常读，并标记稍后重写迁移
+    std::wstring s;
+    bool legacyPlain = false;
+    {
+        std::string raw = ReadBlobFile(DP(L"clip.dat"));
+        if (!raw.empty()) {
+            if ((int)raw.size() > kClipEncMagicLen && raw.compare(0, kClipEncMagicLen, kClipEncMagic) == 0) {
+                std::string plain;
+                if (ClipDpapiUnprotect(raw.substr(kClipEncMagicLen), plain))
+                    s = ClipWideFromUtf8(plain);
+                else LogEvent(L"clip: decrypt failed (other account or corrupted)");
+            } else {
+                legacyPlain = true;
+                s = ClipWideFromUtf8(raw);      // 旧版本留下的明文文件
+            }
+        }
+    }
     size_t p = 0;
     while (p < s.size() && g_clipCount < CLIP_MAX) {
         size_t e = s.find(L'\n', p);
@@ -3950,6 +4071,7 @@ static void LoadClip() {
     }
     if (purged) { SaveClip(); LogEvent(L"clip: purge (keep " + std::to_wstring(CLIP_KEEP_DAYS) + L" days)"); }
     LoadClipImg();   // build29.4：图片索引与文字分开存，各读各的，互不迁移
+    if (legacyPlain) { SaveClip(); LogEvent(L"clip: plain file migrated to dpapi"); }   // build29.7
 }
 static void SaveClip() {
     CreateDirectoryW(g_dataDir.c_str(), NULL);
@@ -3961,7 +4083,11 @@ static void SaveClip() {
         else d += std::to_wstring(today);
         d += L'\n';
     }
-    WriteUtf8File(DP(L"clip.dat"), s);
+    // build29.7：正文改成 DPAPI 密文落盘（密文前加 "DJENC1\n" 标识，便于区分旧明文文件）
+    std::string plain = ClipUtf8FromWide(s);
+    std::string enc = ClipDpapiProtect(plain);
+    if (!enc.empty()) WriteBlobFile(DP(L"clip.dat"), std::string(kClipEncMagic, kClipEncMagicLen) + enc);
+    else WriteUtf8File(DP(L"clip.dat"), s);   // 兜底：DPAPI 不可用时不至于把历史写丢
     WriteUtf8File(DP(L"clip_day.dat"), d);        // build26：日期与历史一一对应，按天过期靠它
 }
 static void AddClip(const std::wstring& txt) {
@@ -3969,6 +4095,7 @@ static void AddClip(const std::wstring& txt) {
     while (!t.empty() && (t.back() == L'\r' || t.back() == L'\n')) t.pop_back();
     for (size_t i = 0; i < t.size(); i++) if (t[i] == L'\n') t[i] = L' ';
     if (t.empty()) return;
+    if (ClipLooksSensitive(t)) { LogEvent(L"clip: sensitive item skipped"); return; }   // build29.7：凭证类内容不入历史
     if (t.size() > CLIP_LINE_MAX) t = t.substr(0, CLIP_LINE_MAX);   // 单条超长截断
     for (int i = 0; i < g_clipCount; i++) if (ClipBody(g_clip[i]) == t) return;   // 去重（按正文比，收藏/非收藏同一条只留一份）
     // 修正（2026-11-10）：列表满 CLIP_MAX 条时，原写法 for (i = count-1; i >= 0 && i < CLIP_MAX-1; i--)
