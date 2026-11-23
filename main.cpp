@@ -4622,18 +4622,27 @@ static std::wstring ClipRowLabel(int i) {
     return tag + t;
 }
 static DWORD g_clipSeqSeen = 0;   // build29.7：剪贴板序列号，防消息被合并时漏记
+static int   g_clipRetry = 0;     // build29.8：读失败时置位，定时器会再补一次
+static int   g_clipRetryN = 0;    // build29.8：连续重试次数上限，避免剪贴板长期为空时死循环
 static void PollClipboard() {   // 读取剪贴板并加入历史（供 WM_CLIPBOARDUPDATE 调用）
     TracePhase(PH_CLIP);
-    g_clipSeqSeen = GetClipboardSequenceNumber();
-    if (g_clipPaused) return;                                            // build25：用户手动暂停
-    if (g_clipSelfUntil && GetTickCount() < g_clipSelfUntil) return;      // 面板自己刚写进去的，别再记一遍
+    // build29.8：只有真正处理完，才把序列号记为已消费；读失败/读到空则挂起重试，
+    // 否则 OpenClipboard 抢不到或碰上 EmptyClipboard→SetClipboardData 的中间态就会静默漏记。
+    auto consume = []() { g_clipSeqSeen = GetClipboardSequenceNumber(); g_clipRetry = 0; g_clipRetryN = 0; };
+    auto retry = []() {
+        if (++g_clipRetryN > 60) { g_clipSeqSeen = GetClipboardSequenceNumber(); g_clipRetryN = 0; g_clipRetry = 0; }
+        else g_clipRetry = 1;
+    };
+    if (g_clipPaused) { consume(); return; }                             // build25：用户手动暂停
+    if (g_clipSelfUntil && GetTickCount() < g_clipSelfUntil) { consume(); return; }   // 面板自己刚写进去的，别再记一遍
     // build26：先看来源进程。密码管理器/远程桌面贴进来的东西，连格式标记都不用等，直接不记。
     std::wstring owner = ClipOwnerProc();
-    if (ClipProcBlacklisted(owner)) { ClipNoteSkip(L"proc=" + owner); return; }
+    if (ClipProcBlacklisted(owner)) { consume(); ClipNoteSkip(L"proc=" + owner); return; }
     // build25：尊重密码管理器等程序自己贴的「别记录我」标记：
     //   ExcludeClipboardContentFromMonitorProcessing  → 完全不入库
     //   CanIncludeInClipboardHistory = 0             → 同样不入库
     if (IsClipboardFormatAvailable(RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"))) {
+        consume();
         ClipNoteSkip(L"exclude-format");
         return;
     }
@@ -4642,14 +4651,14 @@ static void PollClipboard() {   // 读取剪贴板并加入历史（供 WM_CLIPB
     //   → CF_DIB 但开关关 → 退回文本分支 → 都没有 → 不入库
     bool hasDib = IsClipboardFormatAvailable(CF_DIB) != FALSE;
     bool hasText = IsClipboardFormatAvailable(CF_UNICODETEXT) != FALSE;
-    if (!hasDib && !hasText) return;
-    if (!OpenClipboard(NULL)) return;
+    if (!hasDib && !hasText) { consume(); return; }
+    if (!OpenClipboard(NULL)) { retry(); return; }
     UINT fmtHist = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
     if (fmtHist && IsClipboardFormatAvailable(fmtHist)) {
         HANDLE hh = GetClipboardData(fmtHist);
         DWORD allow = 1;
         if (hh) { DWORD* pd = (DWORD*)GlobalLock(hh); if (pd) { allow = *pd; GlobalUnlock(hh); } }
-        if (allow == 0) { CloseClipboard(); ClipNoteSkip(L"history-off"); return; }
+        if (allow == 0) { CloseClipboard(); consume(); ClipNoteSkip(L"history-off"); return; }
     }
     if (hasDib && g_clipImgOn) {
         // Word/浏览器里「复制一张图」常常同时给 CF_DIB + CF_UNICODETEXT，按文档只留图，文本这一批丢弃
@@ -4680,23 +4689,27 @@ static void PollClipboard() {   // 读取剪贴板并加入历史（供 WM_CLIPB
             GlobalFree(copy);
             if (added && g_clipWnd && IsWindow(g_clipWnd)) RenderGlassSheet(g_clipWnd);
         }
+        consume();
         return;
     }
-    if (!hasText) { CloseClipboard(); return; }
+    if (!hasText) { CloseClipboard(); consume(); return; }
     HANDLE h = GetClipboardData(CF_UNICODETEXT);
     std::wstring txt;
     if (h) {
         wchar_t* p = (wchar_t*)GlobalLock(h);
         if (p) { txt = p; GlobalUnlock(h); }
+        else { CloseClipboard(); retry(); return; }
     }
     CloseClipboard();
-    if (txt.empty()) return;      // 空文本更新（EmptyClipboard 的中间态）直接忽略，不当成一条历史
+    if (txt.empty()) { retry(); return; }   // 空文本中间态不算处理完，交给定时器再读
     if (ClipLooksSensitive(txt)) {   // build29.7：统一走一套判定，命中就提示一句、不入历史
+        consume();
         ClipNoteSkip(L"sensitive");
         ShowBubble(L"这条像密码或密钥，我没往历史里存喵", 120);
         return;
     }
     AddClip(txt);
+    consume();
 }
 static void CheckAnniv() {
     if (g_annivItems.empty()) return;
@@ -12544,7 +12557,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CREATE: SetTimer(hwnd, TIMER_ID, TIMER_MS, NULL); SetTimer(hwnd, TIMER_MEM, 30000, NULL); SetTimer(hwnd, TIMER_FOCUS, 2000, NULL); return 0;
         case WM_TIMER:
             // build29.7：序列号兜底 —— 系统把多条剪贴板通知合并/丢弃时（弹窗、忙时常见），内容也不会漏记
-            if (GetClipboardSequenceNumber() != g_clipSeqSeen) PollClipboard();
+            if (g_clipRetry || GetClipboardSequenceNumber() != g_clipSeqSeen) PollClipboard();
             if (wp == kTrayRetryId) {          // build24：托盘图标加不上时 8 秒重试，直到成功
                 if (!g_trayAdded) TrayAdd(hwnd);
                 return 0;
