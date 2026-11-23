@@ -3943,7 +3943,49 @@ static void WriteBlobFile(const std::wstring& path, const std::string& data) {
 // 说明：验证码/口令往往带「验证码」「动态码」「OTP」等字样，这类整条拦掉；
 // 纯数字只有 15 位以上（卡号/证件号）和 18 位末位 X（身份证）才拦，
 // 手机号、订单号、取件码、金额照常进历史 —— 数字长度不能当证据，乱拦会毁掉剪贴板最常用的场景。
+// build29.8：整条就是一个 .com / .cn 网址的，不进剪贴板历史（用户口径）
+// 只判「整条只有一个 token」，句子里夹带链接照常记录，避免把正常文本一起丢掉。
+static bool ClipIsComCnUrl(const std::wstring& t) {
+    std::wstring s;
+    s.reserve(t.size());
+    for (wchar_t c : t) s.push_back((wchar_t)towlower((int)c));
+    // 去首尾空白；中间只要有空格就不是「整条一个链接」
+    size_t b = s.find_first_not_of(L" \t\r\n");
+    if (b == std::wstring::npos) return false;
+    size_t e = s.find_last_not_of(L" \t\r\n");
+    s = s.substr(b, e - b + 1);
+    if (s.find_first_of(L" \t\r\n") != std::wstring::npos) return false;
+    // 去掉包裹的引号、括号和句末标点（聊天里常见）
+    static const wchar_t* trimFront = L"\"'`“”‘’()（）<>《》【】[]";
+    static const wchar_t* trimBack  = L"\"'`“”‘’()（）<>《》【】[].,;:!?。，、；：！？…";
+    size_t f = s.find_first_not_of(trimFront);
+    if (f == std::wstring::npos) return false;
+    size_t r = s.find_last_not_of(trimBack);
+    if (r == std::wstring::npos || r < f) return false;
+    s = s.substr(f, r - f + 1);
+
+    std::wstring host;
+    size_t scheme = s.find(L"://");
+    if (scheme != std::wstring::npos) host = s.substr(scheme + 3);
+    else host = s;
+    size_t cut = host.find_first_of(L"/?#");
+    if (cut != std::wstring::npos) host = host.substr(0, cut);
+    size_t colon = host.find(L':');                 // 去掉端口
+    if (colon != std::wstring::npos) host = host.substr(0, colon);
+
+    if (host.empty() || host.find(L'.') == std::wstring::npos) return false;
+    for (wchar_t c : host) {                        // 域名只允许字母、数字、点、短横
+        if (c == L'.' || c == L'-') continue;
+        if (c >= L'a' && c <= L'z') continue;
+        if (c >= L'0' && c <= L'9') continue;
+        return false;
+    }
+    if (host.size() >= 5 && host.compare(host.size() - 4, 4, L".com") == 0) return true;   // 含 .com.cn 的会先落在 .com 上
+    if (host.size() >= 4 && host.compare(host.size() - 3, 3, L".cn") == 0) return true;
+    return false;
+}
 static bool ClipLooksSensitive(const std::wstring& t) {
+    if (ClipIsComCnUrl(t)) return true;
     std::wstring s;
     s.reserve(t.size());
     for (wchar_t c : t) s.push_back((wchar_t)towlower((int)c));
