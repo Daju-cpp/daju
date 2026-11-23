@@ -4579,8 +4579,10 @@ static std::wstring ClipRowLabel(int i) {
     if (i == g_clipCopiedRow && (GetTickCount() - g_clipCopiedTick) < 2500) tag += L"✓ 已复制 · ";
     return tag + t;
 }
+static DWORD g_clipSeqSeen = 0;   // build29.7：剪贴板序列号，防消息被合并时漏记
 static void PollClipboard() {   // 读取剪贴板并加入历史（供 WM_CLIPBOARDUPDATE 调用）
     TracePhase(PH_CLIP);
+    g_clipSeqSeen = GetClipboardSequenceNumber();
     if (g_clipPaused) return;                                            // build25：用户手动暂停
     if (g_clipSelfUntil && GetTickCount() < g_clipSelfUntil) return;      // 面板自己刚写进去的，别再记一遍
     // build26：先看来源进程。密码管理器/远程桌面贴进来的东西，连格式标记都不用等，直接不记。
@@ -4646,6 +4648,7 @@ static void PollClipboard() {   // 读取剪贴板并加入历史（供 WM_CLIPB
         if (p) { txt = p; GlobalUnlock(h); }
     }
     CloseClipboard();
+    if (txt.empty()) return;      // 空文本更新（EmptyClipboard 的中间态）直接忽略，不当成一条历史
     if (ClipLooksSensitive(txt)) {   // build29.7：统一走一套判定，命中就提示一句、不入历史
         ClipNoteSkip(L"sensitive");
         ShowBubble(L"这条像密码或密钥，我没往历史里存喵", 120);
@@ -12498,6 +12501,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_CREATE: SetTimer(hwnd, TIMER_ID, TIMER_MS, NULL); SetTimer(hwnd, TIMER_MEM, 30000, NULL); SetTimer(hwnd, TIMER_FOCUS, 2000, NULL); return 0;
         case WM_TIMER:
+            // build29.7：序列号兜底 —— 系统把多条剪贴板通知合并/丢弃时（弹窗、忙时常见），内容也不会漏记
+            if (GetClipboardSequenceNumber() != g_clipSeqSeen) PollClipboard();
             if (wp == kTrayRetryId) {          // build24：托盘图标加不上时 8 秒重试，直到成功
                 if (!g_trayAdded) TrayAdd(hwnd);
                 return 0;
