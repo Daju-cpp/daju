@@ -118,9 +118,16 @@ static std::wstring g_detSite, g_detUser, g_detPass;
 // 页面侧脚本：监听密码框改动/表单提交，把站点+账号+密码抛给外壳
 static const wchar_t* kPwJs = LR"JS(
 (function(){
-  // 每次导航后都上报当前页 hostname，供宿主判断有没有已保存的密码（放在防重检查之前）
+  // 每次导航后上报当前页 hostname，供宿主判断有没有已保存的密码。
+  // 只在页面真的存在密码框时才上报：起始页、目录列表、纯文章页不该弹「要不要填密码」。
   // 注意：不能用 'nav:' 前缀——宿主 MsgEv 有 StartsWith("nav:") 分支，会把 'nav:host:xx' 截成 'host:xx' 当网址导航，形成死循环
-  try { chrome.webview.postMessage('djhost:' + location.hostname); } catch(e) {}
+  function djReportHost(){
+    try {
+      if (document.querySelector('input[type=password]')) chrome.webview.postMessage('djhost:' + location.hostname);
+    } catch(e) {}
+  }
+  djReportHost();
+  if (document.readyState !== 'complete') document.addEventListener('DOMContentLoaded', djReportHost, { once: true });
   if (window.__djPwHooked) return; window.__djPwHooked = true;
   function userFor(pw){
     var n = pw, i = 0;
