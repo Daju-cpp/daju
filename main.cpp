@@ -3956,8 +3956,8 @@ static bool ClipIsComCnUrl(const std::wstring& t) {
     s = s.substr(b, e - b + 1);
     if (s.find_first_of(L" \t\r\n") != std::wstring::npos) return false;
     // 去掉包裹的引号、括号和句末标点（聊天里常见）
-    static const wchar_t* trimFront = L"\"'`“”‘’()（）<>《》【】[]";
-    static const wchar_t* trimBack  = L"\"'`“”‘’()（）<>《》【】[].,;:!?。，、；：！？…";
+    static const wchar_t* trimFront = L"\"'`“”‘’()（）<>《》【】[]「」『』";
+    static const wchar_t* trimBack  = L"\"'`“”‘’()（）<>《》【】[]「」『』.,;:!?。，、；：！？…";
     size_t f = s.find_first_not_of(trimFront);
     if (f == std::wstring::npos) return false;
     size_t r = s.find_last_not_of(trimBack);
