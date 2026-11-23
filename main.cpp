@@ -955,7 +955,78 @@ static std::wstring SkinDisplayName(const std::wstring& dirName) {
     return dirName;
 }
 
-// 导入 .daju-skin（ZIP）：解到 data\skins\<包名>\，Windows 10/11 自带 tar.exe 能解 zip
+// 导入 .daju-skin（ZIP）：解到临时目录，找到真正的皮肤根后再搬进 data\skins\<包名>\
+// build29.4 修复：原来直接把 zip 解到 data\skins\<包名>\，包内若带一层文件夹
+// （打包工具默认行为），就会解成 skins\<包名>\<内层>\*.png，程序按 skins\<包名>\idle0.png
+// 找不到帧，用户看到的是「皮肤缺帧」，包明明导入成功却选不了。现在先在 .import_tmp 里解，
+// 剥掉多余层级、校验必需帧、同名皮肤问一句是否覆盖，再把干净的目录落到 skins\<包名>\。
+static void RemoveDirTree(const std::wstring& dir) {
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileW((dir + L"*").c_str(), &fd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            std::wstring p = dir + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                RemoveDirTree(p + L"\\");
+            } else {
+                SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(p.c_str());
+            }
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+    SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_NORMAL);
+    RemoveDirectoryW(dir.c_str());
+}
+
+// 在解包结果里定位真正的皮肤根：自己就是根 → 返回；唯一子目录 → 递归下钻；多个子目录 → 找含 idle0.png 的那个
+static std::wstring FindSkinRootIn(const std::wstring& root, int depth) {
+    if (depth > 6) return L"";
+    if (GetFileAttributesW((root + L"idle0.png").c_str()) != INVALID_FILE_ATTRIBUTES) return root;
+    std::vector<std::wstring> subs;
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileW((root + L"*").c_str(), &fd);
+    if (hf == INVALID_HANDLE_VALUE) return L"";
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        // 跳过 macOS 打包残留，否则会被当成唯一子目录带偏
+        if (wcscmp(fd.cFileName, L"__MACOSX") == 0) continue;
+        subs.push_back(root + fd.cFileName + L"\\");
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+    if (subs.empty()) return L"";
+    if (subs.size() == 1) return FindSkinRootIn(subs[0], depth + 1);
+    for (auto& s2 : subs) {
+        std::wstring r = FindSkinRootIn(s2, depth + 1);
+        if (!r.empty()) return r;
+    }
+    return L"";
+}
+
+// 把皮肤根里的顶层文件（png/wav/ini）复制到目标目录
+static int CopySkinFiles(const std::wstring& src, const std::wstring& dest) {
+    int n = 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileW((src + L"*").c_str(), &fd);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring low = fd.cFileName;
+        for (auto& ch : low) { if (ch >= L'A' && ch <= L'Z') ch = (wchar_t)(ch - L'A' + L'a'); }
+        bool keep = false;
+        size_t dl = low.size();
+        if (dl >= 4 && low.substr(dl - 4) == L".png") keep = true;
+        if (dl >= 4 && low.substr(dl - 4) == L".wav") keep = true;
+        if (dl >= 4 && low.substr(dl - 4) == L".ini") keep = true;
+        if (!keep) continue;
+        if (CopyFileW((src + fd.cFileName).c_str(), (dest + fd.cFileName).c_str(), FALSE)) ++n;
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+    return n;
+}
+
 static bool ImportSkinPack(HWND owner) {
     wchar_t path[MAX_PATH] = {0};
     OPENFILENAMEW o; ZeroMemory(&o, sizeof(o));
@@ -965,33 +1036,76 @@ static bool ImportSkinPack(HWND owner) {
     o.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
     o.lpstrTitle = L"选择皮肤包";
     if (!GetOpenFileNameW(&o)) return false;
+
     std::wstring p = path;
     std::wstring file = p.substr(p.find_last_of(L"\\/") + 1);
     size_t dot = file.find_last_of(L'.');
     std::wstring name = (dot == std::wstring::npos) ? file : file.substr(0, dot);
     if (name.empty()) name = L"skin";
-    std::wstring dest = SkinRoot() + name + L"\\";
-    CreateDirectoryW(SkinRoot().c_str(), NULL);
-    CreateDirectoryW(dest.c_str(), NULL);
-    std::wstring cmd = L"tar.exe -xf \"" + p + L"\" -C \"" + dest + L"\"";
+
+    std::wstring skins = SkinRoot();
+    CreateDirectoryW(skins.c_str(), NULL);
+    std::wstring tmp = skins + L".import_tmp\\";
+    RemoveDirTree(tmp);                      // 上一次失败的残留先清掉
+    CreateDirectoryW(tmp.c_str(), NULL);
+
+    std::wstring cmd = L"tar.exe -xf \"" + p + L"\" -C \"" + tmp + L"\"";
     STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
-    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end()); cmdBuf.push_back(L'\0');   // CreateProcessW 要可写命令行
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end()); cmdBuf.push_back(L'\0');
     if (!CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        RemoveDirTree(tmp);
         MessageBoxW(owner, L"调用系统解压失败。可以手动把皮肤包的 zip 解开，复制到 data\\skins 目录里。",
                     L"大橘皮肤", MB_OK | MB_ICONWARNING);
         return false;
     }
-    WaitForSingleObject(pi.hProcess, 20000);
+    WaitForSingleObject(pi.hProcess, 30000);
     DWORD code = 1;
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     if (code != 0) {
+        RemoveDirTree(tmp);
         MessageBoxW(owner, L"皮肤包解压失败（可能不是有效的 daju-skin 包）。", L"大橘皮肤", MB_OK | MB_ICONWARNING);
         return false;
     }
+
+    std::wstring srcRoot = FindSkinRootIn(tmp, 0);
+    if (srcRoot.empty()) {
+        RemoveDirTree(tmp);
+        MessageBoxW(owner, L"这个包里找不到 idle0.png，不像是一套皮肤。\n\n一套皮肤至少要含 idle0/idle1/happy/walk0..3/squat0..2 十张帧图。",
+                    L"大橘皮肤", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+
+    const wchar_t* need[] = { L"idle0", L"idle1", L"happy", L"walk0", L"walk1", L"walk2", L"walk3",
+                              L"squat0", L"squat1", L"squat2" };
+    for (auto b : need) {
+        if (SkinPicPath(srcRoot, b).empty()) {
+            std::wstring m = std::wstring(L"皮肤缺帧：") + b + L".png\n\n包已解开，这套皮肤不完整，没有导入。";
+            RemoveDirTree(tmp);
+            MessageBoxW(owner, m.c_str(), L"大橘皮肤", MB_OK | MB_ICONWARNING);
+            return false;
+        }
+    }
+
+    std::wstring dest = skins + name + L"\\";
+    if (GetFileAttributesW(dest.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        std::wstring q = std::wstring(L"已经有一套叫「") + name + L"」的皮肤了，覆盖它吗？\n\n覆盖后旧的那套图会被替换掉。";
+        RemoveDirTree(tmp);
+        if (MessageBoxW(owner, q.c_str(), L"大橘皮肤", MB_YESNO | MB_ICONQUESTION) != IDYES) return false;
+        RemoveDirTree(dest);
+    }
+    CreateDirectoryW(dest.c_str(), NULL);
+    int copied = CopySkinFiles(srcRoot, dest);
+    RemoveDirTree(tmp);
+    if (copied == 0) {
+        MessageBoxW(owner, L"皮肤文件复制失败，可能是磁盘只读或权限不足。", L"大橘皮肤", MB_OK | MB_ICONWARNING);
+        return false;
+    }
     LogEvent(std::wstring(L"皮肤：导入 ") + name);
+    std::wstring okMsg = std::wstring(L"皮肤「") + name + L"」已放进大橘的皮肤目录，\n在皮肤面板点它的名字就能换上。";
+    MessageBoxW(owner, okMsg.c_str(), L"大橘皮肤", MB_OK | MB_ICONINFORMATION);
     return true;
 }
 
