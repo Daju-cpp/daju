@@ -1047,7 +1047,10 @@ static bool ImportSkinPackFile(HWND owner, const std::wstring& p, bool quiet) {
     RemoveDirTree(tmp);                      // 上一次失败的残留先清掉
     CreateDirectoryW(tmp.c_str(), NULL);
 
-    std::wstring cmd = L"tar.exe -xf \"" + p + L"\" -C \"" + tmp + L"\"";
+    // 注意：-C 后面的路径不能带尾部反斜杠，否则引号会被反斜杠吃掉（cmd 解析规则），tar 会当成没有目录参数而报错
+    std::wstring tmpArg = tmp;
+    if (!tmpArg.empty() && (tmpArg.back() == L'\\' || tmpArg.back() == L'/')) tmpArg.pop_back();
+    std::wstring cmd = L"tar.exe -xf \"" + p + L"\" -C \"" + tmpArg + L"\"";
     STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
