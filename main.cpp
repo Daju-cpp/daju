@@ -3965,9 +3965,10 @@ static void WriteBlobFile(const std::wstring& path, const std::string& data) {
     CloseHandle(h);
     MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 }
-// 疑似凭证判定：宁可少记一条，也别把密码留在盘上。
-// 说明：4~8 位纯数字（验证码最常见形态）与 15 位以上纯数字（卡号/证件号）一律跳过，
-// 代价是「1234」这类短编号也不进历史 —— 这是刻意的取舍，要放宽就改这里的位数阈值。
+// 疑似凭证判定：靠上下文认，不靠数字长度认。
+// 说明：验证码/口令往往带「验证码」「动态码」「OTP」等字样，这类整条拦掉；
+// 纯数字只有 15 位以上（卡号/证件号）和 18 位末位 X（身份证）才拦，
+// 手机号、订单号、取件码、金额照常进历史 —— 数字长度不能当证据，乱拦会毁掉剪贴板最常用的场景。
 static bool ClipLooksSensitive(const std::wstring& t) {
     std::wstring s;
     s.reserve(t.size());
@@ -3993,11 +3994,8 @@ static bool ClipLooksSensitive(const std::wstring& t) {
         if (c >= L'0' && c <= L'9') digits++;
         else { onlyDigits = false; break; }
     }
-    if (onlyDigits && digits > 0) {
-        if (digits >= 15) return true;          // 卡号 / 证件号
-        if (digits >= 4) return true;            // 验证码（4~8 位；更长的纯数字也在此拦下）
-        return false;
-    }
+    // 只拦超长纯数字（卡号/证件号）。手机号 11 位、订单号、取件码、金额一律放行，交给关键词规则判断
+    if (onlyDigits && digits >= 15) return true;
     if (t.size() == 18) {                        // 身份证末位 X
         int d = 0;
         for (int i = 0; i < 17; i++) if (t[i] >= L'0' && t[i] <= L'9') d++;
