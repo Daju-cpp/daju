@@ -1027,17 +1027,15 @@ static int CopySkinFiles(const std::wstring& src, const std::wstring& dest) {
     return n;
 }
 
-static bool ImportSkinPack(HWND owner) {
-    wchar_t path[MAX_PATH] = {0};
-    OPENFILENAMEW o; ZeroMemory(&o, sizeof(o));
-    o.lStructSize = sizeof(o); o.hwndOwner = owner;
-    o.lpstrFilter = L"大橘皮肤包 (*.daju-skin;*.zip)\0*.daju-skin;*.zip\0所有文件 (*.*)\0*.*\0";
-    o.lpstrFile = path; o.nMaxFile = MAX_PATH;
-    o.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    o.lpstrTitle = L"选择皮肤包";
-    if (!GetOpenFileNameW(&o)) return false;
+// build29.6：命令行/自检用的静默导入——不弹任何框，只写事件日志
+static void SkinMsg(HWND owner, bool quiet, const wchar_t* text, UINT flags) {
+    if (quiet) { LogEvent(std::wstring(L"皮肤导入提示：") + text); return; }
+    MessageBoxW(owner, text, L"大橘皮肤", flags);
+}
 
-    std::wstring p = path;
+// build29.6：导入实现（对话框与命令行共用）
+// 解到临时目录 -> 自动剥掉包内多余文件夹层级 -> 校验十帧必需图 -> 同名问覆盖 -> 干净目录落到 skins 下的 包名 目录
+static bool ImportSkinPackFile(HWND owner, const std::wstring& p, bool quiet) {
     std::wstring file = p.substr(p.find_last_of(L"\\/") + 1);
     size_t dot = file.find_last_of(L'.');
     std::wstring name = (dot == std::wstring::npos) ? file : file.substr(0, dot);
@@ -1056,8 +1054,8 @@ static bool ImportSkinPack(HWND owner) {
     std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end()); cmdBuf.push_back(L'\0');
     if (!CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
         RemoveDirTree(tmp);
-        MessageBoxW(owner, L"调用系统解压失败。可以手动把皮肤包的 zip 解开，复制到 data\\skins 目录里。",
-                    L"大橘皮肤", MB_OK | MB_ICONWARNING);
+        SkinMsg(owner, quiet, L"调用系统解压失败。可以手动把皮肤包的 zip 解开，复制到 data\\skins 目录里。",
+                    MB_OK | MB_ICONWARNING);
         return false;
     }
     WaitForSingleObject(pi.hProcess, 30000);
@@ -1066,15 +1064,15 @@ static bool ImportSkinPack(HWND owner) {
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     if (code != 0) {
         RemoveDirTree(tmp);
-        MessageBoxW(owner, L"皮肤包解压失败（可能不是有效的 daju-skin 包）。", L"大橘皮肤", MB_OK | MB_ICONWARNING);
+        SkinMsg(owner, quiet, L"皮肤包解压失败（可能不是有效的 daju-skin 包）。", MB_OK | MB_ICONWARNING);
         return false;
     }
 
     std::wstring srcRoot = FindSkinRootIn(tmp, 0);
     if (srcRoot.empty()) {
         RemoveDirTree(tmp);
-        MessageBoxW(owner, L"这个包里找不到 idle0.png，不像是一套皮肤。\n\n一套皮肤至少要含 idle0/idle1/happy/walk0..3/squat0..2 十张帧图。",
-                    L"大橘皮肤", MB_OK | MB_ICONWARNING);
+        SkinMsg(owner, quiet, L"这个包里找不到 idle0.png，不像是一套皮肤。\n\n一套皮肤至少要含 idle0/idle1/happy/walk0..3/squat0..2 十张帧图。",
+                    MB_OK | MB_ICONWARNING);
         return false;
     }
 
@@ -1084,7 +1082,7 @@ static bool ImportSkinPack(HWND owner) {
         if (SkinPicPath(srcRoot, b).empty()) {
             std::wstring m = std::wstring(L"皮肤缺帧：") + b + L".png\n\n包已解开，这套皮肤不完整，没有导入。";
             RemoveDirTree(tmp);
-            MessageBoxW(owner, m.c_str(), L"大橘皮肤", MB_OK | MB_ICONWARNING);
+            SkinMsg(owner, quiet, m.c_str(), MB_OK | MB_ICONWARNING);
             return false;
         }
     }
@@ -1093,20 +1091,32 @@ static bool ImportSkinPack(HWND owner) {
     if (GetFileAttributesW(dest.c_str()) != INVALID_FILE_ATTRIBUTES) {
         std::wstring q = std::wstring(L"已经有一套叫「") + name + L"」的皮肤了，覆盖它吗？\n\n覆盖后旧的那套图会被替换掉。";
         RemoveDirTree(tmp);
-        if (MessageBoxW(owner, q.c_str(), L"大橘皮肤", MB_YESNO | MB_ICONQUESTION) != IDYES) return false;
+        if (!quiet && MessageBoxW(owner, q.c_str(), L"大橘皮肤", MB_YESNO | MB_ICONQUESTION) != IDYES) return false;
         RemoveDirTree(dest);
     }
     CreateDirectoryW(dest.c_str(), NULL);
     int copied = CopySkinFiles(srcRoot, dest);
     RemoveDirTree(tmp);
     if (copied == 0) {
-        MessageBoxW(owner, L"皮肤文件复制失败，可能是磁盘只读或权限不足。", L"大橘皮肤", MB_OK | MB_ICONWARNING);
+        SkinMsg(owner, quiet, L"皮肤文件复制失败，可能是磁盘只读或权限不足。", MB_OK | MB_ICONWARNING);
         return false;
     }
     LogEvent(std::wstring(L"皮肤：导入 ") + name);
     std::wstring okMsg = std::wstring(L"皮肤「") + name + L"」已放进大橘的皮肤目录，\n在皮肤面板点它的名字就能换上。";
-    MessageBoxW(owner, okMsg.c_str(), L"大橘皮肤", MB_OK | MB_ICONINFORMATION);
+    SkinMsg(owner, quiet, okMsg.c_str(), MB_OK | MB_ICONINFORMATION);
     return true;
+}
+
+static bool ImportSkinPack(HWND owner) {
+    wchar_t path[MAX_PATH] = {0};
+    OPENFILENAMEW o; ZeroMemory(&o, sizeof(o));
+    o.lStructSize = sizeof(o); o.hwndOwner = owner;
+    o.lpstrFilter = L"大橘皮肤包 (*.daju-skin;*.zip)\0*.daju-skin;*.zip\0所有文件 (*.*)\0*.*\0";
+    o.lpstrFile = path; o.nMaxFile = MAX_PATH;
+    o.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    o.lpstrTitle = L"选择皮肤包";
+    if (!GetOpenFileNameW(&o)) return false;
+    return ImportSkinPackFile(owner, std::wstring(path), false);
 }
 
 static void PlayPurr() {
@@ -13232,6 +13242,21 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
             if (e2 > p2) importPath = argline.substr(p2, e2 - p2);
         }
     }
+    // build29.6：--skin-import "包路径" 静默导入皮肤包（不弹框，命令行/自检用）
+    std::wstring skinImportPath;
+    size_t sp = argline.find(L"--skin-import");
+    if (sp != std::wstring::npos) {
+        size_t p3 = sp + 13;
+        while (p3 < argline.size() && argline[p3] == L' ') p3++;
+        if (p3 < argline.size() && argline[p3] == L'"') {
+            size_t q3 = argline.find(L'"', p3 + 1);
+            if (q3 != std::wstring::npos) skinImportPath = argline.substr(p3 + 1, q3 - p3 - 1);
+        } else {
+            size_t e3 = argline.find(L' ', p3);
+            if (e3 == std::wstring::npos) e3 = argline.size();
+            if (e3 > p3) skinImportPath = argline.substr(p3, e3 - p3);
+        }
+    }
     // --crash-test：崩溃埋点自检开关（只对带此参数的启动生效，正常使用绝不触发）
     bool crashTest = (argline.find(L"--crash-test") != std::wstring::npos);
     g_bootFeedPath = feedPath;                 // build21：交给消息循环起来之后的延期段
@@ -13388,6 +13413,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
         CreateOverviewSheet();
     }
     if (!importPath.empty()) ImportCore(importPath, false);   // build26：--import 直接导入指定包
+    if (!skinImportPath.empty()) ImportSkinPackFile(NULL, skinImportPath, true);   // build29.6：静默导入皮肤包
     if (wantExport) ExportBackup();                           // build26：--export 命令行直接导出（原来只解析不执行）
     if (argline.find(L"--alarm-off") != std::wstring::npos) AlarmDisable();   // 自检入口：命令行停用闹钟
     // 待办是延后加载的（WM_APP_BOOTDEFER 里才 LoadTodo），这里先补读一次，否则待办统计会算成 0/0
