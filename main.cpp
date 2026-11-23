@@ -1091,14 +1091,18 @@ static bool ImportSkinPackFile(HWND owner, const std::wstring& p, bool quiet) {
     }
 
     std::wstring dest = skins + name + L"\\";
-    if (GetFileAttributesW(dest.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    std::wstring destClean = dest.substr(0, dest.size() - 1);   // 删/建目录用不带尾部反斜杠的写法
+    if (GetFileAttributesW(destClean.c_str()) != INVALID_FILE_ATTRIBUTES) {
         std::wstring q = std::wstring(L"已经有一套叫「") + name + L"」的皮肤了，覆盖它吗？\n\n覆盖后旧的那套图会被替换掉。";
-        RemoveDirTree(tmp);
-        if (!quiet && MessageBoxW(owner, q.c_str(), L"大橘皮肤", MB_YESNO | MB_ICONQUESTION) != IDYES) return false;
-        RemoveDirTree(dest);
+        if (!quiet && MessageBoxW(owner, q.c_str(), L"大橘皮肤", MB_YESNO | MB_ICONQUESTION) != IDYES) {
+            RemoveDirTree(tmp);             // 用户选了不覆盖：清临时目录后退出（别提前删，临时目录里还有待复制的图）
+            return false;
+        }
+        RemoveDirTree(destClean);
     }
-    CreateDirectoryW(dest.c_str(), NULL);
+    CreateDirectoryW(destClean.c_str(), NULL);
     int copied = CopySkinFiles(srcRoot, dest);
+    LogEvent(std::wstring(L"皮肤导入：src=") + srcRoot + L" dest=" + destClean + L" copied=" + std::to_wstring(copied));
     RemoveDirTree(tmp);
     if (copied == 0) {
         SkinMsg(owner, quiet, L"皮肤文件复制失败，可能是磁盘只读或权限不足。", MB_OK | MB_ICONWARNING);
