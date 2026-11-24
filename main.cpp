@@ -5425,9 +5425,34 @@ static void Redraw(HWND hwnd) {    TracePhase(PH_REDRAW);
 
         // 关键性能点：源帧 512×512，实际只显示 ~200px。缩放结果由 ScaledFrame 缓存，
         // 每帧只剩一次 1:1 位图拷贝；只有投喂（要气泡 + 轻微起伏）才走实时缩放那条路。
+        // ---- build29.9：动画重做（走路循环 / 待机呼吸眨眼 / 动作切换过渡）----
+        ULONGLONG animNow = GetTickCount64();
+        static int s_lastMode = -1;
+        static ULONGLONG s_modeTick = 0;
+        if ((int)g_mode != s_lastMode) { s_lastMode = (int)g_mode; s_modeTick = animNow; }
+        static int s_nextBlink = 0, s_blinkUntil = 0;
+        double tsec = (double)(animNow % 60000ULL) / 1000.0;
         int bob = 0;
+        int rockX = 0;                 // 走路时的左右轻摇
         float effH = (float)size;
+        bool realScale = false;        // 只有眨眼那段走实时缩放，其余保持缓存 1:1 拷贝
+        int fadeA = 255;               // 切动作 220ms 淡入，避免坐/走/睡硬切
+        {
+            ULONGLONG el = animNow - s_modeTick;
+            if (el < 220) fadeA = (int)(40 + (215 * el) / 220);
+        }
+        if (g_mode == Mode::WALK) {
+            bob   = (int)(1.8 * sin(tsec * 8.2));      // 步伐起伏，随走路节拍
+            rockX = (int)(1.2 * sin(tsec * 4.1));      // 半个节拍的身体轻摇
+        }
         if (g_mode == Mode::IDLE && g_sitAnim >= 4) bob = g_bob;
+        if (g_mode == Mode::IDLE && !g_dragging) {
+            bob += (int)(1.6 * sin(tsec * 2.2));                     // 慢呼吸，约 3 秒一轮
+            int nowMs = (int)(animNow % 100000ULL);
+            if (s_nextBlink == 0) s_nextBlink = nowMs + 3500 + (int)(rand() % 3000);
+            if (nowMs >= s_nextBlink) { s_blinkUntil = nowMs + 110; s_nextBlink = nowMs + 3500 + (int)(rand() % 3000); }
+            if (nowMs < s_blinkUntil) { effH = (float)size * 0.86f; realScale = true; }   // 眨眼：纵向压扁一瞬，底边不动
+        }
         if (g_mode == Mode::HAPPY && g_feedT > 0) {
             bob = (int)(2.5 * sin(g_feedT * 0.9));                      // 轻微咀嚼浮动，不再大幅跳
             effH = (float)size * (1.0f + 0.025f * (REAL)sin(g_feedT * 0.7));   // 轻微身体起伏
@@ -5440,10 +5465,23 @@ static void Redraw(HWND hwnd) {    TracePhase(PH_REDRAW);
             double h = (double)size * (1.0 - 0.62 * sq);
             RectF dest((float)((size - w) / 2.0), (float)(size - h), (float)w, (float)h);
             g.DrawImage(src, dest, 0, 0, (float)src->GetWidth(), (float)src->GetHeight(), UnitPixel);
+        } else if (realScale) {                                        // build29.9：眨眼压扁，底边贴地
+            if (mirror) { g.TranslateTransform((float)size, 0.0f); g.ScaleTransform(-1.0f, 1.0f); }
+            RectF dest(0.0f, (float)(size - effH + bob), (float)size, effH);
+            g.DrawImage(src, dest, 0, 0, (float)src->GetWidth(), (float)src->GetHeight(), UnitPixel);
+            if (mirror) g.ResetTransform();
         } else {
             Bitmap* sc = ScaledFrame(src, size, mirror);                // 镜像与缩放都在缓存里，绘制按 1:1 走
-            Rect dst(jx, bob, size, size);
-            g.DrawImage(sc, dst, 0, 0, size, size, UnitPixel);
+            Rect dst(jx + rockX, bob, size, size);
+            if (fadeA < 254) {                                         // build29.9：动作切换淡入
+                ImageAttributes ia;
+                ColorMatrix cm = {};
+                cm.m[3][3] = (float)fadeA / 255.0f;
+                ia.SetColorMatrix(&cm, ColorMatrixFlagsDefault, ColorAdjustTypeBitmap);
+                g.DrawImage(sc, dst, 0, 0, size, size, UnitPixel, &ia);
+            } else {
+                g.DrawImage(sc, dst, 0, 0, size, size, UnitPixel);
+            }
         }
         if (g_mode == Mode::HAPPY || g_bubbleT > 0) DrawBubble(g, size);   // build18：普通提醒气泡也不再被心情态挡掉
     }
