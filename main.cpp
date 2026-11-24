@@ -11186,7 +11186,6 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 return 0;
             }   // 浏览器是普通窗口 + WebView2，hover 不走 layered 重绘，避免卡顿
             POINT hpt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-            { POINT c; GetCursorPos(&c); FILE* f = fopen("C:\\Temp\\daju_move.log", "a"); if (f) { RECT wr2; GetWindowRect(hwnd, &wr2); fprintf(f, "MV hwnd=%p pt=%d,%d cursor=%d,%d rect=%d,%d\n", (void*)hwnd, (int)hpt.x, (int)hpt.y, (int)c.x, (int)c.y, (int)wr2.left, (int)wr2.top); fclose(f); } }
             int hid = HitGlass(hwnd, hpt);
             if (hid != g_hoverId) { g_hoverId = hid; RenderGlassSheet(hwnd); }
             return 0;
@@ -11276,7 +11275,6 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             HideBrSuggest();   // 点面板任何位置都先收起地址栏下拉（点下拉本身走 listbox 自己的消息）
             int id = HitGlass(hwnd, pt);
             SheetKind kind = GetSheetKind(hwnd);
-            { FILE* f = fopen("C:\\Temp\\daju_click.log", "a"); if (f) { RECT wr2; GetWindowRect(hwnd, &wr2); fprintf(f, "DBG hwnd=%p kind=%d pt=%d,%d id=%d rect=%d,%d\n", (void*)hwnd, (int)kind, (int)pt.x, (int)pt.y, id, (int)wr2.left, (int)wr2.top); fclose(f); } }
             if (id == IDC_AL_HOUR || id == IDC_AL_MIN || id == IDC_TODO_HOUR || id == IDC_TODO_MIN || id == IDC_TODO_TEXT || id == IDC_ANNIV_MMDD || id == IDC_ANNIV_TEXT
                 || id == IDC_AI_INPUT) {
                 g_editTarget = id; g_focusEdit = hwnd; g_editLen = 0; SetFocus(hwnd); RenderGlassSheet(hwnd); return 0;
