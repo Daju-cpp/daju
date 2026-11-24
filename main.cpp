@@ -8171,15 +8171,18 @@ static void RenderGlassSheet(HWND hwnd) {
                 GlassCtrl t = c; t.text = VolRowText(c.id - IDC_VOL_ROW0); DrawGlassCtrl(g, t);
                 continue;
             }
-            if (kind == SheetKind::MENU && c.id == IDM_TOGGLE_WALK) { GlassCtrl t = c; t.text = g_userStopped ? L"开始走动" : L"停止走动"; DrawGlassCtrl(g, t); }
-            else if (kind == SheetKind::MENU && c.id == IDM_FOCUS) { GlassCtrl t = c; t.text = FocusModeText(); DrawGlassCtrl(g, t); }
-            else if (kind == SheetKind::MENU && c.id == IDM_AFFECTION) { GlassCtrl t = c; t.text = AffectionText(); DrawGlassCtrl(g, t); }
-            else if (kind == SheetKind::MENU && c.id == IDM_TOMATO) { GlassCtrl t = c; t.text = TomatoText(); DrawGlassCtrl(g, t); }
-            if (kind == SheetKind::MENU && c.id == IDM_VOLUME) { GlassCtrl t = c; t.text = std::wstring(L"音量：") + VolLevelName(g_volLevel); DrawGlassCtrl(g, t); }
-            else if (kind == SheetKind::MENU && c.id == IDM_SILENT) { GlassCtrl t = c; t.text = IsSilent() ? L"静音：已开（全无声）" : L"静音：关"; DrawGlassCtrl(g, t); }
-            else if (kind == SheetKind::MENU && c.id == IDM_SKIN) { GlassCtrl t = c; t.text = g_skinName.empty() ? L"大橘皮肤（内建）" : L"皮肤：" + SkinDisplayName(g_skinName); DrawGlassCtrl(g, t); }
-            else if (kind == SheetKind::MENU && c.id == IDC_MENU_CLOSE) DrawMenuClose(g, c.r);
-            else DrawGlassCtrl(g, c);
+            // build29.8：菜单里“文字动态”的几格必须就地 continue。
+            // 原来这里写成独立 if + 另一条 if/else 链，第一遍画上文字后，第二遍又用空文字重画，
+            // 结果「停止走动 / 好感度 / 专注档位 / 番茄钟」全部显示成空白按钮。
+            if (kind == SheetKind::MENU && c.id == IDM_TOGGLE_WALK) { GlassCtrl t = c; t.text = g_userStopped ? L"开始走动" : L"停止走动"; DrawGlassCtrl(g, t); continue; }
+            if (kind == SheetKind::MENU && c.id == IDM_FOCUS) { GlassCtrl t = c; t.text = FocusModeText(); DrawGlassCtrl(g, t); continue; }
+            if (kind == SheetKind::MENU && c.id == IDM_AFFECTION) { GlassCtrl t = c; t.text = AffectionText(); DrawGlassCtrl(g, t); continue; }
+            if (kind == SheetKind::MENU && c.id == IDM_TOMATO) { GlassCtrl t = c; t.text = TomatoText(); DrawGlassCtrl(g, t); continue; }
+            if (kind == SheetKind::MENU && c.id == IDM_VOLUME) { GlassCtrl t = c; t.text = std::wstring(L"音量：") + VolLevelName(g_volLevel); DrawGlassCtrl(g, t); continue; }
+            if (kind == SheetKind::MENU && c.id == IDM_SILENT) { GlassCtrl t = c; t.text = IsSilent() ? L"静音：已开（全无声）" : L"静音：关"; DrawGlassCtrl(g, t); continue; }
+            if (kind == SheetKind::MENU && c.id == IDM_SKIN) { GlassCtrl t = c; t.text = g_skinName.empty() ? L"大橘皮肤（内建）" : L"皮肤：" + SkinDisplayName(g_skinName); DrawGlassCtrl(g, t); continue; }
+            if (kind == SheetKind::MENU && c.id == IDC_MENU_CLOSE) { DrawMenuClose(g, c.r); continue; }
+            DrawGlassCtrl(g, c);
             // build21：键盘焦点框（大面板专用）
             if (kind == SheetKind::HOME && g_kbdId && c.id == g_kbdId && KbdFocusable(c)) {
                 GraphicsPath fp;
