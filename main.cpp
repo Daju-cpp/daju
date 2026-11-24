@@ -3833,11 +3833,7 @@ static void RemindCompute() {
         if (content.size() > 14) content = content.substr(0, 13) + L"…";
         body = content.empty() ? L"待办" : content;
     }
-    if (kind == 0) {
-        { FILE* f = fopen("C:\\Temp\\remind.log", "a"); if (f) { fprintf(f, "NONE alarmEn=%d mode=%d %02d:%02d items=%d\n", (int)g_alarm.enabled, g_alarm.mode, g_alarm.hour, g_alarm.minute, (int)g_todoItems.size()); fclose(f); } }
-        return;
-    }
-    { FILE* f = fopen("C:\\Temp\\remind.log", "a"); if (f) { fprintf(f, "HIT kind=%d diff=%lld\n", kind, (long long)(best - nowAbs)); fclose(f); } }
+    if (kind == 0) return;
 
     long long diffMin = best - nowAbs;
     wchar_t lb[48];
