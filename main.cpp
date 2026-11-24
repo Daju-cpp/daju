@@ -3728,7 +3728,9 @@ static bool CreateTodoMini() {
     RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
     const int w = 380, h = 92;      // build18：与天气小条同宽（380），右边界对齐成一条
     int x = (g_todoMiniX >= 0) ? g_todoMiniX : (wa.right - w - 8);
-    int y = (g_todoMiniY >= 0) ? g_todoMiniY : (wa.bottom - 112 - h - 14);   // 默认叠在天气小条上方
+    // build29.9：待办浮窗整体下移到底部（有天气小条就贴在它上面），把上方让给新的「提醒」浮框
+    int y = (g_todoMiniY >= 0) ? g_todoMiniY
+            : (g_weatherBarOn ? (wa.bottom - 112 - 8 - h - 8) : (wa.bottom - h - 8));
     if (x + w > wa.right - 4) x = wa.right - w - 8;   // 记忆位置越界（加宽后）回拉到右对齐
     // build23p：y 也要钳制。原来只查右边越界，换分辨率或从别的机器带记忆值过来时浮窗会跑到工作区外，
     // 用户看不到浮窗，只会以为「待办浮窗没了」。
@@ -3747,6 +3749,249 @@ static bool CreateTodoMini() {
 static void DestroyTodoMini() {
     if (g_todoMiniWnd && IsWindow(g_todoMiniWnd)) DestroyWindow(g_todoMiniWnd);
     g_todoMiniWnd = NULL;
+}
+
+// ============================================================
+//  build29.9：右下角「提醒」浮框 —— 只显示一条，取闹钟 / 待办里最早到来的那个，带剩余时间
+//  用户口径：内容是「最近的闹钟/待办倒计时」，不是喝水/久坐那种滚动文字
+// ============================================================
+static HWND g_remindWnd = NULL;
+static int  g_remindX = -1, g_remindY = -1;
+static bool g_remindDrag = false;
+static int  g_remindOffX = 0, g_remindOffY = 0;
+static int  g_remindKind = 0;            // 0 无 / 1 闹钟 / 2 待办
+static std::wstring g_remindHead;        // 例：闹钟 08:00
+static std::wstring g_remindBody = L"暂无提醒";
+static std::wstring g_remindLeft;        // 例：剩 47 分钟
+
+static void CreateTodoSheet();
+static void CreateAlarmSheet();
+static HWND CreateOverviewSheet();
+static int  AlarmDayBit(int wDayOfWeek);
+
+static bool IsLeapX(int y) { return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0); }
+static int DaysInMonthX(int y, int m) {
+    static const int d[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    return (m == 2 && IsLeapX(y)) ? 29 : d[m - 1];
+}
+// 绝对分钟数（自公元 1 年起），只用来做差值比较
+static long long AbsMinX(int y, int m, int d, int hh, int mm) {
+    long long days = 0;
+    for (int yy = 1; yy < y; yy++) days += IsLeapX(yy) ? 366 : 365;
+    for (int mm2 = 1; mm2 < m; mm2++) days += DaysInMonthX(y, mm2);
+    days += (d - 1);
+    return days * 1440LL + hh * 60 + mm;
+}
+static void RemindCompute() {
+    g_remindKind = 0; g_remindHead.clear(); g_remindLeft.clear();
+    g_remindBody = L"暂无提醒";
+    SYSTEMTIME now; GetLocalTime(&now);
+    long long nowAbs = AbsMinX(now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute);
+    long long best = -1; int kind = 0;
+    std::wstring head, body;
+
+    // 1) 闹钟：按 mode 找下一次会响的时间（一次性 / 按星期 / 工作日）
+    if (g_alarm.enabled) {
+        for (int d = 0; d <= 8; d++) {
+            int y = now.wYear, mo = now.wMonth, da = now.wDay + d;
+            while (true) { int dim = DaysInMonthX(y, mo); if (da <= dim) break; da -= dim; if (++mo > 12) { mo = 1; y++; } }
+            int wd = (now.wDayOfWeek + d) % 7;
+            if (g_alarm.mode == 1 && (g_alarm.weekmask & (1 << AlarmDayBit(wd))) == 0) continue;
+            if (g_alarm.mode == 2 && (((wd >= 1 && wd <= 5) == g_alarm.workday) == false)) continue;
+            long long abs2 = AbsMinX(y, mo, da, g_alarm.hour, g_alarm.minute);
+            if (abs2 <= nowAbs) continue;
+            if (best < 0 || abs2 < best) {
+                best = abs2; kind = 1;
+                wchar_t hb2[32]; swprintf(hb2, 32, L"闹钟 %02d:%02d", g_alarm.hour, g_alarm.minute);
+                head = hb2; body = L"该办正事了";
+            }
+            break;
+        }
+    }
+    // 2) 待办：未完成且时间在未来，取最早的一条
+    for (size_t i = 0; i < g_todoItems.size(); i++) {
+        if (TodoDone(g_todoItems[i])) continue;
+        std::wstring b = TodoBody(g_todoItems[i]);
+        if (b.size() < 12) continue;
+        int ty = 0, tm2 = 0, td = 0, th = 0, tmi = 0, okn = 1;
+        const wchar_t* p = b.c_str();
+        for (int k = 0; k < 12; k++) if (p[k] < L'0' || p[k] > L'9') { okn = 0; break; }
+        if (!okn) continue;
+        ty = (p[0]-L'0')*1000 + (p[1]-L'0')*100 + (p[2]-L'0')*10 + (p[3]-L'0');
+        tm2 = (p[4]-L'0')*10 + (p[5]-L'0'); td = (p[6]-L'0')*10 + (p[7]-L'0');
+        th  = (p[8]-L'0')*10 + (p[9]-L'0'); tmi = (p[10]-L'0')*10 + (p[11]-L'0');
+        if (tm2 < 1 || tm2 > 12 || td < 1 || td > 31 || th > 23 || tmi > 59) continue;
+        long long abs2 = AbsMinX(ty, tm2, td, th, tmi);
+        if (abs2 <= nowAbs) continue;                       // 已经过点的交给到期提醒，不在框里显示
+        if (best >= 0 && abs2 >= best) continue;
+        best = abs2; kind = 2;
+        wchar_t tb[32]; swprintf(tb, 32, L"待办 %02d-%02d %02d:%02d", tm2, td, th, tmi);
+        head = tb;
+        std::wstring content = (b.size() >= 15) ? b.substr(15) : b;
+        if (content.size() > 14) content = content.substr(0, 13) + L"…";
+        body = content.empty() ? L"待办" : content;
+    }
+    if (kind == 0) return;
+
+    long long diffMin = best - nowAbs;
+    wchar_t lb[48];
+    if (diffMin < 60) swprintf(lb, 48, L"剩 %lld 分钟", (long long)diffMin);
+    else if (diffMin < 1440) swprintf(lb, 48, L"剩 %lld 小时 %lld 分", (long long)(diffMin / 60), (long long)(diffMin % 60));
+    else swprintf(lb, 48, L"剩 %lld 天 %lld 小时", (long long)(diffMin / 1440), (long long)((diffMin % 1440) / 60));
+    g_remindKind = kind; g_remindHead = head; g_remindBody = body; g_remindLeft = lb;
+}
+static void PaintRemind(HWND hwnd) {
+    RECT rc; GetClientRect(hwnd, &rc); int w = rc.right, h = rc.bottom;
+    using namespace Gdiplus;
+    Bitmap bmp(w, h, PixelFormat32bppARGB);
+    Graphics g(&bmp);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+    g.Clear(Color(0, 0, 0, 0));
+    LinearGradientBrush bg(RectF(0, 0, (REAL)w, (REAL)h), Color(206, 44, 34, 30), Color(178, 26, 22, 26), 90.0f);
+    GraphicsPath path;
+    const int R = 16;
+    path.AddArc(0, 0, R, R, 180, 90); path.AddArc(w - R, 0, R, R, 270, 90);
+    path.AddArc(w - R, h - R, R, R, 0, 90); path.AddArc(0, h - R, R, R, 90, 90); path.CloseFigure();
+    g.FillPath(&bg, &path);
+    Pen edge(Color(120, 255, 200, 150), 1.0f);
+    g.DrawPath(&edge, &path);
+
+    SolidBrush wt(Color(255, 248, 246, 244));
+    SolidBrush st(Color(220, 236, 226, 210));
+    SolidBrush dim(Color(150, 200, 196, 190));
+    SolidBrush warn(Color(255, 255, 196, 120));
+    Font ft(L"Microsoft YaHei UI", 13, FontStyleBold, UnitPixel);
+    Font fs(L"Microsoft YaHei UI", 12, FontStyleRegular, UnitPixel);
+    Font f3(L"Microsoft YaHei UI", 10, FontStyleRegular, UnitPixel);
+
+    g.DrawString(L"提醒", -1, &ft, PointF(14, 6), &warn);
+    if (!g_remindHead.empty()) {
+        StringFormat sf; sf.SetAlignment(StringAlignmentFar);
+        RectF hr(0, 7, (REAL)(w - 14), 20);
+        g.DrawString(g_remindHead.c_str(), -1, &f3, hr, &sf, &st);
+    }
+    Pen sep(Color(72, 255, 214, 178), 1.0f);
+    g.DrawLine(&sep, 14, 26, w - 14, 26);
+    g.DrawString(g_remindBody.c_str(), -1, &fs, PointF(14, 34), &wt);
+    if (!g_remindLeft.empty()) {
+        StringFormat sf; sf.SetAlignment(StringAlignmentFar);
+        RectF lr(0, 36, (REAL)(w - 14), 20);
+        g.DrawString(g_remindLeft.c_str(), -1, &f3, lr, &sf, &warn);
+    }
+
+    HBITMAP hbmp = NULL;
+    bmp.GetHBITMAP(Color(0, 0, 0, 0), &hbmp);
+    HDC mdc = CreateCompatibleDC(NULL);
+    HBITMAP old = (HBITMAP)SelectObject(mdc, hbmp);
+    SIZE sz = { w, h }; POINT spt = { 0, 0 };
+    BLENDFUNCTION bf;
+    bf.BlendOp = AC_SRC_OVER; bf.BlendFlags = 0; bf.SourceConstantAlpha = 255; bf.AlphaFormat = AC_SRC_ALPHA;
+    UpdateLayeredWindow(hwnd, mdc, NULL, &sz, mdc, &spt, 0, &bf, ULW_ALPHA);
+    SelectObject(mdc, old); DeleteDC(mdc); DeleteObject(hbmp);
+}
+static void SaveRemindPos() {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, NULL, 0, KEY_WRITE, NULL, &k, NULL) == ERROR_SUCCESS) {
+        DWORD x = (DWORD)g_remindX, y = (DWORD)g_remindY;
+        RegSetValueExW(k, L"RemindX", 0, REG_DWORD, (LPBYTE)&x, sizeof(x));
+        RegSetValueExW(k, L"RemindY", 0, REG_DWORD, (LPBYTE)&y, sizeof(y));
+        RegCloseKey(k);
+    }
+}
+static void LoadRemindPos() {
+    HKEY k; DWORD x, y, sz = sizeof(DWORD);
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        sz = sizeof(DWORD);
+        if (RegQueryValueExW(k, L"RemindX", NULL, NULL, (LPBYTE)&x, &sz) == ERROR_SUCCESS) g_remindX = (int)x;
+        sz = sizeof(DWORD);
+        if (RegQueryValueExW(k, L"RemindY", NULL, NULL, (LPBYTE)&y, &sz) == ERROR_SUCCESS) g_remindY = (int)y;
+        RegCloseKey(k);
+    }
+}
+static LRESULT CALLBACK RemindProc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+        case WM_LBUTTONDOWN: {
+            int y = GET_Y_LPARAM(lp);
+            if (y < 26) {                     // 标题行：拖动
+                g_remindDrag = true; SetCapture(hwnd);
+                POINT p; GetCursorPos(&p); RECT r; GetWindowRect(hwnd, &r);
+                g_remindOffX = p.x - r.left; g_remindOffY = p.y - r.top;
+            }
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            if (g_remindDrag) {
+                POINT p; GetCursorPos(&p);
+                SetWindowPos(hwnd, HWND_TOPMOST, p.x - g_remindOffX, p.y - g_remindOffY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            if (g_remindDrag) {
+                g_remindDrag = false; ReleaseCapture();
+                RECT r; GetWindowRect(hwnd, &r);
+                RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
+                int w = r.right - r.left, h = r.bottom - r.top, nx = r.left, ny = r.top;
+                if (nx + w > wa.right - 4) nx = wa.right - w - 8;
+                if (nx < wa.left + 4) nx = wa.left + 8;
+                if (ny + h > wa.bottom - 4) ny = wa.bottom - h - 8;
+                if (ny < wa.top + 4) ny = wa.top + 8;
+                if (nx != r.left || ny != r.top) SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                g_remindX = nx; g_remindY = ny; SaveRemindPos();
+                return 0;
+            }
+            // 点一下 → 打开对应面板（闹钟 / 待办），没内容就开今日总览
+            if (g_remindKind == 1) CreateAlarmSheet();
+            else if (g_remindKind == 2) CreateTodoSheet();
+            else CreateOverviewSheet();
+            return 0;
+        }
+        case WM_RBUTTONUP: {                  // 右键直接刷新一次（闹钟/待办刚改过时不用等 30 秒）
+            RemindCompute(); PaintRemind(hwnd); return 0;
+        }
+        case WM_TIMER: RemindCompute(); PaintRemind(hwnd); return 0;
+        case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(hwnd, &ps); EndPaint(hwnd, &ps); PaintRemind(hwnd); return 0; }
+        case WM_DESTROY: { g_remindWnd = NULL; return 0; }
+    }
+    return DefWindowProcW(hwnd, m, wp, lp);
+}
+static bool CreateRemind() {
+    if (g_remindWnd && IsWindow(g_remindWnd)) return true;
+    WNDCLASSEXW wc = {0};
+    wc.cbSize = sizeof(wc); wc.lpfnWndProc = RemindProc; wc.hInstance = g_hInst;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW); wc.lpszClassName = L"DajuRemindWnd";
+    RegisterClassExW(&wc);
+    RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
+    const int w = 380, h = 64;                       // 与待办浮窗同宽，右边界对齐成一条
+    int gap = 8;
+    int defY;
+    if (g_todoMiniWnd && IsWindow(g_todoMiniWnd)) {  // 默认叠在待办浮窗正上方
+        RECT tr; GetWindowRect(g_todoMiniWnd, &tr);
+        defY = tr.top - h - gap;
+    } else if (g_weatherBarOn) {
+        defY = wa.bottom - 112 - gap - h - gap;
+    } else {
+        defY = wa.bottom - h - gap;
+    }
+    int x = (g_remindX >= 0) ? g_remindX : (wa.right - w - gap);
+    int y = (g_remindY >= 0) ? g_remindY : defY;
+    if (x + w > wa.right - 4) x = wa.right - w - gap;
+    if (y + h > wa.bottom - 4) y = wa.bottom - h - gap;
+    if (y < wa.top + 4) y = wa.top + gap;
+    HWND wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        L"DajuRemindWnd", L"提醒浮框", WS_POPUP, x, y, w, h, NULL, NULL, g_hInst, NULL);
+    if (!wnd) return false;
+    g_remindWnd = wnd;
+    RemindCompute();
+    ShowWindow(wnd, SW_SHOWNOACTIVATE);
+    PaintRemind(wnd);
+    SetTimer(wnd, 1, 30000, NULL);                   // 每 30 秒刷一次倒计时
+    return true;
+}
+static void DestroyRemind() {
+    if (g_remindWnd && IsWindow(g_remindWnd)) DestroyWindow(g_remindWnd);
+    g_remindWnd = NULL;
 }
 
 // ---------- 生日/纪念日：data\dates.dat（名称|MMDD），每日检查今天/明天 ----------
@@ -12530,8 +12775,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             BootMark(L"defer_weatherbar");
             g_stickyOn = IsSticky(); LoadStickyPos();
             if (g_stickyOn) CreateSticky();           // 桌面便签（默认开）
-            g_todoMiniOn = IsTodoMini(); LoadTodoMiniPos();
+            g_todoMiniOn = IsTodoMini();
+            // build29.9：浮窗布局改过一次（待办下移、顶部新增提醒框），旧记忆位置一次性作废，避免沿用旧坐标
+            if (RegGetStrInt(L"WidgetLayout9", 0) == 0) { g_todoMiniY = -1; g_remindY = -1; }
+            LoadTodoMiniPos();
             if (g_todoMiniOn) CreateTodoMini();       // build18：待办迷你浮窗（默认开）
+            LoadRemindPos();
+            CreateRemind();                            // build29.9：提醒浮框（默认开，显示最近闹钟/待办倒计时）
+            RegSetStrInt(L"WidgetLayout9", 1);
             BootMark(L"defer_widgets");
             HANDLE hN = CreateThread(NULL, 0, NpuThreadProc, NULL, 0, NULL);   // NPU 枚举搬到后台
             if (hN) { SetThreadPriority(hN, THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(hN); }
@@ -12891,7 +13142,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             Redraw(hwnd);
             return 0;
-        case WM_DESTROY: TrayRemove(); KillTimer(hwnd, TIMER_ID); KillTimer(hwnd, TIMER_TOUCH); KillTimer(hwnd, TIMER_MEM); KillTimer(hwnd, TIMER_FOCUS); KillTimer(hwnd, TIMER_TRAY); DestroyMiniButton(); SavePetPos((int)g_x, (int)g_y); DestroyWeatherBar(); DestroySticky(); SaveClip(); RemoveClipboardFormatListener(hwnd); BrowserFlushAll(); if (g_tempQuit) SetEvent(g_tempQuit); PostQuitMessage(0); return 0;
+        case WM_DESTROY: TrayRemove(); KillTimer(hwnd, TIMER_ID); KillTimer(hwnd, TIMER_TOUCH); KillTimer(hwnd, TIMER_MEM); KillTimer(hwnd, TIMER_FOCUS); KillTimer(hwnd, TIMER_TRAY); DestroyMiniButton(); SavePetPos((int)g_x, (int)g_y); DestroyRemind(); DestroyWeatherBar(); DestroySticky(); SaveClip(); RemoveClipboardFormatListener(hwnd); BrowserFlushAll(); if (g_tempQuit) SetEvent(g_tempQuit); PostQuitMessage(0); return 0;
         case WM_CLOSE: DestroyWindow(hwnd); return 0;
         case WM_CLIPBOARDUPDATE: PollClipboard(); return 0;
     }
