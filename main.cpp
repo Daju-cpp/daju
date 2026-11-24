@@ -2237,6 +2237,12 @@ static void PaintWeatherBar(HWND hwnd) {
         g.DrawString(L"温度曲线加载中…", -1, &f3, PointF((REAL)PX, (REAL)(PY + 12)), &ts);
         g.DrawString(L"刷新", -1, &f3, PointF((REAL)(w - 34), (REAL)(h - 15)), &ts);
     }
+    // build29.9：右上角关闭钮（用户反馈天气小条这条常驻的关不掉）
+    {
+        SolidBrush dimX(Color(200, 220, 228, 236));
+        Font fx(L"Microsoft YaHei UI", 15, FontStyleRegular, UnitPixel);
+        g.DrawString(L"×", -1, &fx, PointF((REAL)(w - 24), 0), &dimX);
+    }
 
     HBITMAP hbmp = NULL;
     bmp.GetHBITMAP(Color(0,0,0,0), &hbmp);
@@ -2248,10 +2254,23 @@ static void PaintWeatherBar(HWND hwnd) {
     UpdateLayeredWindow(hwnd, mdc, NULL, &sz, mdc, &spt, 0, &bf, ULW_ALPHA);
     SelectObject(mdc, old); DeleteDC(mdc); DeleteObject(hbmp);
 }
+static void SetWeatherBar(bool on);      // 提前声明：天气小条右上角 × 会用到
+static void DestroyWeatherBar();
 static LRESULT CALLBACK WeatherBarProc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
         case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(hwnd, &ps); EndPaint(hwnd, &ps); PaintWeatherBar(hwnd); return 0; }
-        case WM_LBUTTONUP: { StartWeatherBar(); PaintWeatherBar(hwnd); return 0; }   // 点击刷新
+        case WM_LBUTTONUP: {
+            {   // build29.9：点右上角 × 就关掉天气小条（状态写注册表，重启后不再回来）
+                POINT pt; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
+                RECT rc; GetClientRect(hwnd, &rc);
+                if (pt.x > rc.right - 30 && pt.y < 22) {
+                    SetWeatherBar(false);
+                    DestroyWeatherBar();
+                    return 0;
+                }
+            }
+            StartWeatherBar(); PaintWeatherBar(hwnd); return 0;
+        }   // 点击刷新
         case WM_RBUTTONUP: if (g_hwnd) CreateWeatherSheet(); return 0;              // 右键开天气面板
         case WM_APP_WEATHERBAR: PaintWeatherBar(hwnd); return 0;
     }
@@ -3765,6 +3784,7 @@ static int  g_remindKind = 0;            // 0 无 / 1 闹钟 / 2 待办
 static std::wstring g_remindHead;        // 例：闹钟 08:00
 static std::wstring g_remindBody = L"暂无提醒";
 static std::wstring g_remindLeft;        // 例：剩 47 分钟
+static void SetRemind(bool on);          // 定义在注册表开关那一节（IsRemind / SetRemind）
 
 static void CreateTodoSheet();
 static void CreateAlarmSheet();
@@ -3868,9 +3888,12 @@ static void PaintRemind(HWND hwnd) {
     Font f3(L"Microsoft YaHei UI", 10, FontStyleRegular, UnitPixel);
 
     g.DrawString(L"提醒", -1, &ft, PointF(14, 6), &warn);
+    // build29.9：右上角关闭钮（用户反馈"提醒框关不掉"）
+    SolidBrush dimX(Color(200, 226, 216, 206));
+    g.DrawString(L"×", -1, &fs, PointF((REAL)(w - 24), 1), &dimX);
     if (!g_remindHead.empty()) {
         StringFormat sf; sf.SetAlignment(StringAlignmentFar);
-        RectF hr(0, 7, (REAL)(w - 14), 20);
+        RectF hr(0, 7, (REAL)(w - 40), 20);
         g.DrawString(g_remindHead.c_str(), -1, &f3, hr, &sf, &st);
     }
     Pen sep(Color(72, 255, 214, 178), 1.0f);
@@ -3930,6 +3953,15 @@ static LRESULT CALLBACK RemindProc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_LBUTTONUP: {
+            {
+                POINT pt; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
+                RECT rc; GetClientRect(hwnd, &rc);
+                if (pt.x > rc.right - 30 && pt.y < 24) {   // 右上角 ×：关掉提醒框（状态写注册表，下次启动也不再出来）
+                    SetRemind(false);
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
+            }
             if (g_remindDrag) {
                 g_remindDrag = false; ReleaseCapture();
                 RECT r; GetWindowRect(hwnd, &r);
@@ -5987,8 +6019,10 @@ static const std::vector<GlassCtrl>& HomeControls() {
         v.push_back({GC::CHECK, IDC_HOME_WEATHERBAR, {240,258,430,286}, L"天气小条", NULL});
         v.push_back({GC::CHECK, IDC_HOME_STICKY,     {240,296,430,324}, L"桌面便签", NULL});
         v.push_back({GC::CHECK, IDC_HOME_HOTKEY,     {240,334,430,362}, L"全局热键", NULL});
-        v.push_back({GC::CHECK, IDC_HOME_TODOMINI, {20,372,210,400}, L"待办浮窗", NULL});
-        v.push_back({GC::CHECK, IDC_HOME_SAFEMODE, {240,372,430,400}, L"安全模式", NULL});
+        v.push_back({GC::CHECK, IDC_HOME_TODOMINI, {20,372,120,400}, L"待办浮窗", NULL});
+        // build29.9：新增「提醒框」开关（右下角提醒小条），和待办浮窗挤在同一行
+        v.push_back({GC::CHECK, IDC_HOME_REMIND,   {126,372,236,400}, L"提醒框", NULL});
+        v.push_back({GC::CHECK, IDC_HOME_SAFEMODE, {242,372,430,400}, L"安全模式", NULL});
         v.push_back({GC::LABEL, 0, {20,414,120,438}, L"气泡停留", NULL});
         v.push_back({GC::RADIO, IDC_HOME_BUBBLE_SHORT, {140,412,218,438}, L"短", NULL});
         v.push_back({GC::RADIO, IDC_HOME_BUBBLE_NORM,  {222,412,340,438}, L"标准（推荐）", NULL});
@@ -6097,7 +6131,13 @@ static const std::vector<GlassCtrl>& HomeControls() {
         pushCard(cr, L"提醒与看护");
         v.push_back({GC::CHECK, IDC_HOME_SITREMIND, rowRect(cr, 0, 5), L"久坐提醒", NULL});
         v.push_back({GC::CHECK, IDC_HOME_WATER,     rowRect(cr, 1, 5), L"喝水提醒", NULL});
-        v.push_back({GC::CHECK, IDC_HOME_TODOMINI,  rowRect(cr, 2, 5), L"待办浮窗", NULL});
+        // build29.9：待办浮窗 与 提醒框 并排（提醒框是这次新加的浮窗，也要能关）
+        RECT tr2 = rowRect(cr, 2, 5);
+        int halfW = (tr2.right - tr2.left - 12) / 2;
+        RECT trL = tr2; trL.right = trL.left + halfW;
+        RECT trR = tr2; trR.left = trL.right + 12;
+        v.push_back({GC::CHECK, IDC_HOME_TODOMINI,  trL, L"待办浮窗", NULL});
+        v.push_back({GC::CHECK, IDC_HOME_REMIND,    trR, L"提醒框", NULL});
         v.push_back({GC::CHECK, IDC_HOME_QUIET,     rowRect(cr, 3, 5), L"夜间免打扰", NULL});
         v.push_back({GC::LABEL, 0, rowRect(cr, 4, 5), L"安静时段 23:00–07:00", NULL});
     }
@@ -7028,6 +7068,26 @@ static void SetWeatherBar(bool on) {
     }
 }
 
+// build29.9：提醒浮框开关（0 = 关掉不显示，关不掉的问题就出在这里没开关）
+static bool IsRemind() {
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        wchar_t buf[16] = {0}; DWORD sz = sizeof(buf), type = 0;
+        LONG r = RegQueryValueExW(k, L"RemindOn", NULL, &type, (BYTE*)buf, &sz);
+        RegCloseKey(k);
+        if (r == ERROR_SUCCESS) return wcscmp(buf, L"1") == 0;
+    }
+    return true;   // 默认开
+}
+static void SetRemind(bool on) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, NULL, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
+        const wchar_t* v = on ? L"1" : L"0";
+        RegSetValueExW(k, L"RemindOn", 0, REG_SZ, (const BYTE*)v, (DWORD)((wcslen(v)+1)*sizeof(wchar_t)));
+        RegCloseKey(k);
+    }
+}
+
 // ---------- 位置记忆（重启后回到上次位置） ----------
 static void SavePetPos(int x, int y) {
     HKEY k;
@@ -7521,6 +7581,7 @@ static bool ControlChecked(int id) {
     if (id == IDC_HOME_STICKY) return IsSticky();
     if (id == IDC_HOME_HOTKEY) return IsHotKey();
     if (id == IDC_HOME_TODOMINI) return IsTodoMini();
+    if (id == IDC_HOME_REMIND) return IsRemind();
     if (id == IDC_HOME_SAFEMODE) return CrashGetInt(L"Manual", 0) == 1;
     if (id == IDC_HOME_TRAYMENU) return IsTrayMenuOn();
     if (id == IDC_HOME_BUBBLE_SHORT) return g_bubbleScale == 60;
@@ -11776,6 +11837,14 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                             UnregisterDajuHotkeys(g_hwnd);
                         }
                         break;
+                    case IDC_HOME_REMIND: {
+                        bool on = !IsRemind();
+                        SetRemind(on);
+                        if (on) { CreateRemind(); } else { DestroyRemind(); }
+                        ShowBubble(on ? L"提醒框已开" : L"提醒框已关（这里再点一下就能开回来）", 180);
+                        RenderGlassSheet(hwnd);
+                        break;
+                    }
                     case IDC_HOME_TODOMINI:
                         g_todoMiniOn = !IsTodoMini(); SetTodoMini(g_todoMiniOn);
                         if (g_todoMiniOn) { CreateTodoMini(); } else { DestroyTodoMini(); }
@@ -12828,7 +12897,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             LoadTodoMiniPos();
             if (g_todoMiniOn) CreateTodoMini();       // build18：待办迷你浮窗（默认开）
             LoadRemindPos();
-            CreateRemind();                            // build29.9：提醒浮框（默认开，显示最近闹钟/待办倒计时）
+            if (IsRemind()) CreateRemind();            // build29.9：提醒浮框（默认开，显示最近闹钟/待办倒计时）
             RegSetStrInt(L"WidgetLayout9", 1);
             BootMark(L"defer_widgets");
             HANDLE hN = CreateThread(NULL, 0, NpuThreadProc, NULL, 0, NULL);   // NPU 枚举搬到后台

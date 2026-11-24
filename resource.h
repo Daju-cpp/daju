@@ -125,6 +125,7 @@
 #define IDC_HOME_MEMWARN    1079   // build19：内存告警气泡开关
 #define IDC_HOME_QUIET      1080   // build19：夜间免打扰（安静时段不自动叫）
 #define IDC_HOME_MAXTGL     1081   // build20：大橘的家 大/小 布局切换（最大化 <-> 最小化）
+#define IDC_HOME_REMIND     1082   // build29.9：提醒浮框开关（右下角「提醒」小条能不能常驻）
 
 // 剪贴板历史面板控件
 #define IDC_CLIP_LIST     1044
