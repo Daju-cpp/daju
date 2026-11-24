@@ -5471,7 +5471,10 @@ static void Redraw(HWND hwnd) {    TracePhase(PH_REDRAW);
             Rect dst(jx + rockX, bob, size, size);
             if (fadeA < 254) {                                         // build29.9：动作切换淡入
                 ImageAttributes ia;
-                ColorMatrix cm = {};
+                ColorMatrix cm = {};            // 修复：RGB 对角线必须置 1，只设 alpha 会把整只猫乘成黑色
+                cm.m[0][0] = 1.0f;
+                cm.m[1][1] = 1.0f;
+                cm.m[2][2] = 1.0f;
                 cm.m[3][3] = (float)fadeA / 255.0f;
                 ia.SetColorMatrix(&cm, ColorMatrixFlagsDefault, ColorAdjustTypeBitmap);
                 g.DrawImage(sc, dst, 0, 0, size, size, UnitPixel, &ia);
