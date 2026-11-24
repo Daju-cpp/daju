@@ -2263,7 +2263,7 @@ static LRESULT CALLBACK WeatherBarProc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) 
             {   // build29.9：点右上角 × 就关掉天气小条（状态写注册表，重启后不再回来）
                 POINT pt; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
                 RECT rc; GetClientRect(hwnd, &rc);
-                if (pt.x > rc.right - 30 && pt.y < 22) {
+                if (pt.x > rc.right - 36 && pt.y < 30) {
                     SetWeatherBar(false);
                     DestroyWeatherBar();
                     return 0;
@@ -3956,7 +3956,7 @@ static LRESULT CALLBACK RemindProc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
             {
                 POINT pt; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
                 RECT rc; GetClientRect(hwnd, &rc);
-                if (pt.x > rc.right - 30 && pt.y < 24) {   // 右上角 ×：关掉提醒框（状态写注册表，下次启动也不再出来）
+                if (pt.x > rc.right - 36 && pt.y < 30) {   // 右上角 ×：关掉提醒框（状态写注册表，下次启动也不再出来）
                     SetRemind(false);
                     DestroyWindow(hwnd);
                     return 0;
