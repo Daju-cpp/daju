@@ -11186,6 +11186,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 return 0;
             }   // 浏览器是普通窗口 + WebView2，hover 不走 layered 重绘，避免卡顿
             POINT hpt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            { POINT c; GetCursorPos(&c); FILE* f = fopen("C:\\Temp\\daju_move.log", "a"); if (f) { RECT wr2; GetWindowRect(hwnd, &wr2); fprintf(f, "MV hwnd=%p pt=%d,%d cursor=%d,%d rect=%d,%d\n", (void*)hwnd, (int)hpt.x, (int)hpt.y, (int)c.x, (int)c.y, (int)wr2.left, (int)wr2.top); fclose(f); } }
             int hid = HitGlass(hwnd, hpt);
             if (hid != g_hoverId) { g_hoverId = hid; RenderGlassSheet(hwnd); }
             return 0;
