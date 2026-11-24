@@ -30,8 +30,8 @@ WEBVIEW2LOADER RCDATA "..\\toolchain\\webview2\\pkg\\build\\native\\x64\\WebView
 // 2026-11-13：补版本资源。此前 exe 没有 VERSIONINFO，任务管理器、文件属性、
 // 通知和权限弹窗只能拿文件名 Daju.exe 当显示名。对外名称统一为「大橘桌面宠物」。
 1 VERSIONINFO
-FILEVERSION     9,0,29,2
-PRODUCTVERSION  9,0,29,2
+FILEVERSION     9,0,29,8
+PRODUCTVERSION  9,0,29,8
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -44,12 +44,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "大橘"
             VALUE "FileDescription",  "大橘桌面宠物"
-            VALUE "FileVersion",      "9.0.29.3"
+            VALUE "FileVersion",      "9.0.29.8"
             VALUE "InternalName",     "Daju"
             VALUE "LegalCopyright",   "大橘桌面宠物"
             VALUE "OriginalFilename", "Daju.exe"
             VALUE "ProductName",      "大橘桌面宠物"
-            VALUE "ProductVersion",   "9.0 · build29.3"
+            VALUE "ProductVersion",   "9.0 · build29.8"
         END
     END
     BLOCK "VarFileInfo"
