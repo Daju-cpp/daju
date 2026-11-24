@@ -3545,6 +3545,7 @@ static void CreateTodoSheet();
 // 新增：把「添加提醒」按钮里那段逻辑抽出来，回车提交也要用它（否则 Enter 只退出编辑、内容白打）
 static void TodoAddFromInput();
 static void PaintTodoMini(HWND hwnd);
+static void RemindRefreshNow();      // build29.9：待办/闹钟一变就同步刷新提醒框（定义见下方）
 
 static bool IsTodoMini() {
     HKEY k; DWORD v = 1, sz = sizeof(DWORD);
@@ -3610,6 +3611,7 @@ static void TodoMiniRefresh() {
         g_todoMiniLine[slot] = tm + L"  " + content;
     }
     if (g_todoMiniWnd && IsWindow(g_todoMiniWnd)) PaintTodoMini(g_todoMiniWnd);
+    RemindRefreshNow();
 }
 static void PaintTodoMini(HWND hwnd) {
     TracePhase(PH_BAR_PAINT);
@@ -3992,6 +3994,9 @@ static bool CreateRemind() {
 static void DestroyRemind() {
     if (g_remindWnd && IsWindow(g_remindWnd)) DestroyWindow(g_remindWnd);
     g_remindWnd = NULL;
+}
+static void RemindRefreshNow() {
+    if (g_remindWnd && IsWindow(g_remindWnd)) { RemindCompute(); PaintRemind(g_remindWnd); }
 }
 
 // ---------- 生日/纪念日：data\dates.dat（名称|MMDD），每日检查今天/明天 ----------
@@ -7068,6 +7073,7 @@ static void SaveAlarmState() {
     RegSetStrInt(L"AlarmLastDate", g_alarm.lastDate);
     RegSetStrInt(L"AlarmLastKey",  g_alarm.lastKey);
     RegSetStrInt(L"AlarmMaskV2",   1);
+    RemindRefreshNow();          // build29.9：闹钟改了，提醒浮框立刻重算
 }
 // 停用闹钟：面板按钮和 --alarm-off 走同一段逻辑（面板按钮只能鼠标点，命令行入口便于自检）
 static void AlarmDisable() {
@@ -12797,6 +12803,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }, NULL, 0, NULL);
             }
             DoDailyGreeting();               // 启动问候 + 当日节日祝福（若为节日）
+            // build29.9：待办/闹钟数据是在延后段里读的，浮窗建得比它早，这里统一补刷一次，
+            // 否则待办浮窗和提醒框会一直停在「剩 0 条 / 暂无提醒」直到下一个 30 秒定时器
+            LoadTodo();
+            TodoMiniRefresh();
+            if (g_remindWnd && IsWindow(g_remindWnd)) { RemindCompute(); PaintRemind(g_remindWnd); }
             BootMark(L"defer_done");
             return 0;
         }
