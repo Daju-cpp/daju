@@ -11275,6 +11275,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             HideBrSuggest();   // 点面板任何位置都先收起地址栏下拉（点下拉本身走 listbox 自己的消息）
             int id = HitGlass(hwnd, pt);
             SheetKind kind = GetSheetKind(hwnd);
+            { FILE* f = fopen("C:\\Temp\\daju_click.log", "a"); if (f) { RECT wr2; GetWindowRect(hwnd, &wr2); fprintf(f, "DBG hwnd=%p kind=%d pt=%d,%d id=%d rect=%d,%d\n", (void*)hwnd, (int)kind, (int)pt.x, (int)pt.y, id, (int)wr2.left, (int)wr2.top); fclose(f); } }
             if (id == IDC_AL_HOUR || id == IDC_AL_MIN || id == IDC_TODO_HOUR || id == IDC_TODO_MIN || id == IDC_TODO_TEXT || id == IDC_ANNIV_MMDD || id == IDC_ANNIV_TEXT
                 || id == IDC_AI_INPUT) {
                 g_editTarget = id; g_focusEdit = hwnd; g_editLen = 0; SetFocus(hwnd); RenderGlassSheet(hwnd); return 0;
