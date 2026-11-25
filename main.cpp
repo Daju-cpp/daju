@@ -7211,7 +7211,7 @@ static std::wstring TtsTokenDesc(IDispatch* tok) {
 static void TtsScanTokens(HKEY root, const wchar_t* path) {
     HKEY h = NULL;
     LONG op = RegOpenKeyExW(root, path, 0, KEY_READ, &h);
-    { wchar_t b[96]; swprintf(b, 96, L"tts_scan root=%d op=%ld n=%d", (int)(root == HKEY_LOCAL_MACHINE), (long)op, (int)g_ttsVoiceNames.size()); BootMark(b); }
+    (void)op;
     for (DWORD i = 0; i < 16 && (int)g_ttsVoiceNames.size() < 8; i++) {
         wchar_t sub[256] = {0};
         DWORD nlen = 256;
@@ -7252,7 +7252,7 @@ static bool TtsEnsure() {
     IDispatch* sp = NULL;
     if (FAILED(CoCreateInstance(clsid, NULL, CLSCTX_ALL, IID_IDispatch, (void**)&sp)) || !sp) { BootMark(L"tts_nospvoice"); return false; }
     g_ttsVoice = sp;
-    TtsPutNum(g_ttsVoice, L"Volume", (long)VolPercent(g_volLevel));
+    TtsPutNum(g_ttsVoice, L"Volume", 100);   // 人声播报不受喵叫音量档影响，开关只管它自己
     TtsPutNum(g_ttsVoice, L"Rate", g_ttsRate);
     // 枚举音色：直接读注册表里的语音 Token。
     // 曾试过 IDispatch 调 GetVoices/Count/Item，在 MinGW 下枚举结果为空，改用注册表最稳。
@@ -7297,7 +7297,7 @@ static void TtsApplyVoice() {
     if (tk) TtsPutObj(g_ttsVoice, L"Voice", tk);
     else    TtsPutObj(g_ttsVoice, L"Voice", NULL);   // 第 1 项 = 系统默认，不指定
     TtsPutNum(g_ttsVoice, L"Rate", g_ttsRate);
-    TtsPutNum(g_ttsVoice, L"Volume", (long)VolPercent(g_volLevel));
+    TtsPutNum(g_ttsVoice, L"Volume", 100);   // 人声播报不受喵叫音量档影响，开关只管它自己
     TtsRegSet(L"TtsVoice", g_ttsVoiceNames.empty() ? L"" : g_ttsVoiceNames[g_ttsVoiceIdx < (int)g_ttsVoiceNames.size() ? g_ttsVoiceIdx : 0].c_str());
     TtsRegSet(L"TtsOn", g_ttsOn ? L"1" : L"0");
     wchar_t pb[16], rb[16];
@@ -7309,7 +7309,7 @@ static void TtsApplyVoice() {
 
 // 朗读一句。force=true 用于试听（绕过夜间免打扰，但仍受静音与总开关约束）
 static bool SpeakSay(const std::wstring& text, bool force) {
-    if (!g_ttsOn || g_silent || text.empty()) return false;
+    if (!g_ttsOn || text.empty()) return false;
     if (!force && InQuietHours()) return false;
     if (!TtsEnsure()) return false;
     std::wstring esc;
@@ -7322,7 +7322,7 @@ static bool SpeakSay(const std::wstring& text, bool force) {
     wchar_t head[96];
     swprintf(head, 96, L"<pitch absmiddle=\"%d\"/><rate absspeed=\"%d\"/>", g_ttsPitch, g_ttsRate);
     std::wstring xml = std::wstring(head) + esc;
-    TtsPutNum(g_ttsVoice, L"Volume", (long)VolPercent(g_volLevel));
+    TtsPutNum(g_ttsVoice, L"Volume", 100);   // 人声播报不受喵叫音量档影响，开关只管它自己
     VARIANT at, af; VariantInit(&at); VariantInit(&af);
     at.vt = VT_BSTR; at.bstrVal = SysAllocString(xml.c_str());
     af.vt = VT_I4;   af.lVal = 1 | 2 | 8;      // 异步 + 打断前一句 + 按 XML 解析
@@ -14314,3 +14314,4 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     TerminateProcess(GetCurrentProcess(), 0);
     return (int)msg.wParam;
 }
+
