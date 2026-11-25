@@ -7210,7 +7210,8 @@ static std::wstring TtsTokenDesc(IDispatch* tok) {
 // 读注册表里的语音 Token：每支下面有 Name（显示名）和 CLSID（Token 类）
 static void TtsScanTokens(HKEY root, const wchar_t* path) {
     HKEY h = NULL;
-    if (RegOpenKeyExW(root, path, 0, KEY_READ, &h) != ERROR_SUCCESS) return;
+    LONG op = RegOpenKeyExW(root, path, 0, KEY_READ, &h);
+    { wchar_t b[96]; swprintf(b, 96, L"tts_scan root=%d op=%ld n=%d", (int)(root == HKEY_LOCAL_MACHINE), (long)op, (int)g_ttsVoiceNames.size()); BootMark(b); }
     for (DWORD i = 0; i < 16 && (int)g_ttsVoiceNames.size() < 8; i++) {
         wchar_t sub[256] = {0};
         DWORD nlen = 256;
