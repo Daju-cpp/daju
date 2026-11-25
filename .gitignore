@@ -1,0 +1,33 @@
+# 白名单：仓库只收源码层，其余一律不入库
+*
+
+!.gitignore
+!README.md
+!build_inc.ps1
+!*.ps1
+
+!src
+!src/**
+!installer
+!installer/**
+!test
+!test/**
+
+# 但测试台产物与报告不要
+*.exe
+*.o
+*.obj
+*.dll
+*.zip
+*.log
+test/reports/
+test/obj/
+obj/
+dist/
+toolchain/
+*.exe
+*.lnk
+
+# T 版精简稳定线（子目录）
+!t
+!t/**

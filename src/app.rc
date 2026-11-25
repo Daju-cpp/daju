@@ -1,0 +1,59 @@
+#include "resource.h"
+
+1 RT_MANIFEST "app.manifest"
+
+IDI_APPICON  ICON   "..\\assets\\daju.ico"
+IDI_HOUSEICON ICON  "..\\assets\\house.ico"
+IDI_BROWSERICON ICON "..\\assets\\daju_browser.ico"
+
+IDR_IDLE0    RCDATA "..\\assets\\idle_0.png"
+IDR_IDLE1    RCDATA "..\\assets\\idle_1.png"
+IDR_HAPPY    RCDATA "..\\assets\\happy.png"
+IDR_WALK0    RCDATA "..\\assets\\walk_0.png"
+IDR_WALK1    RCDATA "..\\assets\\walk_1.png"
+IDR_WALK2    RCDATA "..\\assets\\walk_2.png"
+IDR_WALK3    RCDATA "..\\assets\\walk_3.png"
+IDR_MEOW     RCDATA "..\\assets\\meow_clean.wav"
+IDR_SQUAT0   RCDATA "..\\assets\\squat_0.png"
+IDR_SQUAT1   RCDATA "..\\assets\\squat_1.png"
+IDR_SQUAT2   RCDATA "..\\assets\\squat_2.png"
+IDR_PET0     RCDATA "..\\assets\\pet_0.png"
+IDR_PET1     RCDATA "..\\assets\\pet_1.png"
+IDR_PET2     RCDATA "..\\assets\\pet_2.png"
+IDR_PURR     RCDATA "..\\assets\\purr.wav"
+
+// 2026-11-13：内嵌大橘浏览器的内核加载器 WebView2Loader.dll（194 KB）。
+// 单文件分发要求：dist 目录里只能有 Daju.exe，所以不能把这个 dll 放在旁边，
+// 改为打进 exe 资源，运行时解到 %LOCALAPPDATA%\DajuPet\BrowserData 再加载。
+WEBVIEW2LOADER RCDATA "..\\toolchain\\webview2\\pkg\\build\\native\\x64\\WebView2Loader.dll"
+
+// 2026-11-13：补版本资源。此前 exe 没有 VERSIONINFO，任务管理器、文件属性、
+// 通知和权限弹窗只能拿文件名 Daju.exe 当显示名。对外名称统一为「大橘桌面宠物」。
+1 VERSIONINFO
+FILEVERSION     9,0,29,8
+PRODUCTVERSION  9,0,29,8
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          0x40004L
+FILETYPE        0x1L
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName",      "大橘"
+            VALUE "FileDescription",  "大橘桌面宠物"
+            VALUE "FileVersion",      "9.0.29.8"
+            VALUE "InternalName",     "Daju"
+            VALUE "LegalCopyright",   "大橘桌面宠物"
+            VALUE "OriginalFilename", "Daju.exe"
+            VALUE "ProductName",      "大橘桌面宠物"
+            VALUE "ProductVersion",   "9.0 · build29.8"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END
