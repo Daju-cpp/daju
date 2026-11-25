@@ -2238,11 +2238,7 @@ static void PaintWeatherBar(HWND hwnd) {
         g.DrawString(L"刷新", -1, &f3, PointF((REAL)(w - 34), (REAL)(h - 15)), &ts);
     }
     // build29.9：右上角关闭钮（用户反馈天气小条这条常驻的关不掉）
-    {
-        SolidBrush dimX(Color(200, 220, 228, 236));
-        Font fx(L"Microsoft YaHei UI", 15, FontStyleRegular, UnitPixel);
-        g.DrawString(L"×", -1, &fx, PointF((REAL)(w - 24), 0), &dimX);
-    }
+
 
     HBITMAP hbmp = NULL;
     bmp.GetHBITMAP(Color(0,0,0,0), &hbmp);
@@ -2259,18 +2255,7 @@ static void DestroyWeatherBar();
 static LRESULT CALLBACK WeatherBarProc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
         case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(hwnd, &ps); EndPaint(hwnd, &ps); PaintWeatherBar(hwnd); return 0; }
-        case WM_LBUTTONUP: {
-            {   // build29.9：点右上角 × 就关掉天气小条（状态写注册表，重启后不再回来）
-                POINT pt; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
-                RECT rc; GetClientRect(hwnd, &rc);
-                if (pt.x > rc.right - 36 && pt.y < 30) {
-                    SetWeatherBar(false);
-                    DestroyWeatherBar();
-                    return 0;
-                }
-            }
-            StartWeatherBar(); PaintWeatherBar(hwnd); return 0;
-        }   // 点击刷新
+        case WM_LBUTTONUP: { StartWeatherBar(); PaintWeatherBar(hwnd); return 0; }   // 点击刷新
         case WM_RBUTTONUP: if (g_hwnd) CreateWeatherSheet(); return 0;              // 右键开天气面板
         case WM_APP_WEATHERBAR: PaintWeatherBar(hwnd); return 0;
     }
@@ -3889,11 +3874,9 @@ static void PaintRemind(HWND hwnd) {
 
     g.DrawString(L"提醒", -1, &ft, PointF(14, 6), &warn);
     // build29.9：右上角关闭钮（用户反馈"提醒框关不掉"）
-    SolidBrush dimX(Color(200, 226, 216, 206));
-    g.DrawString(L"×", -1, &fs, PointF((REAL)(w - 24), 1), &dimX);
     if (!g_remindHead.empty()) {
         StringFormat sf; sf.SetAlignment(StringAlignmentFar);
-        RectF hr(0, 7, (REAL)(w - 40), 20);
+        RectF hr(0, 7, (REAL)(w - 14), 20);
         g.DrawString(g_remindHead.c_str(), -1, &f3, hr, &sf, &st);
     }
     Pen sep(Color(72, 255, 214, 178), 1.0f);
@@ -3953,15 +3936,7 @@ static LRESULT CALLBACK RemindProc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_LBUTTONUP: {
-            {
-                POINT pt; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
-                RECT rc; GetClientRect(hwnd, &rc);
-                if (pt.x > rc.right - 36 && pt.y < 30) {   // 右上角 ×：关掉提醒框（状态写注册表，下次启动也不再出来）
-                    SetRemind(false);
-                    DestroyWindow(hwnd);
-                    return 0;
-                }
-            }
+
             if (g_remindDrag) {
                 g_remindDrag = false; ReleaseCapture();
                 RECT r; GetWindowRect(hwnd, &r);
