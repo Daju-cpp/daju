@@ -252,7 +252,7 @@ static int  BrFavH();                      // 书签栏高度（0 = 不显示）
 static RECT BrFavPillRect(int idx);        // 书签栏第 idx 个站点矩形；定义在后面
 static HWND g_resWnd   = NULL;
 static int g_hoverId = 0;        // 当前鼠标悬停的控件
-enum class SheetKind { NONE, HOME, ALARM, CALENDAR, NOTEBOOK, MENU, RESOURCE, WEATHER, TODO, ANNIVERSARY, CLIPBOARD, STICKYHIST, AI, AIMODE, FOCUS, TOMATO, POCKET, OVERVIEW, BROWSER, SKIN, VOL, VOICE };
+enum class SheetKind { NONE, HOME, ALARM, CALENDAR, NOTEBOOK, MENU, RESOURCE, WEATHER, TODO, ANNIVERSARY, CLIPBOARD, STICKYHIST, AI, AIMODE, FOCUS, TOMATO, POCKET, OVERVIEW, BROWSER, SKIN, VOL, VOICE, MAIL };
 static HFONT g_uiFont = NULL;
 
 static std::map<HWND, Bitmap*>* g_panelBgMap = NULL;   // build19-fix：每个面板存自己的毛玻璃静态背景
@@ -6624,6 +6624,53 @@ static std::wstring VoiceRowText(int idx) {
     return t;
 }
 
+// ---------- build29.9+：大橘邮箱小窗（菜单「大橘邮箱」打开） ----------
+static std::wstring g_mailAddr, g_mailPass, g_mailHost;
+static int  g_mailPort = 993;
+static bool g_mailOn   = true;            // 新邮件人声提醒开关
+static std::wstring g_mailStatus = L"还没检查过";
+static std::wstring g_mailLast   = L"（还没有新邮件）";
+static std::wstring g_mailPortTxt;        // 端口编辑缓冲
+static std::wstring MailFieldText(int id);
+static const std::vector<GlassCtrl>& MailControls() {
+    static std::vector<GlassCtrl> v;
+    if (v.empty()) {
+        v.push_back({GC::LABEL, 0, {20,12,440,38}, L"大橘邮箱 · IMAP 收信提醒", NULL});
+        v.push_back({GC::LABEL, 0, {20,48,124,76}, L"邮箱地址", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_ADDR, {130,48,440,76}, L"", NULL});
+        v.push_back({GC::LABEL, 0, {20,82,124,110}, L"IMAP 授权码", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_PASS, {130,82,440,110}, L"", NULL});
+        v.push_back({GC::LABEL, 0, {20,116,124,144}, L"服务器", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_HOST, {130,116,296,144}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_PORT, {306,116,440,144}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_TOGGLE, {20,152,440,182}, L"", NULL});
+        v.push_back({GC::LABEL, IDC_MAIL_STATUS, {20,190,440,216}, L"", NULL});
+        v.push_back({GC::LABEL, IDC_MAIL_LAST,   {20,218,440,244}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_CHECK, {20,258,300,290}, L"检查新邮件", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_SAVE,  {20,296,440,328}, L"保存并记住", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_CLOSE, {20,334,440,368}, L"关闭", NULL});
+    }
+    return v;
+}
+static std::wstring MailFieldText(int id) {
+    if (id == IDC_MAIL_ADDR) return g_mailAddr.empty() ? L"（点这里填，如 you@qq.com）" : g_mailAddr;
+    if (id == IDC_MAIL_PASS) {
+        if (g_mailPass.empty()) return L"（点这里填授权码，不是登录密码）";
+        if (g_editTarget == IDC_MAIL_PASS) return g_mailPass;
+        std::wstring m(g_mailPass.size() > 12 ? 12 : g_mailPass.size(), L'*');
+        return m + L"（已加密保存）";
+    }
+    if (id == IDC_MAIL_HOST) return g_mailHost.empty() ? L"（imap.qq.com）" : g_mailHost;
+    if (id == IDC_MAIL_PORT) {
+        if (g_editTarget == IDC_MAIL_PORT) return g_mailPortTxt;
+        wchar_t b[16]; swprintf(b, 16, L"%d", g_mailPort); return b;
+    }
+    if (id == IDC_MAIL_TOGGLE) return g_mailOn ? L"新邮件提醒：开（点一下关掉）" : L"新邮件提醒：关（点一下打开）";
+    if (id == IDC_MAIL_STATUS) return g_mailStatus;
+    if (id == IDC_MAIL_LAST)   return g_mailLast;
+    return L"";
+}
+
 static const std::vector<GlassCtrl>& MenuControls() {
     static std::vector<GlassCtrl> v;
     if (v.empty()) {
@@ -6661,7 +6708,9 @@ static const std::vector<GlassCtrl>& MenuControls() {
         v.push_back({GC::BUTTON, IDM_IMPORT, {20,440,440,470}, L"导入数据（换机恢复）", NULL});   // build26
         // build29.9+：新增一行「人声播报」开关 + 音色设置入口；退出整体下移，高度 532 → 568
         v.push_back({GC::BUTTON, IDM_VOICE,  {20,476,440,506}, L"", NULL});    // 动态：人声播报：开
-        v.push_back({GC::BUTTON, IDM_EXIT,   {20,512,440,546}, L"退出", NULL});   // 跨两列底部
+        // build29.9+：再一行「大橘邮箱」；退出继续下移，高度 568 → 604
+        v.push_back({GC::BUTTON, IDM_MAIL,   {20,512,440,542}, L"", NULL});    // 动态：大橘邮箱：未读 N
+        v.push_back({GC::BUTTON, IDM_EXIT,   {20,548,440,582}, L"退出", NULL});   // 跨两列底部
         v.push_back({GC::BUTTON, IDC_MENU_CLOSE, {416,15,442,41}, L"", NULL});   // 右上角圆形关闭钮
     }
     return v;
@@ -7338,6 +7387,299 @@ static bool SpeakSay(const std::wstring& text, bool force) {
     VariantClear(&at); VariantClear(&af);
     BootMark(ok ? L"tts_ok" : L"tts_fail");
     return ok;
+}
+
+// ============================================================
+//  build29.9+：大橘邮箱（IMAP 收信提醒）
+//  口径：不新增任何第三方依赖。TLS 与 IMAP 都交给 Windows 自带的 curl.exe
+//        （它的 libcurl 用 Schannel 做 TLS，系统自带，体积/依赖都不变）。
+//  授权码用 DPAPI 加密后存注册表，只有本机当前用户能解；不落明文、不进日志。
+// ============================================================
+static ULONGLONG    g_mailNext   = 0;     // 下次自动检查时刻（GetTickCount64）
+static std::wstring g_mailSig;            // 上次新邮件指纹（发件人|主题）
+static bool g_mailBusy = false;
+static HWND g_mailWnd  = NULL;
+
+static std::string MailToHex(const BYTE* p, DWORD n) {
+    std::string s; char b[8];
+    for (DWORD i = 0; i < n; ++i) { sprintf(b, "%02x", (unsigned)p[i]); s += b; }
+    return s;
+}
+static std::vector<BYTE> MailFromHex(const std::string& s) {
+    std::vector<BYTE> v;
+    auto cv = [](int c)->int { if (c >= '0' && c <= '9') return c - '0';
+                               if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                               if (c >= 'A' && c <= 'F') return c - 'A' + 10; return 0; };
+    for (size_t i = 0; i + 1 < s.size(); i += 2) v.push_back((BYTE)((cv(s[i]) << 4) | cv(s[i + 1])));
+    return v;
+}
+static std::string MailUtf8(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), NULL, 0, NULL, NULL);
+    std::string s((size_t)n, 0);
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), s.data(), n, NULL, NULL);
+    return s;
+}
+static std::wstring MailFromUtf8(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), NULL, 0);
+    std::wstring w((size_t)n, 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), n);
+    return w;
+}
+static std::wstring MailFromBytes(const std::string& s, bool utf8) {
+    if (s.empty()) return std::wstring();
+    UINT cp = utf8 ? CP_UTF8 : 936;
+    int n = MultiByteToWideChar(cp, 0, s.c_str(), (int)s.size(), NULL, 0);
+    if (n <= 0 && !utf8) n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), NULL, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring w((size_t)n, 0);
+    MultiByteToWideChar(utf8 ? CP_UTF8 : cp, 0, s.c_str(), (int)s.size(), w.data(), n);
+    return w;
+}
+static std::string MailB64(const std::string& in) {
+    std::string out; int val = 0, bits = -8;
+    for (unsigned char c : in) {
+        if (c == '=') break;
+        int d = -1;
+        if (c >= 'A' && c <= 'Z') d = c - 'A';
+        else if (c >= 'a' && c <= 'z') d = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') d = c - '0' + 52;
+        else if (c == '+') d = 62;
+        else if (c == '/') d = 63;
+        if (d < 0) continue;
+        val = (val << 6) + d; bits += 6;
+        if (bits >= 0) { out.push_back((char)((val >> bits) & 0xFF)); bits -= 8; }
+    }
+    return out;
+}
+// RFC2047 编码头（=?utf-8?B?xxx?= / =?gbk?B?xxx?=）解码；Q 编码只做最小还原
+static std::wstring MailDecodeHeader(const std::wstring& raw) {
+    std::wstring out; size_t i = 0;
+    while (i < raw.size()) {
+        size_t st = raw.find(L"=?", i);
+        if (st == std::wstring::npos) { out += raw.substr(i); break; }
+        out += raw.substr(i, st - i);
+        size_t q1 = raw.find(L'?', st + 2);
+        size_t q2 = (q1 == std::wstring::npos) ? std::wstring::npos : raw.find(L'?', q1 + 1);
+        size_t en = (q2 == std::wstring::npos) ? std::wstring::npos : raw.find(L"?=", q2 + 1);
+        if (q1 == std::wstring::npos || q2 == std::wstring::npos || en == std::wstring::npos) { out += raw.substr(st); break; }
+        std::wstring enc  = raw.substr(q2 + 1, en - q2 - 1);
+        std::wstring cs   = raw.substr(st + 2, q1 - st - 2);
+        wchar_t kind = (q1 + 1 < raw.size()) ? raw[q1 + 1] : L'B';
+        for (auto& c : cs) c = (wchar_t)towlower(c);
+        bool utf8 = (cs.find(L"utf-8") != std::wstring::npos || cs.find(L"utf8") != std::wstring::npos);
+        std::string bytes;
+        if (kind == L'B' || kind == L'b') {
+            std::string b64 = MailUtf8(enc), clean;
+            for (char c : b64) if (c != ' ' && c != '\r' && c != '\n' && c != '\t') clean += c;
+            bytes = MailB64(clean);
+        } else {                                   // Q 编码：_ = 空格，=XX = 字节
+            std::string q = MailUtf8(enc);
+            for (size_t k = 0; k < q.size(); ++k) {
+                if (q[k] == '_') bytes += ' ';
+                else if (q[k] == '=' && k + 2 < q.size()) {
+                    auto cv = [](int c)->int { if (c >= '0' && c <= '9') return c - '0';
+                                               if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                                               if (c >= 'A' && c <= 'F') return c - 'A' + 10; return 0; };
+                    bytes += (char)((cv(q[k + 1]) << 4) | cv(q[k + 2])); k += 2;
+                } else bytes += q[k];
+            }
+        }
+        out += MailFromBytes(bytes, utf8);
+        i = en + 2;
+    }
+    return out;
+}
+static std::wstring MailProtect(const std::wstring& plain) {
+    if (plain.empty()) return L"";
+    std::string u = MailUtf8(plain);
+    DATA_BLOB in = { (DWORD)u.size(), (BYTE*)u.data() }, out = { 0, NULL };
+    if (!CryptProtectData(&in, L"大橘邮箱授权码", NULL, NULL, NULL, 0, &out)) return L"";
+    std::string hex = MailToHex(out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return MailFromUtf8(hex);
+}
+static std::wstring MailUnprotect(const std::wstring& hexW) {
+    if (hexW.empty()) return L"";
+    std::string hex = MailUtf8(hexW);
+    std::vector<BYTE> raw = MailFromHex(hex);
+    if (raw.empty()) return L"";
+    DATA_BLOB in = { (DWORD)raw.size(), raw.data() }, out = { 0, NULL };
+    if (!CryptUnprotectData(&in, NULL, NULL, NULL, NULL, 0, &out)) return L"";
+    std::wstring w = MailFromBytes(std::string((char*)out.pbData, out.cbData), true);
+    LocalFree(out.pbData);
+    return w;
+}
+static std::wstring MailCurlExe() {
+    std::wstring p = L"C:\\Windows\\System32\\curl.exe";
+    if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
+    wchar_t buf[MAX_PATH] = { 0 };
+    DWORD n = SearchPathW(NULL, L"curl.exe", NULL, MAX_PATH, buf, NULL);
+    if (n > 0 && n < MAX_PATH) return std::wstring(buf, n);
+    return L"";
+}
+static std::string MailReadFile(const std::wstring& p) {
+    std::string s;
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return s;
+    DWORD sz = GetFileSize(h, NULL);
+    if (sz > 500000) sz = 500000;
+    s.resize((size_t)sz);
+    DWORD rd = 0;
+    if (sz) ReadFile(h, s.data(), sz, &rd, NULL);
+    s.resize((size_t)rd);
+    CloseHandle(h);
+    return s;
+}
+// 跑一次 curl：-K 读配置（账号在配置文件里，不出现在进程命令行上）
+static bool MailRun(const std::wstring& cfg, const std::wstring& outp, DWORD& code, std::wstring& err) {
+    std::wstring exe = MailCurlExe();
+    if (exe.empty()) { err = L"本机找不到 curl.exe"; return false; }
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE hOut = CreateFileW(outp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hOut == INVALID_HANDLE_VALUE) { err = L"临时文件写不进去"; return false; }
+    STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    si.hStdOutput = hOut; si.hStdError = hOut; si.hStdInput = NULL;
+    PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+    std::wstring cmd = L"\"" + exe + L"\" -sS -K \"" + cfg + L"\"";
+    BOOL ok = CreateProcessW(NULL, cmd.data(), NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    if (!ok) { CloseHandle(hOut); DeleteFileW(outp.c_str()); err = L"curl 起不来"; return false; }
+    DWORD w = WaitForSingleObject(pi.hProcess, 45000);
+    if (w == WAIT_TIMEOUT) { TerminateProcess(pi.hProcess, 99); code = 99; err = L"超时（连不上服务器）"; }
+    else GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(hOut);
+    return true;
+}
+static std::wstring MailCut(const std::wstring& s, size_t n) {
+    return s.size() <= n ? s : s.substr(0, n) + L"…";
+}
+static std::wstring MailFromName(const std::wstring& f) {   // "张三 <x@y>" → "张三"
+    size_t a = f.find(L'<');
+    std::wstring s = (a == std::wstring::npos) ? f : f.substr(0, a);
+    while (!s.empty() && (s.back() == L' ' || s.back() == L'\t' || s.back() == L'"')) s.pop_back();
+    if (s.empty()) return f;
+    return s;
+}
+static void MailSave() {
+    TtsRegSet(L"MailAddr", g_mailAddr.c_str());
+    TtsRegSet(L"MailHost", g_mailHost.c_str());
+    TtsRegSet(L"MailPass", MailProtect(g_mailPass).c_str());
+    std::wstring p; wchar_t b[16]; swprintf(b, 16, L"%d", g_mailPort); p = b;
+    TtsRegSet(L"MailPort", p.c_str());
+    TtsRegSet(L"MailOn", g_mailOn ? L"1" : L"0");
+    BootMark(L"mail_saved");
+}
+static void MailLoad() {
+    g_mailAddr = TtsRegStr(L"MailAddr", L"");
+    g_mailHost = TtsRegStr(L"MailHost", L"imap.qq.com");
+    g_mailPass = MailUnprotect(TtsRegStr(L"MailPass", L""));
+    std::wstring port = TtsRegStr(L"MailPort", L"993");
+    int p = 0; for (wchar_t c : port) if (c >= L'0' && c <= L'9') p = p * 10 + (c - L'0');
+    if (p > 0) g_mailPort = p;
+    g_mailOn = RegGetStrInt(L"MailOn", 1) != 0;
+    if (!g_mailPass.empty()) g_mailStatus = L"已保存账号，点「检查新邮件」试试";
+}
+// 真正去拉一次：未读邮件数 + 最新一封的发件人/主题
+static void MailCheck(bool manual) {
+    if (g_mailBusy) return;
+    if (g_mailAddr.empty() || g_mailPass.empty() || g_mailHost.empty()) {
+        g_mailStatus = L"还没填全：地址 / 授权码 / 服务器";
+        if (g_mailWnd) RenderGlassSheet(g_mailWnd);
+        if (manual) ShowBubble(L"先在面板里把邮箱地址和授权码填上", 130);
+        g_mailNext = GetTickCount64() + 60000ULL;
+        return;
+    }
+    g_mailBusy = true;
+    std::wstring cfg = DP(L"mail_cfg.tmp"), outp = DP(L"mail_out.tmp");
+    {
+        std::string c;
+        c += "url = \"imaps://" + MailUtf8(g_mailHost) + ":" + std::to_string(g_mailPort) + "/INBOX?UNSEEN\"\r\n";
+        std::string u = MailUtf8(g_mailAddr) + ":" + MailUtf8(g_mailPass);
+        std::string esc;
+        for (char ch : u) { if (ch == '"' || ch == '\\') esc += '\\'; esc += ch; }
+        c += "user = \"" + esc + "\"\r\n";
+        c += "silent\r\nmax-time = 30\r\n";
+        HANDLE h = CreateFileW(cfg.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD wr = 0; WriteFile(h, c.data(), (DWORD)c.size(), &wr, NULL); CloseHandle(h);
+        }
+    }
+    DWORD code = 0; std::wstring err;
+    bool ran = MailRun(cfg, outp, code, err);
+    std::string raw = MailReadFile(outp);
+    DeleteFileW(cfg.c_str());       // 配置里有明文授权码，用完立刻删
+    DeleteFileW(outp.c_str());
+    g_mailBusy = false;
+
+    time_t now = time(NULL); struct tm* lt = localtime(&now);
+    wchar_t tb[32]; swprintf(tb, 32, L"%02d:%02d", lt ? lt->tm_hour : 0, lt ? lt->tm_min : 0);
+    std::wstring tm = tb;
+
+    if (!ran) { g_mailStatus = L"检查失败：" + err + L"（" + tm + L"）"; BootMark(L"mail_fail_curl"); }
+    else if (code != 0) {
+        std::string low = raw;
+        for (auto& ch : low) ch = (char)tolower((unsigned char)ch);
+        std::wstring why = L"退出码 " + std::to_wstring(code);
+        if (low.find("login") != std::string::npos || low.find("auth") != std::string::npos)
+            why = L"登录被拒（授权码或账号不对）";
+        else if (low.find("could not resolve") != std::string::npos || low.find("connection") != std::string::npos)
+            why = L"连不上服务器（网络或服务器名不对）";
+        g_mailStatus = L"检查失败：" + why + L"（" + tm + L"）";
+        BootMark(L"mail_fail_auth");
+    } else {
+        // 解析：数 "From:" 行 = 未读封数；取最后一封的 Subject
+        int cnt = 0; std::wstring lastFrom, lastSubj;
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            size_t e = raw.find('\n', pos);
+            std::string line = raw.substr(pos, (e == std::string::npos ? raw.size() : e) - pos);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            std::string low = line;
+            for (size_t k = 0; k < low.size() && k < 12; ++k) low[k] = (char)tolower((unsigned char)low[k]);
+            if (low.rfind("from:", 0) == 0) {
+                ++cnt;
+                std::string v = line.substr(5);
+                while (!v.empty() && v[0] == ' ') v.erase(0, 1);
+                lastFrom = MailDecodeHeader(MailFromUtf8(v));
+            } else if (low.rfind("subject:", 0) == 0) {
+                std::string v = line.substr(8);
+                while (!v.empty() && v[0] == ' ') v.erase(0, 1);
+                lastSubj = MailDecodeHeader(MailFromUtf8(v));
+            }
+            if (e == std::string::npos) break;
+            pos = e + 1;
+        }
+        if (cnt > 0) {
+            g_mailStatus = std::wstring(L"未读 ") + std::to_wstring(cnt) + L" 封（检查于 " + tm + L"）";
+            std::wstring nm = MailFromName(lastFrom);
+            g_mailLast = L"最新：" + MailCut(nm, 18) + L" · " + MailCut(lastSubj.empty() ? L"(无主题)" : lastSubj, 26);
+            std::wstring sig = lastFrom + L"|" + lastSubj;
+            if (sig != g_mailSig) {
+                g_mailSig = sig;
+                if (g_mailOn) {
+                    std::wstring say = L"你有新邮件，来自" + MailCut(MailFromName(lastFrom), 12)
+                                     + L"，主题是" + MailCut(lastSubj, 30);
+                    SpeakSay(say, false);
+                    ShowBubble(L"📮 新邮件：" + MailCut(lastSubj.empty() ? L"(无主题)" : lastSubj, 24), 150);
+                    BootMark(L"mail_new");
+                }
+            }
+        } else {
+            g_mailStatus = L"没有未读邮件（检查于 " + tm + L"）";
+            g_mailSig.clear();
+        }
+        BootMark(L"mail_ok");
+    }
+    g_mailNext = GetTickCount64() + 300000ULL;   // 5 分钟后再自动看一眼
+    if (g_mailWnd) RenderGlassSheet(g_mailWnd);
+}
+static void MailTick() {   // 挂在主定时器上，靠时间戳节流，不额外开定时器
+    if (!g_mailOn) return;
+    if (g_mailAddr.empty() || g_mailPass.empty() || g_mailHost.empty()) return;
+    if (g_mailNext && GetTickCount64() < g_mailNext) return;
+    MailCheck(false);
 }
 
 // ---------- 位置记忆（重启后回到上次位置） ----------
@@ -8766,8 +9108,8 @@ static void RenderGlassSheet(HWND hwnd) {
         else if (kind == SheetKind::MENU) list = &MenuControls();
         else if (kind == SheetKind::SKIN) list = &SkinControls();
         else if (kind == SheetKind::VOL) list = &VolControls();
-    else if (kind == SheetKind::VOICE) list = &VoiceControls();
         else if (kind == SheetKind::VOICE) list = &VoiceControls();
+        else if (kind == SheetKind::MAIL) list = &MailControls();
         else if (kind == SheetKind::AI) list = &AIControls();
         else if (kind == SheetKind::AIMODE) list = &AiModeControls();
         else if (kind == SheetKind::FOCUS) list = &FocusControls();
@@ -8795,6 +9137,14 @@ static void RenderGlassSheet(HWND hwnd) {
                 GlassCtrl t = c; t.text = VoiceRowText(c.id - IDC_VOICE_ROW0); DrawGlassCtrl(g, t);
                 continue;
             }
+            // build29.9+：邮箱小窗的动态文字（输入框/开关/状态/摘要）
+            if (kind == SheetKind::MAIL && (c.id == IDC_MAIL_ADDR || c.id == IDC_MAIL_PASS || c.id == IDC_MAIL_HOST
+                                            || c.id == IDC_MAIL_PORT || c.id == IDC_MAIL_TOGGLE
+                                            || c.id == IDC_MAIL_STATUS || c.id == IDC_MAIL_LAST)) {
+                GlassCtrl t = c; t.text = MailFieldText(c.id); DrawGlassCtrl(g, t);
+                continue;
+            }
+            if (kind == SheetKind::MENU && c.id == IDM_MAIL) { GlassCtrl t = c; t.text = L"大橘邮箱（新邮件提醒）"; DrawGlassCtrl(g, t); continue; }
             // build29.8：菜单里“文字动态”的几格必须就地 continue。
             // 原来这里写成独立 if + 另一条 if/else 链，第一遍画上文字后，第二遍又用空文字重画，
             // 结果「停止走动 / 好感度 / 专注档位 / 番茄钟」全部显示成空白按钮。
@@ -8856,6 +9206,7 @@ static int HitGlass(HWND hwnd, POINT pt) {
     else if (kind == SheetKind::SKIN) list = &SkinControls();
     else if (kind == SheetKind::VOL) list = &VolControls();
     else if (kind == SheetKind::VOICE) list = &VoiceControls();
+    else if (kind == SheetKind::MAIL) list = &MailControls();
     else if (kind == SheetKind::BROWSER) {
         RECT wr2; GetClientRect(hwnd, &wr2);
         int W = wr2.right - wr2.left;
@@ -9147,12 +9498,18 @@ static void CreateVoiceSheet() {
     if (g_ttsWnd) { SetForegroundWindow(g_ttsWnd); return; }
     g_ttsWnd = CreateGlassSheet(L"大橘语音", 460, 460, SheetKind::VOICE);
 }
+// build29.9+：菜单「大橘邮箱」→ 填账号/授权码、手动检查、看最近一封
+static void CreateMailSheet() {
+    if (g_mailWnd) { SetForegroundWindow(g_mailWnd); return; }
+    MailLoad();
+    g_mailWnd = CreateGlassSheet(L"大橘邮箱", 460, 400, SheetKind::MAIL);
+}
 
 static void CreateMenuSheet(POINT pt) {
     if (g_menuWnd) { SetForegroundWindow(g_menuWnd); return; }
     // build26：高度 420→460。新增「导入数据」一行（368..398），退出下移到 404..438，下方留 22px 边距。
     // build25.5：右列再补「大橘浏览器」一格（368..398），导入/退出整体下移 36px，高度 460→496
-    int W = 460, H = 568;   // build29.9+：新增「人声播报」一行，532 → 568
+    int W = 460, H = 604;   // build29.9+：新增「人声播报」「大橘邮箱」两行，532 → 604
     RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
     int cx = wa.left + (wa.right - wa.left - W) / 2;   // 固定显示在屏幕中央，不可移动
     int cy = wa.top + (wa.bottom - wa.top - H) / 2;
@@ -12476,6 +12833,38 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 if (id == IDC_VOICE_PREVIEW) { SpeakSay(L"提醒你，闹钟还有十分钟就到点了", true); return 0; }
                 if (id == IDC_VOICE_CLOSE) { DestroyWindow(hwnd); return 0; }
                 return 0;
+            } else if (kind == SheetKind::MAIL) {
+                // build29.9+：邮箱小窗。四个输入格点一下就聚焦，直接敲键盘
+                if (id == IDC_MAIL_ADDR || id == IDC_MAIL_PASS || id == IDC_MAIL_HOST || id == IDC_MAIL_PORT) {
+                    g_editTarget = id; g_focusEdit = hwnd; g_editLen = 0; SetFocus(hwnd);
+                    if (id == IDC_MAIL_PORT) g_mailPortTxt = std::to_wstring(g_mailPort);
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                }
+                if (id == IDC_MAIL_TOGGLE) {
+                    g_mailOn = !g_mailOn;
+                    TtsRegSet(L"MailOn", g_mailOn ? L"1" : L"0");
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                }
+                if (id == IDC_MAIL_SAVE) {
+                    g_editTarget = 0;
+                    MailSave();
+                    g_mailStatus = L"已保存（授权码已用 DPAPI 加密）";
+                    ShowBubble(L"记住啦，以后自动帮你看着信箱", 130);
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                }
+                if (id == IDC_MAIL_CHECK) {
+                    g_editTarget = 0;
+                    MailSave();                        // 检查前先把面板上的值落盘，避免"填了没点保存就不生效"
+                    g_mailStatus = L"正在连服务器…";
+                    RenderGlassSheet(hwnd);
+                    MailCheck(true);
+                    return 0;
+                }
+                if (id == IDC_MAIL_CLOSE) { DestroyWindow(hwnd); return 0; }
+                return 0;
             } else if (kind == SheetKind::CLIPBOARD) {
                 // build22：每根小条就是一个按钮，点它立刻把该条写回系统剪贴板
                 // build25：单击=复制，双击=复制并粘贴回上一个窗口
@@ -12591,6 +12980,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                         // build29.5：音量入口 → 弹出独立小窗，窗内 4 档任选
                         case IDM_VOLUME: CreateVolSheet(); break;
                         case IDM_VOICE:  CreateVoiceSheet(); break;
+                        case IDM_MAIL:   CreateMailSheet(); break;    // build29.9+：大橘邮箱
                         case IDM_VOL0: case IDM_VOL1: case IDM_VOL2: case IDM_VOL3: {   // 兼容旧 ID
                             int lv = (id == IDM_VOL0) ? 0 : (id == IDM_VOL1 ? 1 : (id == IDM_VOL2 ? 2 : 3));
                             ApplyVolLevel(lv, true);
@@ -12733,6 +13123,23 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 else if (ch >= 32) g_noteText += ch;
                 RenderGlassSheet(hwnd); return 0;
             }
+            if (k == SheetKind::MAIL && (g_editTarget == IDC_MAIL_ADDR || g_editTarget == IDC_MAIL_PASS
+                                         || g_editTarget == IDC_MAIL_HOST || g_editTarget == IDC_MAIL_PORT)) {
+                // build29.9+：邮箱四个输入格的键盘输入
+                wchar_t ch = (wchar_t)wp;
+                if (g_editTarget == IDC_MAIL_PORT) {
+                    if (ch == 8) { if (!g_mailPortTxt.empty()) g_mailPortTxt.pop_back(); }
+                    else if (ch >= L'0' && ch <= L'9') { if (g_mailPortTxt.size() < 5) g_mailPortTxt += ch; }
+                    int p = 0; for (wchar_t c : g_mailPortTxt) p = p * 10 + (c - L'0');
+                    if (p > 0 && p < 65536) g_mailPort = p;
+                } else {
+                    std::wstring* dst = (g_editTarget == IDC_MAIL_ADDR) ? &g_mailAddr
+                                      : (g_editTarget == IDC_MAIL_PASS) ? &g_mailPass : &g_mailHost;
+                    if (ch == 8) { if (!dst->empty()) dst->pop_back(); }
+                    else if (ch >= 32 && dst->size() < 96) *dst += ch;
+                }
+                RenderGlassSheet(hwnd); return 0;
+            }
             if (g_editTarget == IDC_CAL_NOTE) {              // 日历备注输入
                 wchar_t ch = (wchar_t)wp;
                 if (ch == 8) { if (!g_calNoteEdit.empty()) g_calNoteEdit.pop_back(); }
@@ -12862,6 +13269,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (g_skinWnd == hwnd)  g_skinWnd = NULL;   // build29.4
             if (g_volWnd == hwnd)   g_volWnd = NULL;    // build29.5
             if (g_ttsWnd == hwnd)   g_ttsWnd = NULL;    // build29.9+：语音小窗
+            if (g_mailWnd == hwnd)  { g_mailWnd = NULL; g_editTarget = 0; }   // build29.9+：邮箱小窗
             if (g_aiWnd == hwnd)    { g_aiWnd = NULL; KillTimer(hwnd, 30); }
             if (g_focusWnd == hwnd) g_focusWnd = NULL;
             if (g_browserWnd == hwnd) g_browserWnd = NULL;   // build25.5
@@ -13269,6 +13677,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (wp == TIMER_FOCUS) { CheckFocusMode(hwnd); return 0; }
+            MailTick();   // build29.9+：邮箱按 5 分钟节流自动看一眼（未配置时直接返回）
             // 全屏 / 演示结束：把攒下的提醒补发（锁屏由解锁消息负责，这里只兜全屏）
             if (!g_heldReminders.empty() && !g_sessionLocked && !IsFullscreenForeground()) FlushHeldReminders();
             if (g_focusActive) { CheckAlarm(hwnd); CheckTodo(); return 0; }   // 收缩态：只跑提醒，不跑动画
@@ -14071,6 +14480,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     g_ttsRate  = RegGetStrInt(L"TtsRate", 0);
     if (g_ttsPitch < -10) g_ttsPitch = -10; if (g_ttsPitch > 10) g_ttsPitch = 10;
     if (g_ttsRate  < -10) g_ttsRate  = -10; if (g_ttsRate  > 10) g_ttsRate  = 10;
+    MailLoad();                                                // build29.9+：读邮箱账号（授权码走 DPAPI 解密）
     g_bubbleScale = GetBubbleScaleReg();                       // build19：读取气泡停留倍率（默认标准）
     // build29.5：音量改成 4 档（0 静音 / 1 小 / 2 中 / 3 大），喵叫 + 呼噜 + 播报统一走这一档
     // 注意：这里还在素材加载之前，只读档位，缩放副本等音效加载完再建（见 LoadPurr 之后那段）

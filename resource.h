@@ -309,5 +309,18 @@
 #define IDC_BR_SEARCH      1144  // 右侧搜索框回车（只用默认搜索引擎）
 #define IDC_BR_MORE        1145  // 最右侧「…」：弹出功能面板
 #define IDC_BR_SEARCHFOCUSURL 1146  // 网址框空白处点击：聚焦网址框
-#define IDC_BR_STAR        1147  // 网址框左侧星标：一键加入收藏夹
+#define IDC_BR_STAR        1147  // 网址框左侧星标：一键加入收藏夹// 大橘邮箱（build29.9+）：IMAP 收信提醒
+#define IDM_MAIL          241   // 大橘菜单 → 大橘邮箱
+#define IDC_MAIL_ADDR     3240
+#define IDC_MAIL_PASS     3241
+#define IDC_MAIL_HOST     3242
+#define IDC_MAIL_PORT     3243
+#define IDC_MAIL_TOGGLE   3244
+#define IDC_MAIL_CHECK    3245
+#define IDC_MAIL_SAVE     3246
+#define IDC_MAIL_STATUS   3247
+#define IDC_MAIL_LAST     3248
+#define IDC_MAIL_CLOSE    3249
 #endif
+
+
