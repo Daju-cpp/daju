@@ -1,7 +1,7 @@
 // ============================================================
-//  大橘 桌面宠物 v9.0 · build29.8 (C++ / Win32 + GDI+)
+//  大橘 桌面宠物 v9.0 · build29.9 (C++ / Win32 + GDI+)
 //  【版本口径】对外显示统一为 "v9.0 · build29.8"：面板左下角、崩溃日志里的
-//  version=v9.0-build29.3 三处一致。下面代码注释里的 build17 / build22 / build24
+//  version=v9.0-build29.9 三处一致。下面代码注释里的 build17 / build22 / build24
 //  是"这条改动首次出现在哪一版"的溯源标记，build23h…build23r 是 build23「整治修复版」
 //  批次内的补丁序号 —— 两者都按原样保留，不随对外版本号改写，否则会丢掉改动来源。
 //  - 透明、置顶、无边框窗口；任务栏不显示图标（桌宠本体）
@@ -513,7 +513,7 @@ static int  g_pomoTodayMin = 0;          // 今日累计专注分钟
 static int  g_pomoTodayDate = 0;         // 累计归属日期 yyyymmdd（跨天自动清零）
 static HWND g_pomoWnd = NULL;
 static HWND g_overviewWnd = NULL;        // build26：今日总览面板
-static const wchar_t* kAppVerStr = L"v9.0 · build29.8";   // build29.3 对外版：夜蓝猫切皮肤闪退修复（越界 bases[] + GDI+ 懒解码资源释放）+ 静音升级为 4 档音量（菜单点开独立小窗选档）；内部注释的 build29.3/29.4/29.5 是功能阶段标记
+static const wchar_t* kAppVerStr = L"v9.0 · build29.9";   // build29.3 对外版：夜蓝猫切皮肤闪退修复（越界 bases[] + GDI+ 懒解码资源释放）+ 静音升级为 4 档音量（菜单点开独立小窗选档）；内部注释的 build29.3/29.4/29.5 是功能阶段标记
 static ULONGLONG g_pomoLastSec = (ULONGLONG)-1;   // 面板倒计时按秒重绘的节流标记
 static void SavePomoCfg();
 static void LoadPomoCfg();
@@ -13369,7 +13369,7 @@ static DWORD WINAPI CrashWriterThread(LPVOID) {
     wchar_t line[1024];
 
     line[0] = 0; wcat(line, L"Daju Desktop Pet crash log"); WLineFile(name, line);
-    line[0] = 0; wcat(line, L"version=v9.0-build29.3"); WLineFile(name, line);
+    line[0] = 0; wcat(line, L"version=v9.0-build29.9"); WLineFile(name, line);
 
     line[0] = 0;
     wcat(line, L"time="); wdec(line, st.wYear); wch(line, L'-');
