@@ -7227,8 +7227,9 @@ static bool TtsEnsure() {
         DISPID id = TtsDispId(g_ttsVoice, L"GetVoices");
         VARIANT out; VariantInit(&out);
         DISPPARAMS dp = { args, NULL, 2, 0 };
-        if (id && g_ttsVoice->Invoke(id, kTtsNullIID, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &dp, &out, NULL, NULL) == S_OK
-            && out.vt == VT_DISPATCH && out.pdispVal) { toks = out.pdispVal; toks->AddRef(); }
+        HRESULT hr = id ? g_ttsVoice->Invoke(id, kTtsNullIID, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &dp, &out, NULL, NULL) : E_FAIL;
+        { wchar_t b[64]; swprintf(b, 64, L"tts_getvoices id=%ld hr=%08lx vt=%d", (long)id, (unsigned long)hr, (int)out.vt); BootMark(b); }
+        if (id && hr == S_OK && out.vt == VT_DISPATCH && out.pdispVal) { toks = out.pdispVal; toks->AddRef(); }
         VariantClear(&out);
     }
     VariantClear(&a1); VariantClear(&a2);
@@ -7238,7 +7239,9 @@ static bool TtsEnsure() {
             DISPID id = TtsDispId(toks, L"Count");
             VARIANT out; VariantInit(&out);
             DISPPARAMS dp = { NULL, NULL, 0, 0 };
-            if (id && toks->Invoke(id, kTtsNullIID, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYGET, &dp, &out, NULL, NULL) == S_OK) {
+            HRESULT hr = id ? toks->Invoke(id, kTtsNullIID, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYGET, &dp, &out, NULL, NULL) : E_FAIL;
+            { wchar_t b[72]; swprintf(b, 72, L"tts_count id=%ld hr=%08lx vt=%d v=%ld", (long)id, (unsigned long)hr, (int)out.vt, (long)(out.vt==VT_I4?out.lVal:-1)); BootMark(b); }
+            if (id && hr == S_OK) {
                 if (out.vt == VT_I4) n = out.lVal; else if (out.vt == VT_I2) n = out.iVal;
             }
             VariantClear(&out);
