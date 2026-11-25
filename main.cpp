@@ -7219,13 +7219,25 @@ static void TtsScanTokens(HKEY root, const wchar_t* path) {
         HKEY t = NULL;
         if (RegOpenKeyExW(h, sub, 0, KEY_READ, &t) != ERROR_SUCCESS) continue;
         wchar_t name[256] = {0}, clsid[128] = {0};
-        DWORD sz = sizeof(name), ty = 0;
-        if (RegQueryValueExW(t, L"Name", NULL, &ty, (BYTE*)name, &sz) != ERROR_SUCCESS) name[0] = 0;
-        sz = sizeof(clsid); ty = 0;
+        DWORD sz = sizeof(clsid), ty = 0;
         if (RegQueryValueExW(t, L"CLSID", NULL, &ty, (BYTE*)clsid, &sz) != ERROR_SUCCESS) clsid[0] = 0;
         RegCloseKey(t);
+        // 显示名在 <token>\Attributes\Name，语言码 Language（804=中文，409=英文）
+        HKEY a = NULL;
+        std::wstring at = std::wstring(sub) + L"\\Attributes";
+        wchar_t lang[32] = {0};
+        if (RegOpenKeyExW(h, at.c_str(), 0, KEY_READ, &a) == ERROR_SUCCESS) {
+            DWORD sz2 = sizeof(name), ty2 = 0;
+            if (RegQueryValueExW(a, L"Name", NULL, &ty2, (BYTE*)name, &sz2) != ERROR_SUCCESS) name[0] = 0;
+            sz2 = sizeof(lang); ty2 = 0;
+            RegQueryValueExW(a, L"Language", NULL, &ty2, (BYTE*)lang, &sz2);
+            RegCloseKey(a);
+        }
         if (!name[0] || !clsid[0]) continue;
-        g_ttsVoiceNames.push_back(name);
+        std::wstring disp = name;
+        if (wcscmp(lang, L"804") == 0 || wcsstr(lang, L"804")) disp += L"（中文）";
+        else if (wcscmp(lang, L"409") == 0 || wcsstr(lang, L"409")) disp += L"（英文）";
+        g_ttsVoiceNames.push_back(disp);
         g_ttsVoiceClsids.push_back(clsid);
     }
     RegCloseKey(h);
