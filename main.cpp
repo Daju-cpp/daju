@@ -7142,6 +7142,8 @@ static bool g_ttsOn       = true;    // 人声播报总开关（注册表 TtsOn�
 static int  g_ttsPitch    = 4;       // 音调 -10..10，默认偏高一点（听感更萌）
 static int  g_ttsRate     = 0;       // 语速 -10..10
 static IDispatch* g_ttsVoice = NULL;
+static std::vector<std::wstring> g_ttsVoiceClsids;
+static IDispatch* TtsTokenFor(int idx);   // 前向声明（TtsEnsure 里要用）
 // MinGW 的 kTtsNullIID 只有声明没有实体，自带一个全零 IID 顶上
 static const IID kTtsNullIID = {0,0,0,{0,0,0,0,0,0,0,0}};
 static bool g_ttsTried = false;      // 只尝试初始化一次，失败就不再反复试
@@ -7205,6 +7207,29 @@ static std::wstring TtsTokenDesc(IDispatch* tok) {
     return desc;
 }
 
+// 读注册表里的语音 Token：每支下面有 Name（显示名）和 CLSID（Token 类）
+static void TtsScanTokens(HKEY root, const wchar_t* path) {
+    HKEY h = NULL;
+    if (RegOpenKeyExW(root, path, 0, KEY_READ, &h) != ERROR_SUCCESS) return;
+    for (DWORD i = 0; i < 16 && (int)g_ttsVoiceNames.size() < 8; i++) {
+        wchar_t sub[256] = {0};
+        DWORD nlen = 256;
+        if (RegEnumKeyExW(h, i, sub, &nlen, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
+        HKEY t = NULL;
+        if (RegOpenKeyExW(h, sub, 0, KEY_READ, &t) != ERROR_SUCCESS) continue;
+        wchar_t name[256] = {0}, clsid[128] = {0};
+        DWORD sz = sizeof(name), ty = 0;
+        if (RegQueryValueExW(t, L"Name", NULL, &ty, (BYTE*)name, &sz) != ERROR_SUCCESS) name[0] = 0;
+        sz = sizeof(clsid); ty = 0;
+        if (RegQueryValueExW(t, L"CLSID", NULL, &ty, (BYTE*)clsid, &sz) != ERROR_SUCCESS) clsid[0] = 0;
+        RegCloseKey(t);
+        if (!name[0] || !clsid[0]) continue;
+        g_ttsVoiceNames.push_back(name);
+        g_ttsVoiceClsids.push_back(clsid);
+    }
+    RegCloseKey(h);
+}
+
 // 初始化：拿 SpVoice 对象 + 枚举本机音色。返回 false 表示本机没有可用语音引擎。
 static bool TtsEnsure() {
     if (g_ttsVoice) return true;
@@ -7216,71 +7241,48 @@ static bool TtsEnsure() {
     g_ttsVoice = sp;
     TtsPutNum(g_ttsVoice, L"Volume", (long)VolPercent(g_volLevel));
     TtsPutNum(g_ttsVoice, L"Rate", g_ttsRate);
-    // GetVoices("", "") → ISpeechObjectTokens
-    g_ttsVoiceNames.clear(); g_ttsVoiceTokens.clear();
-    VARIANT a1, a2; VariantInit(&a1); VariantInit(&a2);
-    a1.vt = VT_BSTR; a1.bstrVal = SysAllocString(L"");
-    a2.vt = VT_BSTR; a2.bstrVal = SysAllocString(L"");
-    VARIANT args[2] = { a2, a1 };                        // IDispatch 参数按从右到左排列
-    IDispatch* toks = NULL;
-    {
-        DISPID id = TtsDispId(g_ttsVoice, L"GetVoices");
-        VARIANT out; VariantInit(&out);
-        DISPPARAMS dp = { args, NULL, 2, 0 };
-        HRESULT hr = id ? g_ttsVoice->Invoke(id, kTtsNullIID, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &dp, &out, NULL, NULL) : E_FAIL;
-        { wchar_t b[64]; swprintf(b, 64, L"tts_getvoices id=%ld hr=%08lx vt=%d", (long)id, (unsigned long)hr, (int)out.vt); BootMark(b); }
-        if (id && hr == S_OK && out.vt == VT_DISPATCH && out.pdispVal) { toks = out.pdispVal; toks->AddRef(); }
-        VariantClear(&out);
-    }
-    VariantClear(&a1); VariantClear(&a2);
-    if (toks) {
-        long n = 0;
-        {
-            DISPID id = TtsDispId(toks, L"Count");
-            VARIANT out; VariantInit(&out);
-            DISPPARAMS dp = { NULL, NULL, 0, 0 };
-            HRESULT hr = id ? toks->Invoke(id, kTtsNullIID, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYGET, &dp, &out, NULL, NULL) : E_FAIL;
-            { wchar_t b[72]; swprintf(b, 72, L"tts_count id=%ld hr=%08lx vt=%d v=%ld", (long)id, (unsigned long)hr, (int)out.vt, (long)(out.vt==VT_I4?out.lVal:-1)); BootMark(b); }
-            if (id && hr == S_OK) {
-                if (out.vt == VT_I4) n = out.lVal; else if (out.vt == VT_I2) n = out.iVal;
-            }
-            VariantClear(&out);
-        }
-        for (long i = 0; i < n && i < 8; i++) {
-            IDispatch* tok = NULL;
-            DISPID id = TtsDispId(toks, L"Item");
-            VARIANT ia; VariantInit(&ia); ia.vt = VT_I4; ia.lVal = i;
-            VARIANT out; VariantInit(&out);
-            DISPPARAMS dp = { &ia, NULL, 1, 0 };
-            if (id && toks->Invoke(id, kTtsNullIID, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &dp, &out, NULL, NULL) == S_OK
-                && out.vt == VT_DISPATCH && out.pdispVal) { tok = out.pdispVal; tok->AddRef(); }
-            VariantClear(&out); VariantClear(&ia);
-            if (!tok) continue;
-            std::wstring desc = TtsTokenDesc(tok);
-            if (desc.empty()) { wchar_t b[32]; swprintf(b, 32, L"系统语音 %d", (int)(i + 1)); desc = b; }
-            g_ttsVoiceNames.push_back(desc);
-            g_ttsVoiceTokens.push_back(tok);
-        }
-        toks->Release();
-    }
-    if (g_ttsVoiceNames.empty()) { BootMark(L"tts_noenum"); g_ttsVoiceTokens.push_back(NULL); g_ttsVoiceNames.push_back(L"系统默认语音"); }
-    // 恢复上次选中的音色（按名字找；找不到就回到第 1 个）
+    // 枚举音色：直接读注册表里的语音 Token。
+    // 曾试过 IDispatch 调 GetVoices/Count/Item，在 MinGW 下枚举结果为空，改用注册表最稳。
+    g_ttsVoiceNames.clear(); g_ttsVoiceTokens.clear(); g_ttsVoiceClsids.clear();
+    TtsScanTokens(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens");
+    TtsScanTokens(HKEY_CURRENT_USER,  L"Software\\Microsoft\\Speech\\Voices\\Tokens");
+    if (g_ttsVoiceNames.empty()) { BootMark(L"tts_noenum"); g_ttsVoiceNames.push_back(L"系统默认语音"); g_ttsVoiceClsids.push_back(L""); }
+    g_ttsVoiceTokens.resize(g_ttsVoiceNames.size(), NULL);
+    // 恢复上次选中的音色（按名字找；找不到就回到第 1 个 = 系统默认）
     std::wstring want = TtsRegStr(L"TtsVoice", L"");
     int idx = 0;
     for (size_t i = 0; i < g_ttsVoiceNames.size(); i++) if (want == g_ttsVoiceNames[i]) { idx = (int)i; break; }
     g_ttsVoiceIdx = idx;
-    if (g_ttsVoiceIdx > 0 && g_ttsVoiceIdx < (int)g_ttsVoiceTokens.size() && g_ttsVoiceTokens[g_ttsVoiceIdx])
-        TtsPutObj(g_ttsVoice, L"Voice", g_ttsVoiceTokens[g_ttsVoiceIdx]);
+    IDispatch* tk = TtsTokenFor(g_ttsVoiceIdx);
+    if (tk) TtsPutObj(g_ttsVoice, L"Voice", tk);
     wchar_t b[96]; swprintf(b, 96, L"tts_ready voices=%d", (int)g_ttsVoiceNames.size());
     BootMark(b);
     return true;
 }
 
+// 按 CLSID 造一个 ISpeechObjectToken（拿它才能 SetVoice）
+static IDispatch* TtsTokenByClsid(const std::wstring& s) {
+    if (s.empty()) return NULL;
+    CLSID c; if (FAILED(CLSIDFromString((LPOLESTR)s.c_str(), &c))) return NULL;
+    IDispatch* tk = NULL;
+    if (FAILED(CoCreateInstance(c, NULL, CLSCTX_ALL, IID_IDispatch, (void**)&tk))) return NULL;
+    return tk;
+}
+// 取第 idx 个音色的 Token（懒创建并缓存）
+static IDispatch* TtsTokenFor(int idx) {
+    if (idx <= 0 || idx >= (int)g_ttsVoiceClsids.size()) return NULL;
+    if (idx < (int)g_ttsVoiceTokens.size() && g_ttsVoiceTokens[idx]) return g_ttsVoiceTokens[idx];
+    if ((int)g_ttsVoiceTokens.size() <= idx) g_ttsVoiceTokens.resize(idx + 1, NULL);
+    g_ttsVoiceTokens[idx] = TtsTokenByClsid(g_ttsVoiceClsids[idx]);
+    return g_ttsVoiceTokens[idx];
+}
+
 // 应用当前音色 / 音调 / 语速到引擎（面板改动后立刻生效，并试听一句）
 static void TtsApplyVoice() {
     if (!TtsEnsure()) return;
-    if (g_ttsVoiceIdx > 0 && g_ttsVoiceIdx < (int)g_ttsVoiceTokens.size() && g_ttsVoiceTokens[g_ttsVoiceIdx])
-        TtsPutObj(g_ttsVoice, L"Voice", g_ttsVoiceTokens[g_ttsVoiceIdx]);
+    IDispatch* tk = TtsTokenFor(g_ttsVoiceIdx);
+    if (tk) TtsPutObj(g_ttsVoice, L"Voice", tk);
+    else    TtsPutObj(g_ttsVoice, L"Voice", NULL);   // 第 1 项 = 系统默认，不指定
     TtsPutNum(g_ttsVoice, L"Rate", g_ttsRate);
     TtsPutNum(g_ttsVoice, L"Volume", (long)VolPercent(g_volLevel));
     TtsRegSet(L"TtsVoice", g_ttsVoiceNames.empty() ? L"" : g_ttsVoiceNames[g_ttsVoiceIdx < (int)g_ttsVoiceNames.size() ? g_ttsVoiceIdx : 0].c_str());
