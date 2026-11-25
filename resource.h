@@ -261,6 +261,22 @@
 #define IDC_VOL_ROW2      3212  // 中等
 #define IDC_VOL_ROW3      3213  // 大声
 #define IDC_VOL_CLOSE     3214  // 关闭音量小窗
+// build29.9+：人声播报（SAPI）小窗
+#define IDM_VOICE         240   // 大橘菜单 → 人声播报（开关 + 音色设置入口）
+#define IDC_VOICE_TOGGLE  3220  // 人声播报 开 / 关
+#define IDC_VOICE_ROW0    3221  // 系统音色第 1 个（点击即选，自动试听）
+#define IDC_VOICE_ROW1    3222
+#define IDC_VOICE_ROW2    3223
+#define IDC_VOICE_ROW3    3224
+#define IDC_VOICE_ROW4    3225
+#define IDC_VOICE_PITCH_LO 3226 // 音调：低 / 中 / 高
+#define IDC_VOICE_PITCH_MID 3227
+#define IDC_VOICE_PITCH_HI 3228
+#define IDC_VOICE_RATE_LO 3229  // 语速：慢 / 中 / 快
+#define IDC_VOICE_RATE_MID 3230
+#define IDC_VOICE_RATE_HI 3231
+#define IDC_VOICE_PREVIEW 3232  // 试听当前音色
+#define IDC_VOICE_CLOSE   3233  // 关闭语音小窗
 #define IDM_VOL0          236   // （保留，供内部映射用）
 #define IDM_VOL1          237
 #define IDM_VOL2          238

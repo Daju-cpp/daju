@@ -252,7 +252,7 @@ static int  BrFavH();                      // 书签栏高度（0 = 不显示）
 static RECT BrFavPillRect(int idx);        // 书签栏第 idx 个站点矩形；定义在后面
 static HWND g_resWnd   = NULL;
 static int g_hoverId = 0;        // 当前鼠标悬停的控件
-enum class SheetKind { NONE, HOME, ALARM, CALENDAR, NOTEBOOK, MENU, RESOURCE, WEATHER, TODO, ANNIVERSARY, CLIPBOARD, STICKYHIST, AI, AIMODE, FOCUS, TOMATO, POCKET, OVERVIEW, BROWSER, SKIN, VOL };
+enum class SheetKind { NONE, HOME, ALARM, CALENDAR, NOTEBOOK, MENU, RESOURCE, WEATHER, TODO, ANNIVERSARY, CLIPBOARD, STICKYHIST, AI, AIMODE, FOCUS, TOMATO, POCKET, OVERVIEW, BROWSER, SKIN, VOL, VOICE };
 static HFONT g_uiFont = NULL;
 
 static std::map<HWND, Bitmap*>* g_panelBgMap = NULL;   // build19-fix：每个面板存自己的毛玻璃静态背景
@@ -779,6 +779,7 @@ static std::wstring g_skinName;      // 当前皮肤目录名（空 = 内建）
 static std::vector<std::wstring> g_skinsList;   // 皮肤面板打开时刷新的已装皮肤列表
 static HWND g_skinWnd = NULL;                   // 皮肤面板窗口
 static HWND g_volWnd = NULL;                    // build29.5：音量小窗（选档位）
+static HWND g_ttsWnd = NULL;                    // build29.9+：人声播报小窗（音色/音调/语速）
 static std::wstring SkinRoot();   // 定义在 g_dataDir 之后（约 2075 行）
 static std::wstring SkinGetSaved() {
     HKEY k; std::wstring s;
@@ -1289,6 +1290,12 @@ static const wchar_t* VolLevelName(int lv) {
 //  资源看护：CPU / GPU / 内存 / C盘 / NPU 采样
 // ============================================================
 static void Redraw(HWND hwnd);             // 前向声明（定义在 DrawBubble 之后）
+static bool SpeakSay(const std::wstring& text, bool force = false);   // build29.9+：人声播报（模块在注册表区之后）
+static bool TtsEnsure();                                             // 同上：首次调用时枚举本机音色
+// 语音小窗要在模块定义之前就用到这几个全局，因此提前声明（定义在注册表区之后）
+static int  g_ttsVoiceIdx = 0;
+static std::vector<std::wstring> g_ttsVoiceNames;
+static std::vector<IDispatch*>   g_ttsVoiceTokens;
 static void RenderGlassSheet(HWND hwnd);   // 前向声明（定义在 HomeControls 之后）
 static void CreateHomeSheet();             // build21：投喂动画结束后自动把大面板放回来
 static void RenderGlassSheet(HWND hwnd);   // 前向声明（定义在面板绘制区）
@@ -3217,6 +3224,7 @@ static void CheckTomato() {
         ShowBubbleImportant(doneBound ? L"番茄钟结束，绑定待办已打勾" : L"番茄钟结束，休息一下吧！", 250, L"番茄钟");
         // build25：番茄结束用「舒缓两声」的喵叫节奏，与闹钟三连、久坐两声快节奏区分
         PlayMeowPattern(MEOW_POMO);
+        SpeakSay(doneBound ? L"番茄钟结束，绑定的待办已经打勾了" : L"番茄钟结束啦，起来活动一下吧");
         if (g_hwnd) { g_mode = Mode::HAPPY; g_happyT = 40; Redraw(g_hwnd); }
         SaveTomatoState();
         if (g_pomoWnd && IsWindow(g_pomoWnd)) RenderGlassSheet(g_pomoWnd);
@@ -3846,6 +3854,12 @@ static void RemindCompute() {
     else if (diffMin < 1440) swprintf(lb, 48, L"剩 %lld 小时 %lld 分", (long long)(diffMin / 60), (long long)(diffMin % 60));
     else swprintf(lb, 48, L"剩 %lld 天 %lld 小时", (long long)(diffMin / 1440), (long long)((diffMin % 1440) / 60));
     g_remindKind = kind; g_remindHead = head; g_remindBody = body; g_remindLeft = lb;
+    // build29.9+：内容换了一条就念一遍（同一内容每 30 秒重算不重复念；启动首次不念，避免一开就说话）
+    static std::wstring s_spoken;
+    static bool s_spokenInit = false;
+    std::wstring sig = head + L"|" + body;
+    if (!s_spokenInit) { s_spokenInit = true; s_spoken = sig; }
+    else if (sig != s_spoken) { s_spoken = sig; SpeakSay(head + L"，" + body); }
 }
 static void PaintRemind(HWND hwnd) {
     RECT rc; GetClientRect(hwnd, &rc); int w = rc.right, h = rc.bottom;
@@ -5444,6 +5458,26 @@ static void Redraw(HWND hwnd) {    TracePhase(PH_REDRAW);
             ULONGLONG el = animNow - s_modeTick;
             if (el < 220) fadeA = (int)(40 + (215 * el) / 220);
         }
+        // ---- build29.9+：朝向跟随鼠标（待机时按鼠标在左/右侧翻面 + 轻微倾身）----
+        int leanX = 0, leanY = 0;
+        static bool s_faceLeft = false;
+        static ULONGLONG s_faceFlipTick = 0;
+        {
+            POINT cp; RECT wr;
+            if (GetCursorPos(&cp) && GetWindowRect(hwnd, &wr)) {
+                int cx = (wr.left + wr.right) / 2, cy = (wr.top + wr.bottom) / 2;
+                int dx = cp.x - cx, dy = cp.y - cy;
+                int cap = size / 60 > 0 ? size / 60 : 1;              // 180px 时约 ±3px
+                leanX = dx / 260; if (leanX > cap) leanX = cap; if (leanX < -cap) leanX = -cap;
+                leanY = dy / 400; if (leanY > 2) leanY = 2; if (leanY < -2) leanY = -2;
+                // 回滞 + 400ms 冷却：只在鼠标离中线超过一个身位时翻面，避免临界点抖动
+                if (g_mode == Mode::IDLE && !g_dragging && animNow - s_faceFlipTick > 400) {
+                    if (dx < -size)      { s_faceLeft = true;  s_faceFlipTick = animNow; }
+                    else if (dx > size)  { s_faceLeft = false; s_faceFlipTick = animNow; }
+                }
+            }
+        }
+        if (g_mode == Mode::IDLE && !g_dragging) mirror = s_faceLeft;
         if (g_mode == Mode::WALK) {
             bob   = (int)(1.8 * sin(tsec * 8.2));      // 步伐起伏，随走路节拍
             rockX = (int)(1.2 * sin(tsec * 4.1));      // 半个节拍的身体轻摇
@@ -5460,22 +5494,22 @@ static void Redraw(HWND hwnd) {    TracePhase(PH_REDRAW);
             bob = (int)(2.5 * sin(g_feedT * 0.9));                      // 轻微咀嚼浮动，不再大幅跳
             effH = (float)size * (1.0f + 0.025f * (REAL)sin(g_feedT * 0.7));   // 轻微身体起伏
             if (mirror) { g.TranslateTransform((float)size, 0.0f); g.ScaleTransform(-1.0f, 1.0f); }
-            RectF dest(0.0f, (float)bob + (size - effH) / 2.0f, (float)size, effH);
+            RectF dest((float)(leanX + 0.0), (float)(bob + leanY) + (size - effH) / 2.0f, (float)size, effH);
             g.DrawImage(src, dest, 0, 0, (float)src->GetWidth(), (float)src->GetHeight(), UnitPixel);
         } else if (SquashAmount() > 0.02) {                             // 3.3：落地压扁回弹（横向撑开、纵向压扁，底边对齐地面）
             double sq = SquashAmount();
             double w = (double)size * (1.0 + 0.42 * sq);
             double h = (double)size * (1.0 - 0.62 * sq);
-            RectF dest((float)((size - w) / 2.0), (float)(size - h), (float)w, (float)h);
+            RectF dest((float)((size - w) / 2.0) + leanX, (float)(size - h) + leanY, (float)w, (float)h);
             g.DrawImage(src, dest, 0, 0, (float)src->GetWidth(), (float)src->GetHeight(), UnitPixel);
         } else if (realScale) {                                        // build29.9：眨眼压扁，底边贴地
             if (mirror) { g.TranslateTransform((float)size, 0.0f); g.ScaleTransform(-1.0f, 1.0f); }
-            RectF dest(0.0f, (float)(size - effH + bob), (float)size, effH);
+            RectF dest((float)leanX, (float)(size - effH + bob + leanY), (float)size, effH);
             g.DrawImage(src, dest, 0, 0, (float)src->GetWidth(), (float)src->GetHeight(), UnitPixel);
             if (mirror) g.ResetTransform();
         } else {
             Bitmap* sc = ScaledFrame(src, size, mirror);                // 镜像与缩放都在缓存里，绘制按 1:1 走
-            Rect dst(jx + rockX, bob, size, size);
+            Rect dst(jx + rockX + leanX, bob + leanY, size, size);
             if (fadeA < 254) {                                         // build29.9：动作切换淡入
                 ImageAttributes ia;
                 ColorMatrix cm = {};            // 修复：RGB 对角线必须置 1，只设 alpha 会把整只猫乘成黑色
@@ -5868,6 +5902,9 @@ static void CheckAlarm(HWND hwnd) {
         swprintf(ab, 128, L"闹钟时间到啦喵！现在是 %02d:%02d 该办正事了", g_alarm.hour, g_alarm.minute);
         ShowBubbleImportant(ab, 260, L"大橘闹钟");
         PlayMeowPattern(MEOW_ALARM); if (g_hwnd){ g_mode=Mode::HAPPY; g_happyT=30; Redraw(g_hwnd); }
+        wchar_t sb[96];
+        swprintf(sb, 96, L"闹钟到点了，现在是 %02d 点 %02d 分，该办正事了", g_alarm.hour, g_alarm.minute);
+        SpeakSay(sb);
     }
 }
 
@@ -6556,6 +6593,37 @@ static std::wstring VolRowText(int idx) {
     return t;
 }
 
+// ---------- build29.9+：人声播报小窗（菜单「人声播报」打开） ----------
+static const std::vector<GlassCtrl>& VoiceControls() {
+    static std::vector<GlassCtrl> v;
+    if (v.empty()) {
+        v.push_back({GC::LABEL, 0, {20,12,440,38}, L"人声播报 · 音色设置", NULL});
+        v.push_back({GC::BUTTON, IDC_VOICE_TOGGLE, {20,44,440,76}, L"", NULL});       // 动态：人声播报：开/关
+        for (int i = 0; i < 5; ++i)
+            v.push_back({GC::BUTTON, IDC_VOICE_ROW0 + i, {20, 84 + 34 * i, 440, 112 + 34 * i}, L"", NULL});
+        v.push_back({GC::LABEL, 0, {20,262,120,290}, L"音调", NULL});
+        v.push_back({GC::RADIO, IDC_VOICE_PITCH_LO,  {130,262,240,290}, L"低", NULL});
+        v.push_back({GC::RADIO, IDC_VOICE_PITCH_MID, {250,262,360,290}, L"中", NULL});
+        v.push_back({GC::RADIO, IDC_VOICE_PITCH_HI,  {370,262,440,290}, L"高", NULL});
+        v.push_back({GC::LABEL, 0, {20,300,120,328}, L"语速", NULL});
+        v.push_back({GC::RADIO, IDC_VOICE_RATE_LO,  {130,300,240,328}, L"慢", NULL});
+        v.push_back({GC::RADIO, IDC_VOICE_RATE_MID, {250,300,360,328}, L"中", NULL});
+        v.push_back({GC::RADIO, IDC_VOICE_RATE_HI,  {370,300,440,328}, L"快", NULL});
+        v.push_back({GC::BUTTON, IDC_VOICE_PREVIEW, {20,342,340,374}, L"试听当前音色", NULL});
+        v.push_back({GC::BUTTON, IDC_VOICE_CLOSE,   {20,386,440,420}, L"关闭", NULL});
+    }
+    return v;
+}
+// 音色行文字：本机系统语音列表，点一行即切换并试听
+static std::wstring VoiceRowText(int idx) {
+    TtsEnsure();                      // 第一次打开面板时才枚举，避免启动时拖慢
+    if (idx < 0 || idx >= (int)g_ttsVoiceNames.size()) return L"（本机只有这些语音）";
+    std::wstring t = g_ttsVoiceNames[idx];
+    if (idx == g_ttsVoiceIdx) t += L"（当前）";
+    if (idx == 0 && g_ttsVoiceNames.size() > 1) t += L"  · 默认";
+    return t;
+}
+
 static const std::vector<GlassCtrl>& MenuControls() {
     static std::vector<GlassCtrl> v;
     if (v.empty()) {
@@ -6591,7 +6659,9 @@ static const std::vector<GlassCtrl>& MenuControls() {
         v.push_back({GC::BUTTON, IDM_VOLUME, {20,404,220,434}, L"", NULL});   // 动态：音量：中等
         v.push_back({GC::BUTTON, IDM_SKIN,   {240,404,440,434}, L"大橘皮肤", NULL});
         v.push_back({GC::BUTTON, IDM_IMPORT, {20,440,440,470}, L"导入数据（换机恢复）", NULL});   // build26
-        v.push_back({GC::BUTTON, IDM_EXIT,   {20,476,440,510}, L"退出", NULL});   // 跨两列底部
+        // build29.9+：新增一行「人声播报」开关 + 音色设置入口；退出整体下移，高度 532 → 568
+        v.push_back({GC::BUTTON, IDM_VOICE,  {20,476,440,506}, L"", NULL});    // 动态：人声播报：开
+        v.push_back({GC::BUTTON, IDM_EXIT,   {20,512,440,546}, L"退出", NULL});   // 跨两列底部
         v.push_back({GC::BUTTON, IDC_MENU_CLOSE, {416,15,442,41}, L"", NULL});   // 右上角圆形关闭钮
     }
     return v;
@@ -7061,6 +7131,195 @@ static void SetRemind(bool on) {
         RegSetValueExW(k, L"RemindOn", 0, REG_SZ, (const BYTE*)v, (DWORD)((wcslen(v)+1)*sizeof(wchar_t)));
         RegCloseKey(k);
     }
+}
+
+// ============================================================
+//  build29.9+：人声播报（本地 SAPI5，零联网）
+//  用户口径：可自定义——音色可换、可试听、音调/语速可调，开关放在大橘菜单里。
+//  诚实口径：音色来自系统已安装的语音（真人声库），不是"猫腔"；猫味仍由内置喵叫素材承担。
+// ============================================================
+static bool g_ttsOn       = true;    // 人声播报总开关（注册表 TtsOn，默认开）
+static int  g_ttsPitch    = 4;       // 音调 -10..10，默认偏高一点（听感更萌）
+static int  g_ttsRate     = 0;       // 语速 -10..10
+static IDispatch* g_ttsVoice = NULL;
+// MinGW 的 kTtsNullIID 只有声明没有实体，自带一个全零 IID 顶上
+static const IID kTtsNullIID = {0,0,0,{0,0,0,0,0,0,0,0}};
+static bool g_ttsTried = false;      // 只尝试初始化一次，失败就不再反复试
+
+static std::wstring TtsRegStr(const wchar_t* name, const wchar_t* def) {
+    HKEY k; std::wstring out = def;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        wchar_t buf[256] = {0}; DWORD sz = sizeof(buf), type = 0;
+        if (RegQueryValueExW(k, name, NULL, &type, (BYTE*)buf, &sz) == ERROR_SUCCESS && buf[0]) out = buf;
+        RegCloseKey(k);
+    }
+    return out;
+}
+static void TtsRegSet(const wchar_t* name, const wchar_t* val) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, NULL, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
+        RegSetValueExW(k, name, 0, REG_SZ, (const BYTE*)val, (DWORD)((wcslen(val) + 1) * sizeof(wchar_t)));
+        RegCloseKey(k);
+    }
+}
+static DISPID TtsDispId(IDispatch* o, const wchar_t* name) {
+    if (!o) return 0;
+    DISPID id = 0;
+    LPOLESTR nm = (LPOLESTR)name;
+    o->GetIDsOfNames(kTtsNullIID, &nm, 1, LOCALE_USER_DEFAULT, &id);
+    return id;
+}
+static bool TtsPutNum(IDispatch* o, const wchar_t* name, long v) {
+    DISPID id = TtsDispId(o, name); if (!id) return false;
+    VARIANT arg; VariantInit(&arg); arg.vt = VT_I4; arg.lVal = v;
+    DISPID pid = DISPID_PROPERTYPUT;
+    DISPPARAMS dp = { &arg, &pid, 1, 1 };
+    HRESULT hr = o->Invoke(id, kTtsNullIID, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYPUT, &dp, NULL, NULL, NULL);
+    VariantClear(&arg);
+    return hr == S_OK;
+}
+static bool TtsPutObj(IDispatch* o, const wchar_t* name, IDispatch* val) {
+    DISPID id = TtsDispId(o, name); if (!id || !val) return false;
+    VARIANT arg; VariantInit(&arg); arg.vt = VT_DISPATCH; arg.pdispVal = val;
+    DISPID pid = DISPID_PROPERTYPUT;
+    DISPPARAMS dp = { &arg, &pid, 1, 1 };
+    HRESULT hr = o->Invoke(id, kTtsNullIID, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYPUT, &dp, NULL, NULL, NULL);
+    VariantClear(&arg);
+    return hr == S_OK;
+}
+// 取音色名：ISpeechObjectToken::GetDescription()，参数是可选属性名，先 0 参调、失败再带空串
+static std::wstring TtsTokenDesc(IDispatch* tok) {
+    std::wstring desc;
+    DISPID id = TtsDispId(tok, L"GetDescription");
+    if (!id) return desc;
+    for (int pass = 0; pass < 2 && desc.empty(); ++pass) {
+        VARIANT arg; VariantInit(&arg);
+        DISPPARAMS dp = { NULL, NULL, 0, 0 };
+        if (pass == 1) { arg.vt = VT_BSTR; arg.bstrVal = SysAllocString(L""); dp.rgvarg = &arg; dp.cArgs = 1; }
+        VARIANT out; VariantInit(&out);
+        if (tok->Invoke(id, kTtsNullIID, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &dp, &out, NULL, NULL) == S_OK
+            && out.vt == VT_BSTR && out.bstrVal && *out.bstrVal) desc = out.bstrVal;
+        VariantClear(&out);
+        VariantClear(&arg);
+    }
+    return desc;
+}
+
+// 初始化：拿 SpVoice 对象 + 枚举本机音色。返回 false 表示本机没有可用语音引擎。
+static bool TtsEnsure() {
+    if (g_ttsVoice) return true;
+    if (g_ttsTried) return false;
+    g_ttsTried = true;
+    CLSID clsid; if (FAILED(CLSIDFromString((LPOLESTR)L"{96749377-3391-11D2-9EE3-00C04F797396}", &clsid))) return false;
+    IDispatch* sp = NULL;
+    if (FAILED(CoCreateInstance(clsid, NULL, CLSCTX_ALL, IID_IDispatch, (void**)&sp)) || !sp) { BootMark(L"tts_nospvoice"); return false; }
+    g_ttsVoice = sp;
+    TtsPutNum(g_ttsVoice, L"Volume", (long)VolPercent(g_volLevel));
+    TtsPutNum(g_ttsVoice, L"Rate", g_ttsRate);
+    // GetVoices("", "") → ISpeechObjectTokens
+    g_ttsVoiceNames.clear(); g_ttsVoiceTokens.clear();
+    VARIANT a1, a2; VariantInit(&a1); VariantInit(&a2);
+    a1.vt = VT_BSTR; a1.bstrVal = SysAllocString(L"");
+    a2.vt = VT_BSTR; a2.bstrVal = SysAllocString(L"");
+    VARIANT args[2] = { a2, a1 };                        // IDispatch 参数按从右到左排列
+    IDispatch* toks = NULL;
+    {
+        DISPID id = TtsDispId(g_ttsVoice, L"GetVoices");
+        VARIANT out; VariantInit(&out);
+        DISPPARAMS dp = { args, NULL, 2, 0 };
+        if (id && g_ttsVoice->Invoke(id, kTtsNullIID, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &dp, &out, NULL, NULL) == S_OK
+            && out.vt == VT_DISPATCH && out.pdispVal) { toks = out.pdispVal; toks->AddRef(); }
+        VariantClear(&out);
+    }
+    VariantClear(&a1); VariantClear(&a2);
+    if (toks) {
+        long n = 0;
+        {
+            DISPID id = TtsDispId(toks, L"Count");
+            VARIANT out; VariantInit(&out);
+            DISPPARAMS dp = { NULL, NULL, 0, 0 };
+            if (id && toks->Invoke(id, kTtsNullIID, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYGET, &dp, &out, NULL, NULL) == S_OK) {
+                if (out.vt == VT_I4) n = out.lVal; else if (out.vt == VT_I2) n = out.iVal;
+            }
+            VariantClear(&out);
+        }
+        for (long i = 0; i < n && i < 8; i++) {
+            IDispatch* tok = NULL;
+            DISPID id = TtsDispId(toks, L"Item");
+            VARIANT ia; VariantInit(&ia); ia.vt = VT_I4; ia.lVal = i;
+            VARIANT out; VariantInit(&out);
+            DISPPARAMS dp = { &ia, NULL, 1, 0 };
+            if (id && toks->Invoke(id, kTtsNullIID, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &dp, &out, NULL, NULL) == S_OK
+                && out.vt == VT_DISPATCH && out.pdispVal) { tok = out.pdispVal; tok->AddRef(); }
+            VariantClear(&out); VariantClear(&ia);
+            if (!tok) continue;
+            std::wstring desc = TtsTokenDesc(tok);
+            if (desc.empty()) { wchar_t b[32]; swprintf(b, 32, L"系统语音 %d", (int)(i + 1)); desc = b; }
+            g_ttsVoiceNames.push_back(desc);
+            g_ttsVoiceTokens.push_back(tok);
+        }
+        toks->Release();
+    }
+    if (g_ttsVoiceNames.empty()) { BootMark(L"tts_noenum"); g_ttsVoiceTokens.push_back(NULL); g_ttsVoiceNames.push_back(L"系统默认语音"); }
+    // 恢复上次选中的音色（按名字找；找不到就回到第 1 个）
+    std::wstring want = TtsRegStr(L"TtsVoice", L"");
+    int idx = 0;
+    for (size_t i = 0; i < g_ttsVoiceNames.size(); i++) if (want == g_ttsVoiceNames[i]) { idx = (int)i; break; }
+    g_ttsVoiceIdx = idx;
+    if (g_ttsVoiceIdx > 0 && g_ttsVoiceIdx < (int)g_ttsVoiceTokens.size() && g_ttsVoiceTokens[g_ttsVoiceIdx])
+        TtsPutObj(g_ttsVoice, L"Voice", g_ttsVoiceTokens[g_ttsVoiceIdx]);
+    wchar_t b[96]; swprintf(b, 96, L"tts_ready voices=%d", (int)g_ttsVoiceNames.size());
+    BootMark(b);
+    return true;
+}
+
+// 应用当前音色 / 音调 / 语速到引擎（面板改动后立刻生效，并试听一句）
+static void TtsApplyVoice() {
+    if (!TtsEnsure()) return;
+    if (g_ttsVoiceIdx > 0 && g_ttsVoiceIdx < (int)g_ttsVoiceTokens.size() && g_ttsVoiceTokens[g_ttsVoiceIdx])
+        TtsPutObj(g_ttsVoice, L"Voice", g_ttsVoiceTokens[g_ttsVoiceIdx]);
+    TtsPutNum(g_ttsVoice, L"Rate", g_ttsRate);
+    TtsPutNum(g_ttsVoice, L"Volume", (long)VolPercent(g_volLevel));
+    TtsRegSet(L"TtsVoice", g_ttsVoiceNames.empty() ? L"" : g_ttsVoiceNames[g_ttsVoiceIdx < (int)g_ttsVoiceNames.size() ? g_ttsVoiceIdx : 0].c_str());
+    TtsRegSet(L"TtsOn", g_ttsOn ? L"1" : L"0");
+    wchar_t pb[16], rb[16];
+    swprintf(pb, 16, L"%d", g_ttsPitch);
+    swprintf(rb, 16, L"%d", g_ttsRate);
+    TtsRegSet(L"TtsPitch", pb);
+    TtsRegSet(L"TtsRate", rb);
+}
+
+// 朗读一句。force=true 用于试听（绕过夜间免打扰，但仍受静音与总开关约束）
+static bool SpeakSay(const std::wstring& text, bool force) {
+    if (!g_ttsOn || g_silent || text.empty()) return false;
+    if (!force && InQuietHours()) return false;
+    if (!TtsEnsure()) return false;
+    std::wstring esc;
+    for (wchar_t c : text) {
+        if (c == L'&')      esc += L"&amp;";
+        else if (c == L'<') esc += L"&lt;";
+        else if (c == L'>') esc += L"&gt;";
+        else                esc += c;
+    }
+    wchar_t head[96];
+    swprintf(head, 96, L"<pitch absmiddle=\"%d\"/><rate absspeed=\"%d\"/>", g_ttsPitch, g_ttsRate);
+    std::wstring xml = std::wstring(head) + esc;
+    TtsPutNum(g_ttsVoice, L"Volume", (long)VolPercent(g_volLevel));
+    VARIANT at, af; VariantInit(&at); VariantInit(&af);
+    at.vt = VT_BSTR; at.bstrVal = SysAllocString(xml.c_str());
+    af.vt = VT_I4;   af.lVal = 1 | 2 | 8;      // 异步 + 打断前一句 + 按 XML 解析
+    VARIANT args[2] = { af, at };              // 参数从右到左：Flags 在左？这里 (Text, Flags) → args[0]=Flags
+    bool ok = false;
+    DISPID id = TtsDispId(g_ttsVoice, L"Speak");
+    if (id) {
+        VARIANT out; VariantInit(&out);
+        DISPPARAMS dp = { args, NULL, 2, 0 };
+        ok = (g_ttsVoice->Invoke(id, kTtsNullIID, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &dp, &out, NULL, NULL) == S_OK);
+        VariantClear(&out);
+    }
+    VariantClear(&at); VariantClear(&af);
+    BootMark(ok ? L"tts_ok" : L"tts_fail");
+    return ok;
 }
 
 // ---------- 位置记忆（重启后回到上次位置） ----------
@@ -7558,6 +7817,14 @@ static bool ControlChecked(int id) {
     if (id == IDC_HOME_TODOMINI) return IsTodoMini();
     if (id == IDC_HOME_REMIND) return IsRemind();
     if (id == IDC_HOME_SAFEMODE) return CrashGetInt(L"Manual", 0) == 1;
+    // build29.9+：语音小窗
+    if (id == IDC_VOICE_TOGGLE) return g_ttsOn;
+    if (id == IDC_VOICE_PITCH_LO)  return g_ttsPitch <= 0;
+    if (id == IDC_VOICE_PITCH_MID) return g_ttsPitch > 0 && g_ttsPitch <= 5;
+    if (id == IDC_VOICE_PITCH_HI)  return g_ttsPitch > 5;
+    if (id == IDC_VOICE_RATE_LO)  return g_ttsRate < 0;
+    if (id == IDC_VOICE_RATE_MID) return g_ttsRate == 0;
+    if (id == IDC_VOICE_RATE_HI)  return g_ttsRate > 0;
     if (id == IDC_HOME_TRAYMENU) return IsTrayMenuOn();
     if (id == IDC_HOME_BUBBLE_SHORT) return g_bubbleScale == 60;
     if (id == IDC_HOME_BUBBLE_NORM)  return g_bubbleScale == 100;
@@ -8481,6 +8748,8 @@ static void RenderGlassSheet(HWND hwnd) {
         else if (kind == SheetKind::MENU) list = &MenuControls();
         else if (kind == SheetKind::SKIN) list = &SkinControls();
         else if (kind == SheetKind::VOL) list = &VolControls();
+    else if (kind == SheetKind::VOICE) list = &VoiceControls();
+        else if (kind == SheetKind::VOICE) list = &VoiceControls();
         else if (kind == SheetKind::AI) list = &AIControls();
         else if (kind == SheetKind::AIMODE) list = &AiModeControls();
         else if (kind == SheetKind::FOCUS) list = &FocusControls();
@@ -8499,6 +8768,15 @@ static void RenderGlassSheet(HWND hwnd) {
                 GlassCtrl t = c; t.text = VolRowText(c.id - IDC_VOL_ROW0); DrawGlassCtrl(g, t);
                 continue;
             }
+            // build29.9+：语音小窗的开关与音色行文字（逐条 continue，避免被空文字重画成白板）
+            if (kind == SheetKind::VOICE && c.id == IDC_VOICE_TOGGLE) {
+                GlassCtrl t = c; t.text = g_ttsOn ? L"人声播报：开（点一下关掉）" : L"人声播报：关（点一下打开）";
+                DrawGlassCtrl(g, t); continue;
+            }
+            if (kind == SheetKind::VOICE && c.id >= IDC_VOICE_ROW0 && c.id <= IDC_VOICE_ROW4) {
+                GlassCtrl t = c; t.text = VoiceRowText(c.id - IDC_VOICE_ROW0); DrawGlassCtrl(g, t);
+                continue;
+            }
             // build29.8：菜单里“文字动态”的几格必须就地 continue。
             // 原来这里写成独立 if + 另一条 if/else 链，第一遍画上文字后，第二遍又用空文字重画，
             // 结果「停止走动 / 好感度 / 专注档位 / 番茄钟」全部显示成空白按钮。
@@ -8507,6 +8785,7 @@ static void RenderGlassSheet(HWND hwnd) {
             if (kind == SheetKind::MENU && c.id == IDM_AFFECTION) { GlassCtrl t = c; t.text = AffectionText(); DrawGlassCtrl(g, t); continue; }
             if (kind == SheetKind::MENU && c.id == IDM_TOMATO) { GlassCtrl t = c; t.text = TomatoText(); DrawGlassCtrl(g, t); continue; }
             if (kind == SheetKind::MENU && c.id == IDM_VOLUME) { GlassCtrl t = c; t.text = std::wstring(L"音量：") + VolLevelName(g_volLevel); DrawGlassCtrl(g, t); continue; }
+            if (kind == SheetKind::MENU && c.id == IDM_VOICE) { GlassCtrl t = c; t.text = g_ttsOn ? L"人声播报：开（点开换音色）" : L"人声播报：关"; DrawGlassCtrl(g, t); continue; }
             if (kind == SheetKind::MENU && c.id == IDM_SILENT) { GlassCtrl t = c; t.text = IsSilent() ? L"静音：已开（全无声）" : L"静音：关"; DrawGlassCtrl(g, t); continue; }
             if (kind == SheetKind::MENU && c.id == IDM_SKIN) { GlassCtrl t = c; t.text = g_skinName.empty() ? L"大橘皮肤（内建）" : L"皮肤：" + SkinDisplayName(g_skinName); DrawGlassCtrl(g, t); continue; }
             if (kind == SheetKind::MENU && c.id == IDC_MENU_CLOSE) { DrawMenuClose(g, c.r); continue; }
@@ -8558,6 +8837,7 @@ static int HitGlass(HWND hwnd, POINT pt) {
     else if (kind == SheetKind::MENU) list = &MenuControls();
     else if (kind == SheetKind::SKIN) list = &SkinControls();
     else if (kind == SheetKind::VOL) list = &VolControls();
+    else if (kind == SheetKind::VOICE) list = &VoiceControls();
     else if (kind == SheetKind::BROWSER) {
         RECT wr2; GetClientRect(hwnd, &wr2);
         int W = wr2.right - wr2.left;
@@ -8844,12 +9124,17 @@ static void CreateVolSheet() {
     if (g_volWnd) { SetForegroundWindow(g_volWnd); return; }
     g_volWnd = CreateGlassSheet(L"大橘音量", 300, 260, SheetKind::VOL);
 }
+// build29.9+：菜单「人声播报」→ 这个小窗：开关 + 音色列表 + 音调/语速 + 试听
+static void CreateVoiceSheet() {
+    if (g_ttsWnd) { SetForegroundWindow(g_ttsWnd); return; }
+    g_ttsWnd = CreateGlassSheet(L"大橘语音", 460, 460, SheetKind::VOICE);
+}
 
 static void CreateMenuSheet(POINT pt) {
     if (g_menuWnd) { SetForegroundWindow(g_menuWnd); return; }
     // build26：高度 420→460。新增「导入数据」一行（368..398），退出下移到 404..438，下方留 22px 边距。
     // build25.5：右列再补「大橘浏览器」一格（368..398），导入/退出整体下移 36px，高度 460→496
-    int W = 460, H = 532;   // build29.5：音量入口占一格、皮肤并回同一行，回到 532
+    int W = 460, H = 568;   // build29.9+：新增「人声播报」一行，532 → 568
     RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
     int cx = wa.left + (wa.right - wa.left - W) / 2;   // 固定显示在屏幕中央，不可移动
     int cy = wa.top + (wa.bottom - wa.top - H) / 2;
@@ -12135,6 +12420,44 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 }
                 if (id == IDC_VOL_CLOSE) { DestroyWindow(hwnd); return 0; }
                 return 0;
+            } else if (kind == SheetKind::VOICE) {
+                // build29.9+：人声播报小窗。改完立即生效，音色/音调改动用一句试听当场听到
+                if (id == IDC_VOICE_TOGGLE) {
+                    g_ttsOn = !g_ttsOn;
+                    TtsApplyVoice();
+                    if (g_ttsOn) SpeakSay(L"人声播报开好了", true);
+                    else PlaySoundW(NULL, NULL, 0);            // 关掉时打断正在念的那句
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                }
+                if (id >= IDC_VOICE_ROW0 && id <= IDC_VOICE_ROW4) {
+                    TtsEnsure();
+                    int idx = id - IDC_VOICE_ROW0;
+                    if (idx < (int)g_ttsVoiceNames.size()) {
+                        g_ttsVoiceIdx = idx;
+                        TtsApplyVoice();
+                        SpeakSay(L"我是大橘，这样说话好听吗", true);
+                    }
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                }
+                if (id == IDC_VOICE_PITCH_LO || id == IDC_VOICE_PITCH_MID || id == IDC_VOICE_PITCH_HI) {
+                    g_ttsPitch = (id == IDC_VOICE_PITCH_LO) ? -3 : (id == IDC_VOICE_PITCH_MID ? 2 : 8);
+                    TtsApplyVoice();
+                    SpeakSay(L"这个音调听着舒服吗", true);
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                }
+                if (id == IDC_VOICE_RATE_LO || id == IDC_VOICE_RATE_MID || id == IDC_VOICE_RATE_HI) {
+                    g_ttsRate = (id == IDC_VOICE_RATE_LO) ? -3 : (id == IDC_VOICE_RATE_MID ? 0 : 3);
+                    TtsApplyVoice();
+                    SpeakSay(L"这个语速可以吗", true);
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                }
+                if (id == IDC_VOICE_PREVIEW) { SpeakSay(L"提醒你，闹钟还有十分钟就到点了", true); return 0; }
+                if (id == IDC_VOICE_CLOSE) { DestroyWindow(hwnd); return 0; }
+                return 0;
             } else if (kind == SheetKind::CLIPBOARD) {
                 // build22：每根小条就是一个按钮，点它立刻把该条写回系统剪贴板
                 // build25：单击=复制，双击=复制并粘贴回上一个窗口
@@ -12249,6 +12572,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                             Redraw(g_hwnd); break;
                         // build29.5：音量入口 → 弹出独立小窗，窗内 4 档任选
                         case IDM_VOLUME: CreateVolSheet(); break;
+                        case IDM_VOICE:  CreateVoiceSheet(); break;
                         case IDM_VOL0: case IDM_VOL1: case IDM_VOL2: case IDM_VOL3: {   // 兼容旧 ID
                             int lv = (id == IDM_VOL0) ? 0 : (id == IDM_VOL1 ? 1 : (id == IDM_VOL2 ? 2 : 3));
                             ApplyVolLevel(lv, true);
@@ -12519,6 +12843,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (g_overviewWnd == hwnd) g_overviewWnd = NULL;
             if (g_skinWnd == hwnd)  g_skinWnd = NULL;   // build29.4
             if (g_volWnd == hwnd)   g_volWnd = NULL;    // build29.5
+            if (g_ttsWnd == hwnd)   g_ttsWnd = NULL;    // build29.9+：语音小窗
             if (g_aiWnd == hwnd)    { g_aiWnd = NULL; KillTimer(hwnd, 30); }
             if (g_focusWnd == hwnd) g_focusWnd = NULL;
             if (g_browserWnd == hwnd) g_browserWnd = NULL;   // build25.5
@@ -13722,6 +14047,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
         if (g_tempThread) SetThreadPriority(g_tempThread, THREAD_PRIORITY_BELOW_NORMAL);
     }
     g_autoMeow = IsAutoMeow();                                 // 读取自动猫叫开关（默认开）
+    // build29.9+：人声播报设置（默认开、音调偏高、语速标准）
+    g_ttsOn    = RegGetStrInt(L"TtsOn", 1) != 0;
+    g_ttsPitch = RegGetStrInt(L"TtsPitch", 4);
+    g_ttsRate  = RegGetStrInt(L"TtsRate", 0);
+    if (g_ttsPitch < -10) g_ttsPitch = -10; if (g_ttsPitch > 10) g_ttsPitch = 10;
+    if (g_ttsRate  < -10) g_ttsRate  = -10; if (g_ttsRate  > 10) g_ttsRate  = 10;
     g_bubbleScale = GetBubbleScaleReg();                       // build19：读取气泡停留倍率（默认标准）
     // build29.5：音量改成 4 档（0 静音 / 1 小 / 2 中 / 3 大），喵叫 + 呼噜 + 播报统一走这一档
     // 注意：这里还在素材加载之前，只读档位，缩放副本等音效加载完再建（见 LoadPurr 之后那段）
