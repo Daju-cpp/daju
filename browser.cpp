@@ -1719,6 +1719,21 @@ static void GoHome();
 static void NavToUrl(const std::wstring& raw);
 static void NavToSearch(const std::wstring& raw);
 
+// build29.9+ 第四轮：网页跳转按设置走。
+// HKCU\Software\DajuPet\WebOpenMode：0 = 留在「大橘浏览器」当前标签（默认），1 = 交给系统默认浏览器。
+// 页面里那些「去某处」「下载页」的跳转都从这里出去，口径就只有一个地方。
+static void OpenWebBySetting(const std::wstring& u) {
+    if (u.empty()) return;
+    DWORD v = 0; HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        DWORD sz = sizeof(v), ty = 0;
+        if (RegQueryValueExW(k, L"WebOpenMode", nullptr, &ty, (LPBYTE)&v, &sz) != ERROR_SUCCESS) v = 0;
+        RegCloseKey(k);
+    }
+    if (v == 1) { ShellExecuteW(nullptr, L"open", u.c_str(), nullptr, nullptr, SW_SHOWNORMAL); return; }
+    NavToUrl(u);      // 默认：就在大橘浏览器里开，不往外抛
+}
+
 // 内置字符串页统一入口：NavigatationCompleted 对 NavigateToString 永远报“成功”，
 // 若不区分，错误页一渲染就把 failStreak 清零，熔断（15 秒内 3 次）永远达不到。
 static void NavBuiltin(const std::wstring& html) {
@@ -2114,7 +2129,7 @@ struct MsgEv : Cb<ICoreWebView2WebMessageReceivedEventHandler> {
         } else if (StartsWith(m, L"ai:openurl:")) {
             // build26.7：从接口卡片直接跳去平台申请 API Key
             std::wstring u = m.substr(11);
-            if (!u.empty()) ShellExecuteW(nullptr, L"open", u.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            if (!u.empty()) OpenWebBySetting(u);   // build29.9+ 第四轮：默认留在大橘浏览器
         } else if (m == L"ai:add") {
             AiCfgLoad();
             wchar_t nm[32]; swprintf(nm, 32, L"接口%d", (int)g_aiProf.size());
@@ -2172,7 +2187,7 @@ struct MsgEv : Cb<ICoreWebView2WebMessageReceivedEventHandler> {
             // 等于"点一下就执行本地程序"，是现成的 RCE 落地通道，必须堵。
             if (!u.empty() && (low.compare(0, 7, L"http://") == 0 || low.compare(0, 8, L"https://") == 0)) {
                 Blog("extdl -> %s", W2A(u).c_str());
-                ShellExecuteW(nullptr, L"open", u.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                OpenWebBySetting(u);   // build29.9+ 第四轮：默认在大橘浏览器里打开这个下载页
             } else if (!u.empty()) {
                 Blog("extdl rejected scheme: %s", W2A(u).c_str());
             }

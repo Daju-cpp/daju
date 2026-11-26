@@ -334,6 +334,22 @@
 #define IDC_QUICK_STICKY  3251
 #define IDC_QUICK_TODO    3252
 #define IDC_QUICK_CLOSE   3253
+// 大橘邮箱 · 邮件列表窗与读信窗（build29.9+ 第四轮）
+#define IDM_WEBMODE       242   // 大橘菜单 → 网页跳转：大橘内部浏览器（默认）/ 系统默认浏览器
+#define IDC_MAIL_LIST     3268  // 邮箱面板 → 看邮件（打开邮件列表窗）
+#define IDC_ML_ROW0       3280  // 列表中一行一封（3280..3287）
+#define IDC_ML_ROWMAX     8
+#define IDC_ML_STATUS     3290
+#define IDC_ML_REFRESH    3291
+#define IDC_ML_CLOSE      3292
+#define IDC_MV_TITLE      3300
+#define IDC_MV_HEAD       3301
+#define IDC_MV_TEXT       3302
+#define IDC_MV_UP         3303
+#define IDC_MV_DOWN       3304
+#define IDC_MV_COPY       3305
+#define IDC_MV_BACK       3306
+#define IDC_MV_CLOSE      3307
 #endif
 
 
