@@ -10752,6 +10752,12 @@ static HWND CreateMailSheetWindow(LPCWSTR title, int defW, int defH, SheetKind k
         RECT wa; WorkAreaPhysical(wa);
         prev = r;
         maxFlag = true;
+        {
+            wchar_t dbg[128];
+            swprintf(dbg, 128, L"MAXBLOCK def=%dx%d restore=%ld,%ld %ldx%ld\n", defW, defH, r.left, r.top, r.right - r.left, r.bottom - r.top);
+            FILE* f = _wfopen(DP(L"mail_dbg.txt").c_str(), L"a, ccs=UTF-8");
+            if (f) { fwrite(dbg, sizeof(wchar_t), wcslen(dbg), f); fclose(f); }
+        }
         SetWindowPos(wnd, NULL, wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top, SWP_NOZORDER);
     }
     return wnd;
