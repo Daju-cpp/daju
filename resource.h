@@ -340,6 +340,7 @@
 #define IDC_ML_ROW0       3280  // 列表中一行一封（3280..3287）
 #define IDC_ML_ROWMAX     8
 #define IDC_ML_STATUS     3290
+#define IDC_ML_TITLE      3289  // 列表窗标题（带当前账户名）
 #define IDC_ML_REFRESH    3291
 #define IDC_ML_CLOSE      3292
 #define IDC_MV_TITLE      3300
