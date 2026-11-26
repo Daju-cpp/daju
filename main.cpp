@@ -10224,7 +10224,7 @@ static void RenderGlassSheet(HWND hwnd) {
                 GlassCtrl t = c; t.text = MailRowText(ri); DrawGlassCtrl(g, t); continue;
             }
             if (kind == SheetKind::MAILLIST && c.id == IDC_ML_TITLE) {
-                GlassCtrl t = c; t.text = L"大橘邮箱（" + MailAccLabel(g_mailAcc) + L"）"; DrawGlassCtrl(g, t); continue;
+                GlassCtrl t = c; t.text = L"大橘邮箱 · 账户" + std::to_wstring(g_mailAcc + 1); DrawGlassCtrl(g, t); continue;
             }
             if (kind == SheetKind::MAILLIST && (c.id == IDC_MAILTAB_LIST || c.id == IDC_MAILTAB_COMP || c.id == IDC_MAILTAB_SET)) {
                 int ti = c.id - IDC_MAILTAB_LIST;
