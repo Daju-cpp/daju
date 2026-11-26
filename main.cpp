@@ -6677,6 +6677,7 @@ static std::wstring MailFieldText(int id);
 struct MailItem { std::wstring uid, from, subj, date, body; bool bodyLoaded; };
 static std::vector<MailItem> g_mailItems;
 static std::vector<std::wstring> g_mailBodyLines;   // 当前这封折行后的正文（读信窗滚动用）
+static std::vector<std::wstring> g_mailLinks;      // 正文里抽出来的网址（读信窗上排按钮，点了就跳）
 static int  g_mailSel = -1;                        // 正在看第几封（对应 g_mailItems 下标）
 static int  g_mailScr = 0;                         // 读信窗已上翻多少行
 static std::wstring g_mailListMsg = L"还没拉过，点「刷新」收一次";
@@ -6717,7 +6718,11 @@ static const std::vector<GlassCtrl>& MailViewControls() {
     if (v.empty()) {
         v.push_back({GC::LABEL,  IDC_MV_TITLE, {20,12,620,42}, L"", NULL});
         v.push_back({GC::LABEL,  IDC_MV_HEAD,  {20,46,620,76}, L"", NULL});
-        v.push_back({GC::TEXT,   IDC_MV_TEXT,  {20,80,620,470}, L"", NULL});
+        v.push_back({GC::TEXT,   IDC_MV_TEXT,  {20,80,620,430}, L"", NULL});
+        // build29.9+：正文里的网址自动抽成三个按钮，点一下直接跳（走「网页跳转」设置，默认大橘内部浏览器）
+        v.push_back({GC::BUTTON, IDC_MV_LINK0, {20,436,206,466}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MV_LINK1, {214,436,400,466}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MV_LINK2, {408,436,620,466}, L"", NULL});
         v.push_back({GC::BUTTON, IDC_MV_UP,    {20,496,110,526}, L"上翻", NULL});
         v.push_back({GC::BUTTON, IDC_MV_DOWN,  {118,496,208,526}, L"下翻", NULL});
         v.push_back({GC::BUTTON, IDC_MV_COPY,  {276,496,382,526}, L"复制正文", NULL});
@@ -6726,7 +6731,11 @@ static const std::vector<GlassCtrl>& MailViewControls() {
     }
     return v;
 }
-static const int MAIL_VIEW_ROWS = 26;              // 读信窗一屏显示 26 行
+static std::wstring MailLinkLabel(int i) {
+    if (i < 0 || i >= (int)g_mailLinks.size()) return L"";
+    return L"打开：" + MailClipText(g_mailLinks[(size_t)i], 28);
+}
+static const int MAIL_VIEW_ROWS = 16;              // 读信窗一屏显示 16 行（13px 字，行高约 20px）
 static std::wstring MailViewTitleText() {
     if (g_mailSel < 0 || g_mailSel >= (int)g_mailItems.size()) return L"邮件";
     const MailItem& it = g_mailItems[g_mailSel];
@@ -8367,8 +8376,36 @@ static void MailListRefresh(bool manual) {
     if (g_mailListWnd) RenderGlassSheet(g_mailListWnd);
 }
 // 点开某一封：正文优先用内存，其次本地缓存
+static void MailExtractLinks(const std::wstring& body, std::vector<std::wstring>& out) {
+    out.clear();
+    std::wstring low = body;
+    for (auto& c : low) c = (wchar_t)towlower(c);
+    size_t i = 0;
+    while (i + 7 < low.size() && (int)out.size() < 3) {
+        size_t st = low.find(L"http", i);
+        if (st == std::wstring::npos) break;
+        std::wstring head = low.substr(st, 8);
+        bool ok = (head.compare(0, 7, L"http://") == 0) || (head.compare(0, 8, L"https://") == 0);
+        if (!ok) { i = st + 4; continue; }
+        size_t e = st;
+        while (e < body.size()) {
+            wchar_t c = body[e];
+            if (c == L' ' || c == L'\t' || c == L'\r' || c == L'\n' || c == L'<' || c == L'>'
+                || c == L'"' || c == L'\'' || c == L')' || c == L']' || c == L'。' || c == L'，'
+                || c == L'、' || c == L'）' || c == L'》' || c == L'"' || c == L'」') break;
+            ++e;
+        }
+        std::wstring u = body.substr(st, e - st);
+        while (!u.empty() && (u.back() == L'.' || u.back() == L',' || u.back() == L';' || u.back() == L'!')) u.pop_back();
+        bool dup = false;
+        for (const auto& x : out) if (x == u) { dup = true; break; }
+        if (!dup && u.size() > 10 && u.size() < 600) out.push_back(u);
+        i = e > st ? e : st + 4;
+    }
+}
 static void MailBodyLoad(int idx) {
     g_mailBodyLines.clear();
+    g_mailLinks.clear();
     g_mailScr = 0;
     if (idx < 0 || idx >= (int)g_mailItems.size()) return;
     MailItem& it = g_mailItems[(size_t)idx];
@@ -8377,7 +8414,8 @@ static void MailBodyLoad(int idx) {
         it.bodyLoaded = true;
     }
     if (it.body.empty()) it.body = L"（这封还没取到正文，点「刷新（去收一次）」重新拉一遍）";
-    MailWrapInto(it.body, 56, g_mailBodyLines);
+    MailWrapInto(it.body, 86, g_mailBodyLines);
+    MailExtractLinks(it.body, g_mailLinks);
 }
 
 // ---------- build29.9+ 第四轮：网页跳转设置 ----------
@@ -9908,6 +9946,11 @@ static void RenderGlassSheet(HWND hwnd) {
             }
             if (kind == SheetKind::MAILVIEW && c.id == IDC_MV_TEXT) {
                 GlassCtrl t = c; t.text = MailViewBodyText(); DrawGlassCtrl(g, t); continue;
+            }
+            if (kind == SheetKind::MAILVIEW && c.id >= IDC_MV_LINK0 && c.id <= IDC_MV_LINK2) {
+                std::wstring lb = MailLinkLabel(c.id - IDC_MV_LINK0);
+                if (lb.empty()) continue;                     // 这封没那么多网址：不画空按钮
+                GlassCtrl t = c; t.text = lb; DrawGlassCtrl(g, t); continue;
             }
             if (kind == SheetKind::MENU && c.id == IDM_MAIL) { GlassCtrl t = c; t.text = L"大橘邮箱（新邮件提醒）"; DrawGlassCtrl(g, t); continue; }
             if (kind == SheetKind::MENU && c.id == IDM_WEBMODE) { GlassCtrl t = c; t.text = WebModeText(); DrawGlassCtrl(g, t); continue; }
@@ -13716,6 +13759,15 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 if (id == IDC_ML_CLOSE)   { DestroyWindow(hwnd); return 0; }
                 return 0;
             } else if (kind == SheetKind::MAILVIEW) {
+                if (id >= IDC_MV_LINK0 && id <= IDC_MV_LINK2) {
+                    int li = id - IDC_MV_LINK0;
+                    if (li < (int)g_mailLinks.size()) {
+                        std::wstring u = g_mailLinks[(size_t)li];
+                        OpenWebUrl(u);          // 按「网页跳转」设置走：默认在大橘浏览器里打开
+                        ShowBubble(L"正在打开：" + MailClipText(u, 40), 120);
+                    }
+                    return 0;
+                }
                 if (id == IDC_MV_UP) {
                     if (g_mailScr > 0) g_mailScr -= MAIL_VIEW_ROWS;
                     if (g_mailScr < 0) g_mailScr = 0;
@@ -15680,4 +15732,5 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     TerminateProcess(GetCurrentProcess(), 0);
     return (int)msg.wParam;
 }
+
 

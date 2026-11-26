@@ -350,6 +350,9 @@
 #define IDC_MV_COPY       3305
 #define IDC_MV_BACK       3306
 #define IDC_MV_CLOSE      3307
+#define IDC_MV_LINK0      3308  // 正文里抽出来的网址（最多 3 个，点一下按设置跳转）
+#define IDC_MV_LINK1      3309
+#define IDC_MV_LINK2      3310
 #endif
 
 
