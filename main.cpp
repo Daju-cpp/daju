@@ -10326,7 +10326,7 @@ static void CreateQuickNoteSheet() {
 static void CreateMailListSheet() {
     if (g_mailListWnd && IsWindow(g_mailListWnd)) { ShowWindow(g_mailListWnd, SW_SHOW); SetForegroundWindow(g_mailListWnd); return; }
     MailListLoadCache();                       // 先摆上次拉到的结果，断网也能翻
-    g_mailListWnd = CreateGlassSheet(L"大橘邮箱", 560, 420, SheetKind::MAILLIST);
+    g_mailListWnd = CreateGlassSheet(L"大橘邮箱 · 列表", 560, 420, SheetKind::MAILLIST);
 }
 static void CreateMailViewSheet() {
     if (g_mailSel < 0 || g_mailSel >= (int)g_mailItems.size()) { ShowBubble(L"先点一封邮件", 100); return; }
