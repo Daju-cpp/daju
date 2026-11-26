@@ -6674,15 +6674,26 @@ static std::wstring MailFieldText(int id);
 // ---------- build29.9+ 第四轮：邮件列表窗 + 读整封 ----------
 // 口径：列表窗只负责「最近 8 封」的浏览，点一封开二级窗口看全文。
 // 正文一律按纯文本显示（HTML 邮件转文本），不引入任何渲染器。
-struct MailItem { std::wstring uid, from, subj, date, body; bool bodyLoaded; };
+struct MailItem { std::wstring uid, from, subj, date, body; bool bodyLoaded; bool spam; };
 static std::vector<MailItem> g_mailItems;
 static std::vector<std::wstring> g_mailBodyLines;   // 当前这封折行后的正文（读信窗滚动用）
 static std::vector<std::wstring> g_mailLinks;      // 正文里抽出来的网址（读信窗上排按钮，点了就跳）
+static std::wstring g_mailBodyRaw;                  // 未折行的正文：窗口改宽改高时按新宽度重排
 static int  g_mailSel = -1;                        // 正在看第几封（对应 g_mailItems 下标）
 static int  g_mailScr = 0;                         // 读信窗已上翻多少行
 static std::wstring g_mailListMsg = L"还没拉过，点「刷新」收一次";
 static HWND g_mailListWnd = NULL, g_mailViewWnd = NULL;
 static bool g_mailFetching = false;
+static bool g_mailSpamHide = true;     // 列表窗默认把判为广告的邮件收起来（第五轮：广告拦截）
+static bool g_mailSpamOn   = true;     // 广告拦截总开关
+// build29.9+ 第五轮：两个邮件窗口都是可缩放的真窗口，控件表按当前客户区重排
+static int g_mvW = 640, g_mvH = 560, g_mvRows = 16;   // 读信窗
+static int g_mlW = 560, g_mlH = 420, g_mlRows = 8;    // 列表窗
+// 拖边缘缩放时的临时状态（两个邮件窗口共用一套）
+static HWND g_mailResizeWnd = NULL;
+static int  g_mailResizeEdge = 0;     // 1=左 2=右 4=上 8=下
+static RECT g_mailResizeRect = {0,0,0,0};
+static POINT g_mailResizePt = {0,0};
 
 static std::wstring MailClipText(const std::wstring& s, size_t n) {
     return s.size() <= n ? s : s.substr(0, n) + L"…";
@@ -6701,41 +6712,61 @@ static std::wstring MailRowText(int i) {
          + L" · " + MailClipText(it.subj.empty() ? L"(无主题)" : it.subj, 26)
          + L" · " + MailClipText(it.date, 16);
 }
+// 列表窗控件：随窗口尺寸重排（行数按高度算，最多 12 行；右上三钮固定 46×30）
 static const std::vector<GlassCtrl>& MailListControls() {
     static std::vector<GlassCtrl> v;
-    if (v.empty()) {
-        v.push_back({GC::LABEL, 0, {20,12,540,40}, L"大橘邮箱 · 最近邮件（点一封看全文）", NULL});
-        v.push_back({GC::LABEL, IDC_ML_STATUS, {20,44,540,74}, L"", NULL});
-        for (int i = 0; i < IDC_ML_ROWMAX; ++i)
-            v.push_back({GC::BUTTON, IDC_ML_ROW0 + i, {20, 80 + i * 34, 540, 110 + i * 34}, L"", NULL});
-        v.push_back({GC::BUTTON, IDC_ML_REFRESH, {20,368,160,398}, L"刷新（去收一次）", NULL});
-        v.push_back({GC::BUTTON, IDC_ML_CLOSE,   {420,368,540,398}, L"关闭", NULL});
-    }
+    v.clear();
+    int W = g_mlW, H = g_mlH;
+    const int TITLE_H = 40, ROW_H = 34, BOTTOM = 52;
+    int rowsTop = 76;
+    int rows = (H - BOTTOM - rowsTop) / ROW_H;
+    if (rows > IDC_ML_ROWMAX2) rows = IDC_ML_ROWMAX2;
+    if (rows < 3) rows = 3;
+    g_mlRows = rows;
+    v.push_back({GC::LABEL,  0,             {20,8,W-180,38}, L"大橘邮箱 · 最近邮件（点一封看全文）", NULL});
+    v.push_back({GC::BUTTON, IDC_ML_MIN,    {W-168,8,W-124,38}, L"—", NULL});
+    v.push_back({GC::BUTTON, IDC_ML_MAX,    {W-118,8,W-74,38},  L"□", NULL});
+    v.push_back({GC::BUTTON, IDC_ML_CLOSE,  {W-68,8,W-20,38},   L"✕", NULL});
+    v.push_back({GC::LABEL,  IDC_ML_STATUS, {20,42,W-180,66}, L"", NULL});
+    for (int i = 0; i < rows; ++i)
+        v.push_back({GC::BUTTON, IDC_ML_ROW0 + i, {20, rowsTop + i * ROW_H, W - 20, rowsTop + 30 + i * ROW_H}, L"", NULL});
+    v.push_back({GC::BUTTON, IDC_ML_REFRESH,  {20,H-BOTTOM,168,H-18}, L"刷新（去收一次）", NULL});
+    v.push_back({GC::BUTTON, IDC_ML_SPAMSHOW, {178,H-BOTTOM,330,H-18}, L"", NULL});
     return v;
 }
+// 读信窗控件：正文区随窗口长高、折行宽度随窗口变宽，链接行与底排贴着下边
 static const std::vector<GlassCtrl>& MailViewControls() {
     static std::vector<GlassCtrl> v;
-    if (v.empty()) {
-        v.push_back({GC::LABEL,  IDC_MV_TITLE, {20,12,620,42}, L"", NULL});
-        v.push_back({GC::LABEL,  IDC_MV_HEAD,  {20,46,620,76}, L"", NULL});
-        v.push_back({GC::TEXT,   IDC_MV_TEXT,  {20,80,620,430}, L"", NULL});
-        // build29.9+：正文里的网址自动抽成三个按钮，点一下直接跳（走「网页跳转」设置，默认大橘内部浏览器）
-        v.push_back({GC::BUTTON, IDC_MV_LINK0, {20,436,206,466}, L"", NULL});
-        v.push_back({GC::BUTTON, IDC_MV_LINK1, {214,436,400,466}, L"", NULL});
-        v.push_back({GC::BUTTON, IDC_MV_LINK2, {408,436,620,466}, L"", NULL});
-        v.push_back({GC::BUTTON, IDC_MV_UP,    {20,496,110,526}, L"上翻", NULL});
-        v.push_back({GC::BUTTON, IDC_MV_DOWN,  {118,496,208,526}, L"下翻", NULL});
-        v.push_back({GC::BUTTON, IDC_MV_COPY,  {276,496,382,526}, L"复制正文", NULL});
-        v.push_back({GC::BUTTON, IDC_MV_BACK,  {390,496,500,526}, L"返回列表", NULL});
-        v.push_back({GC::BUTTON, IDC_MV_CLOSE, {508,496,620,526}, L"关闭", NULL});
-    }
+    v.clear();
+    int W = g_mvW, H = g_mvH;
+    int bodyTop = 74;
+    int linkTop = H - 52 - 42;          // 底排 52 高，链接行再上让 40
+    int bodyBottom = linkTop - 6;
+    int rows = (bodyBottom - bodyTop) / 20;
+    if (rows < 3) rows = 3;
+    g_mvRows = rows;
+    v.push_back({GC::LABEL,  IDC_MV_TITLE, {20,8,W-180,40}, L"", NULL});
+    v.push_back({GC::BUTTON, IDC_MV_MIN,   {W-168,8,W-124,38}, L"—", NULL});
+    v.push_back({GC::BUTTON, IDC_MV_MAX,   {W-118,8,W-74,38},  L"□", NULL});
+    v.push_back({GC::BUTTON, IDC_MV_CLOSE, {W-68,8,W-20,38},   L"✕", NULL});
+    v.push_back({GC::LABEL,  IDC_MV_HEAD,  {20,44,W-20,70}, L"", NULL});
+    v.push_back({GC::TEXT,   IDC_MV_TEXT,  {20,bodyTop,W-20,bodyBottom}, L"", NULL});
+    // 正文里的网址抽成最多 3 个按钮，点一下按「网页跳转」设置直接跳
+    int lw = (W - 40 - 16) / 3;
+    v.push_back({GC::BUTTON, IDC_MV_LINK0, {20, linkTop, 20 + lw, linkTop + 30}, L"", NULL});
+    v.push_back({GC::BUTTON, IDC_MV_LINK1, {20 + lw + 8, linkTop, 20 + lw * 2 + 8, linkTop + 30}, L"", NULL});
+    v.push_back({GC::BUTTON, IDC_MV_LINK2, {20 + lw * 2 + 16, linkTop, W - 20, linkTop + 30}, L"", NULL});
+    v.push_back({GC::BUTTON, IDC_MV_UP,    {20,H-52,108,H-18}, L"上翻", NULL});
+    v.push_back({GC::BUTTON, IDC_MV_DOWN,  {114,H-52,202,H-18}, L"下翻", NULL});
+    v.push_back({GC::BUTTON, IDC_MV_COPY,  {208,H-52,318,H-18}, L"复制正文", NULL});
+    v.push_back({GC::BUTTON, IDC_MV_BACK,  {W-250,H-52,W-140,H-18}, L"返回列表", NULL});
     return v;
 }
 static std::wstring MailLinkLabel(int i) {
     if (i < 0 || i >= (int)g_mailLinks.size()) return L"";
     return L"打开：" + MailClipText(g_mailLinks[(size_t)i], 28);
 }
-static const int MAIL_VIEW_ROWS = 16;              // 读信窗一屏显示 16 行（13px 字，行高约 20px）
+static const int MAIL_VIEW_ROWS = 16;              // 兼容旧引用：实际用 g_mvRows（随窗口高度算）
 static std::wstring MailViewTitleText() {
     if (g_mailSel < 0 || g_mailSel >= (int)g_mailItems.size()) return L"邮件";
     const MailItem& it = g_mailItems[g_mailSel];
@@ -6749,7 +6780,8 @@ static std::wstring MailViewHeadText() {
 static std::wstring MailViewBodyText() {
     if (g_mailBodyLines.empty()) return L"（这封还没取到正文）";
     std::wstring out;
-    for (int i = g_mailScr; i < (int)g_mailBodyLines.size() && i < g_mailScr + MAIL_VIEW_ROWS; ++i) {
+    int rows = g_mvRows > 0 ? g_mvRows : MAIL_VIEW_ROWS;
+    for (int i = g_mailScr; i < (int)g_mailBodyLines.size() && i < g_mailScr + rows; ++i) {
         if (!out.empty()) out += L"\n";
         out += g_mailBodyLines[i];
     }
@@ -8403,9 +8435,21 @@ static void MailExtractLinks(const std::wstring& body, std::vector<std::wstring>
         i = e > st ? e : st + 4;
     }
 }
+// 按当前窗口宽度重排正文（窗口拉宽/缩窄时调用；13px 微软雅黑 1 个半角单位约 7px）
+static void MailRewrap(int widthPx) {
+    int units = (widthPx - 40) / 7;
+    if (units < 40) units = 40;
+    int keep = g_mailScr;
+    MailWrapInto(g_mailBodyRaw, (size_t)units, g_mailBodyLines);
+    int rows = g_mvRows > 0 ? g_mvRows : MAIL_VIEW_ROWS;
+    int maxScr = (int)g_mailBodyLines.size() - rows; if (maxScr < 0) maxScr = 0;
+    g_mailScr = keep > maxScr ? maxScr : keep;
+    if (g_mailScr < 0) g_mailScr = 0;
+}
 static void MailBodyLoad(int idx) {
     g_mailBodyLines.clear();
     g_mailLinks.clear();
+    g_mailBodyRaw.clear();
     g_mailScr = 0;
     if (idx < 0 || idx >= (int)g_mailItems.size()) return;
     MailItem& it = g_mailItems[(size_t)idx];
@@ -8414,7 +8458,8 @@ static void MailBodyLoad(int idx) {
         it.bodyLoaded = true;
     }
     if (it.body.empty()) it.body = L"（这封还没取到正文，点「刷新（去收一次）」重新拉一遍）";
-    MailWrapInto(it.body, 86, g_mailBodyLines);
+    g_mailBodyRaw = it.body;
+    MailRewrap(g_mvW);
     MailExtractLinks(it.body, g_mailLinks);
 }
 
@@ -9932,8 +9977,10 @@ static void RenderGlassSheet(HWND hwnd) {
                 DrawGlassCtrl(g, t); continue;
             }
             // build29.9+ 第四轮：邮件列表行与状态、读信窗标题/发件人/正文
-            if (kind == SheetKind::MAILLIST && c.id >= IDC_ML_ROW0 && c.id < IDC_ML_ROW0 + IDC_ML_ROWMAX) {
-                GlassCtrl t = c; t.text = MailRowText(c.id - IDC_ML_ROW0); DrawGlassCtrl(g, t); continue;
+            if (kind == SheetKind::MAILLIST && c.id >= IDC_ML_ROW0 && c.id < IDC_ML_ROW0 + IDC_ML_ROWMAX2) {
+                int ri = c.id - IDC_ML_ROW0;
+                if (ri >= (int)g_mailItems.size() && ri > 0) continue;   // 没有邮件的那几行不画空格子
+                GlassCtrl t = c; t.text = MailRowText(ri); DrawGlassCtrl(g, t); continue;
             }
             if (kind == SheetKind::MAILLIST && c.id == IDC_ML_STATUS) {
                 GlassCtrl t = c; t.text = g_mailListMsg; DrawGlassCtrl(g, t); continue;
@@ -10325,17 +10372,124 @@ static void CreateQuickNoteSheet() {
 }
 
 // ---------- build29.9+ 第四轮：邮件列表窗 / 读信窗 ----------
+// 第五轮：两个窗口都改成「真窗口」——自绘三钮（最小化/最大化·还原/关闭）、标题条可拖动、
+// 四边四角可缩放、尺寸位置记忆到注册表；控件表按客户区尺寸重排，正文按新宽度重新折行。
+static bool g_mvMax = false, g_mlMax = false;
+static RECT g_mvPrev = {0,0,0,0}, g_mlPrev = {0,0,0,0};
+
+static void MailWinGeomKey(const wchar_t* kindName, wchar_t* buf, size_t n, const wchar_t* field) {
+    swprintf(buf, n, L"Mail%s%s", kindName, field);
+}
+static int  MailWinGeomGet(const wchar_t* kindName, const wchar_t* field, int def) {
+    wchar_t key[40]; MailWinGeomKey(kindName, key, 40, field);
+    return RegGetStrInt(key, def);
+}
+static void MailWinGeomSet(const wchar_t* kindName, const wchar_t* field, int val) {
+    wchar_t key[40], v[24]; MailWinGeomKey(kindName, key, 40, field);
+    swprintf(v, 24, L"%d", val);
+    TtsRegSet(key, v);
+}
+// 记忆里的窗口矩形：没记过/越界就用默认尺寸居中（按物理工作区算，125% 缩放下才不会偏）
+static RECT MailWinRestoreRect(const wchar_t* kindName, int defW, int defH, int& outW, int& outH) {
+    RECT wa; WorkAreaPhysical(wa);
+    int w = MailWinGeomGet(kindName, L"W", defW);
+    int h = MailWinGeomGet(kindName, L"H", defH);
+    if (w < 420) w = defW; if (h < 320) h = defH;
+    if (w > wa.right - wa.left) w = wa.right - wa.left;
+    if (h > wa.bottom - wa.top) h = wa.bottom - wa.top;
+    int x = MailWinGeomGet(kindName, L"X", -100000);
+    int y = MailWinGeomGet(kindName, L"Y", -100000);
+    if (x < wa.left - w / 2 || x + 200 > wa.right || y < wa.top - 20 || y + 100 > wa.bottom) {
+        x = wa.left + ((wa.right - wa.left) - w) / 2;
+        y = wa.top + ((wa.bottom - wa.top) - h) / 2;
+    }
+    if (x > wa.right - 120) x = wa.right - 120;
+    if (y > wa.bottom - 100) y = wa.bottom - 100;
+    outW = w; outH = h;
+    RECT r = { x, y, x + w, y + h };
+    return r;
+}
+static void MailWinRemember(const wchar_t* kindName, HWND hwnd, bool maximized) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    MailWinGeomSet(kindName, L"Max", maximized ? 1 : 0);
+    if (maximized) return;                     // 最大化时保留还原矩形
+    RECT r; GetWindowRect(hwnd, &r);
+    MailWinGeomSet(kindName, L"X", r.left);
+    MailWinGeomSet(kindName, L"Y", r.top);
+    MailWinGeomSet(kindName, L"W", (int)(r.right - r.left));
+    MailWinGeomSet(kindName, L"H", (int)(r.bottom - r.top));
+}
+// 无边框毛玻璃窗 + 三钮：用 WS_EX_APPWINDOW 拿到任务栏按钮，最小化后能从任务栏点回来
+static HWND CreateMailSheetWindow(LPCWSTR title, int defW, int defH, SheetKind kind,
+                                  const wchar_t* kindName, RECT& prev, bool& maxFlag) {
+    int w = defW, h = defH;
+    RECT r = MailWinRestoreRect(kindName, defW, defH, w, h);
+    HWND wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW,
+        L"DajuSheetWnd", title, WS_POPUP | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+        r.left, r.top, w, h, NULL, NULL, g_hInst, NULL);
+    if (!wnd) return NULL;
+    SetSheetKind(wnd, kind);
+    g_hoverId = 0;
+    int& cw = (kind == SheetKind::MAILVIEW) ? g_mvW : g_mlW;
+    int& ch = (kind == SheetKind::MAILVIEW) ? g_mvH : g_mlH;
+    RECT cr; GetClientRect(wnd, &cr);
+    cw = cr.right - cr.left; ch = cr.bottom - cr.top;
+    if (g_hwnd) ShowWindow(g_hwnd, SW_HIDE);
+    Sleep(60);
+    RECT wr; GetWindowRect(wnd, &wr);
+    SetPanelBg(wnd, CaptureBlur(wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top));
+    RenderGlassSheet(wnd);
+    ShowWindow(wnd, SW_SHOW);
+    SetWindowPos(wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetForegroundWindow(wnd); SetActiveWindow(wnd); SetFocus(wnd);
+    if (g_hwnd) ShowWindow(g_hwnd, SW_SHOW);
+    // 上次是最大化状态就直接铺满工作区
+    if (MailWinGeomGet(kindName, L"Max", 0)) {
+        RECT wa; WorkAreaPhysical(wa);
+        prev = r;
+        maxFlag = true;
+        SetWindowPos(wnd, NULL, wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top, SWP_NOZORDER);
+    }
+    return wnd;
+}
 static void CreateMailListSheet() {
     if (g_mailListWnd && IsWindow(g_mailListWnd)) { ShowWindow(g_mailListWnd, SW_SHOW); SetForegroundWindow(g_mailListWnd); return; }
     MailListLoadCache();                       // 先摆上次拉到的结果，断网也能翻
-    g_mailListWnd = CreateGlassSheet(L"大橘邮箱 · 列表", 560, 420, SheetKind::MAILLIST);
+    g_mailListWnd = CreateMailSheetWindow(L"大橘邮箱 · 列表", 560, 430, SheetKind::MAILLIST,
+                                          L"List", g_mlPrev, g_mlMax);
 }
 static void CreateMailViewSheet() {
     if (g_mailSel < 0 || g_mailSel >= (int)g_mailItems.size()) { ShowBubble(L"先点一封邮件", 100); return; }
     if (g_mailViewWnd && IsWindow(g_mailViewWnd)) DestroyWindow(g_mailViewWnd);
     MailBodyLoad(g_mailSel);
     if (g_mailListWnd) ShowWindow(g_mailListWnd, SW_HIDE);   // 二级窗口盖住列表，返回时再放出来
-    g_mailViewWnd = CreateGlassSheet(L"大橘邮箱 · 读信", 640, 560, SheetKind::MAILVIEW);
+    g_mailViewWnd = CreateMailSheetWindow(L"大橘邮箱 · 读信", 760, 620, SheetKind::MAILVIEW,
+                                          L"View", g_mvPrev, g_mvMax);
+}
+// 最大化 / 还原：无边框窗口不能走 SW_MAXIMIZE（125% 下会按逻辑像素算，整窗偏到左上），
+// 一律用物理工作区自己做；还原回上次非最大化的矩形。
+static void MailToggleMax(HWND hwnd, bool isView) {
+    bool& flag = isView ? g_mvMax : g_mlMax;
+    RECT& prev = isView ? g_mvPrev : g_mlPrev;
+    if (!flag) {
+        RECT r; GetWindowRect(hwnd, &r);
+        prev = r;
+        RECT wa; WorkAreaPhysical(wa);
+        flag = true;
+        SetWindowPos(hwnd, NULL, wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top, SWP_NOZORDER);
+    } else {
+        RECT t = prev;
+        if (t.right - t.left < 420 || t.bottom - t.top < 300) {
+            RECT wa; WorkAreaPhysical(wa);
+            int w = 760, h = 620;
+            int lx = wa.left + ((wa.right - wa.left) - w) / 2;
+            int ly = wa.top + ((wa.bottom - wa.top) - h) / 2;
+            t = { lx, ly, lx + w, ly + h };
+        }
+        flag = false;
+        SetWindowPos(hwnd, NULL, t.left, t.top, t.right - t.left, t.bottom - t.top, SWP_NOZORDER);
+    }
+    MailWinRemember(isView ? L"View" : L"List", hwnd, flag);
 }
 
 static void CreateMenuSheet(POINT pt) {
@@ -12571,7 +12725,8 @@ static void CreateAISheet() {
 static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_GETMINMAXINFO:   // 最大化时不许盖住底部任务栏：按工作区（rcWork）限位
-            if (GetSheetKind(hwnd) == SheetKind::BROWSER) {
+            if (GetSheetKind(hwnd) == SheetKind::BROWSER
+                || GetSheetKind(hwnd) == SheetKind::MAILVIEW || GetSheetKind(hwnd) == SheetKind::MAILLIST) {
                 MINMAXINFO* mmi = (MINMAXINFO*)lp;
                 MONITORINFO mi = { sizeof(mi) };
                 GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi);
@@ -12581,6 +12736,10 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 mmi->ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top - fy;
                 mmi->ptMaxSize.x = (mi.rcWork.right - mi.rcWork.left) + fx * 2;
                 mmi->ptMaxSize.y = (mi.rcWork.bottom - mi.rcWork.top) + fy * 2;
+                if (GetSheetKind(hwnd) != SheetKind::BROWSER) {   // 邮件窗：拖太小会挤烂布局，给个下限
+                    mmi->ptMinTrackSize.x = 420;
+                    mmi->ptMinTrackSize.y = 300;
+                }
                 return 0;
             }
             break;
@@ -12826,7 +12985,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 int delta = GET_WHEEL_DELTA_WPARAM(wp);
                 int step = (delta > 0) ? -3 : 3;
                 g_mailScr += step;
-                int maxScr = (int)g_mailBodyLines.size() - MAIL_VIEW_ROWS;
+                int maxScr = (int)g_mailBodyLines.size() - g_mvRows;
                 if (maxScr < 0) maxScr = 0;
                 if (g_mailScr < 0) g_mailScr = 0;
                 if (g_mailScr > maxScr) g_mailScr = maxScr;
@@ -13019,10 +13178,37 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 if (HitGlass(hwnd, pt)) return HTCLIENT;
                 if (pt.y < 40) return HTCAPTION;
             }
+            // 邮件两个窗口（build29.9+ 第五轮）：标题条可拖动、三钮可点、控件区可点击
+            if (nk == SheetKind::MAILVIEW || nk == SheetKind::MAILLIST) {
+                if (HitGlass(hwnd, pt)) return HTCLIENT;
+                if (pt.y < 44) return HTCAPTION;
+            }
             return HTCLIENT;
+        }
+        case WM_LBUTTONUP: {
+            if (g_mailResizeWnd == hwnd) {
+                ReleaseCapture();
+                g_mailResizeWnd = NULL; g_mailResizeEdge = 0;
+                SheetKind mkR = GetSheetKind(hwnd);
+                MailWinRemember(mkR == SheetKind::MAILVIEW ? L"View" : L"List", hwnd,
+                                mkR == SheetKind::MAILVIEW ? g_mvMax : g_mlMax);
+                return 0;
+            }
+            break;
         }
         case WM_MOUSEMOVE: {
             TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 }; TrackMouseEvent(&tme);   // 跟踪鼠标离开，避免 hover 残留粘滞
+            if (g_mailResizeWnd == hwnd && g_mailResizeEdge) {
+                POINT cu; GetCursorPos(&cu);
+                int dx = cu.x - g_mailResizePt.x, dy = cu.y - g_mailResizePt.y;
+                RECT r = g_mailResizeRect;
+                if (g_mailResizeEdge & 1) { r.left += dx; if (r.right - r.left < 420) r.left = r.right - 420; }
+                if (g_mailResizeEdge & 2) { r.right += dx; if (r.right - r.left < 420) r.right = r.left + 420; }
+                if (g_mailResizeEdge & 4) { r.top += dy; if (r.bottom - r.top < 300) r.top = r.bottom - 300; }
+                if (g_mailResizeEdge & 8) { r.bottom += dy; if (r.bottom - r.top < 300) r.bottom = r.top + 300; }
+                SetWindowPos(hwnd, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER);
+                return 0;
+            }
             if (GetSheetKind(hwnd) == SheetKind::BROWSER) {
                 // 浏览器右上角三钮的悬停高亮：只有进出按钮区才重绘那一小块，不整窗刷新
                 POINT hpt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
@@ -13129,6 +13315,22 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         case WM_LBUTTONDOWN: {
             POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            SheetKind mk0 = GetSheetKind(hwnd);
+            if (mk0 == SheetKind::MAILVIEW || mk0 == SheetKind::MAILLIST) {
+                // 无边框窗口：贴边 7px 拖一下就是缩放（自己实现，不依赖系统厚边框）
+                RECT cr0; GetClientRect(hwnd, &cr0);
+                const int bd = 7;
+                int ed = 0;
+                if (pt.x < bd) ed |= 1; else if (pt.x >= cr0.right - bd) ed |= 2;
+                if (pt.y < bd) ed |= 4; else if (pt.y >= cr0.bottom - bd) ed |= 8;
+                if (ed) {
+                    g_mailResizeWnd = hwnd; g_mailResizeEdge = ed;
+                    GetWindowRect(hwnd, &g_mailResizeRect);
+                    GetCursorPos(&g_mailResizePt);
+                    SetCapture(hwnd);
+                    return 0;
+                }
+            }
             HideBrSuggest();   // 点面板任何位置都先收起地址栏下拉（点下拉本身走 listbox 自己的消息）
             int id = HitGlass(hwnd, pt);
             SheetKind kind = GetSheetKind(hwnd);
@@ -13750,7 +13952,10 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 return 0;
             } else if (kind == SheetKind::MAILLIST) {
                 // 邮件列表：点一行 → 开二级窗口看全文
-                if (id >= IDC_ML_ROW0 && id < IDC_ML_ROW0 + IDC_ML_ROWMAX) {
+                if (id == IDC_ML_MIN) { MailWinRemember(L"List", hwnd, g_mlMax); ShowWindow(hwnd, SW_MINIMIZE); return 0; }
+                if (id == IDC_ML_MAX) { MailToggleMax(hwnd, false); return 0; }
+                if (id == IDC_ML_SPAMSHOW) { g_mailSpamHide = !g_mailSpamHide; RenderGlassSheet(hwnd); return 0; }
+                if (id >= IDC_ML_ROW0 && id < IDC_ML_ROW0 + IDC_ML_ROWMAX2) {
                     int idx = id - IDC_ML_ROW0;
                     if (idx >= (int)g_mailItems.size()) { ShowBubble(L"这一行还没有邮件，点「刷新」收一次", 110); return 0; }
                     g_mailSel = idx;
@@ -13758,9 +13963,11 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     return 0;
                 }
                 if (id == IDC_ML_REFRESH) { MailListRefresh(true); return 0; }
-                if (id == IDC_ML_CLOSE)   { DestroyWindow(hwnd); return 0; }
+                if (id == IDC_ML_CLOSE)   { MailWinRemember(L"List", hwnd, g_mlMax); DestroyWindow(hwnd); return 0; }
                 return 0;
             } else if (kind == SheetKind::MAILVIEW) {
+                if (id == IDC_MV_MIN) { MailWinRemember(L"View", hwnd, g_mvMax); ShowWindow(hwnd, SW_MINIMIZE); return 0; }
+                if (id == IDC_MV_MAX) { MailToggleMax(hwnd, true); return 0; }
                 if (id >= IDC_MV_LINK0 && id <= IDC_MV_LINK2) {
                     int li = id - IDC_MV_LINK0;
                     if (li < (int)g_mailLinks.size()) {
@@ -13771,14 +13978,14 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     return 0;
                 }
                 if (id == IDC_MV_UP) {
-                    if (g_mailScr > 0) g_mailScr -= MAIL_VIEW_ROWS;
+                    if (g_mailScr > 0) g_mailScr -= g_mvRows;
                     if (g_mailScr < 0) g_mailScr = 0;
                     RenderGlassSheet(hwnd); return 0;
                 }
                 if (id == IDC_MV_DOWN) {
-                    int maxScr = (int)g_mailBodyLines.size() - MAIL_VIEW_ROWS;
+                    int maxScr = (int)g_mailBodyLines.size() - g_mvRows;
                     if (maxScr < 0) maxScr = 0;
-                    if (g_mailScr < maxScr) g_mailScr += MAIL_VIEW_ROWS;
+                    if (g_mailScr < maxScr) g_mailScr += g_mvRows;
                     if (g_mailScr > maxScr) g_mailScr = maxScr;
                     RenderGlassSheet(hwnd); return 0;
                 }
@@ -13790,11 +13997,13 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     return 0;
                 }
                 if (id == IDC_MV_BACK) {
+                    MailWinRemember(L"View", hwnd, g_mvMax);
                     DestroyWindow(hwnd);
                     if (g_mailListWnd && IsWindow(g_mailListWnd)) { ShowWindow(g_mailListWnd, SW_SHOW); SetForegroundWindow(g_mailListWnd); RenderGlassSheet(g_mailListWnd); }
                     return 0;
                 }
                 if (id == IDC_MV_CLOSE) {
+                    MailWinRemember(L"View", hwnd, g_mvMax);
                     DestroyWindow(hwnd);
                     if (g_mailListWnd && IsWindow(g_mailListWnd)) { ShowWindow(g_mailListWnd, SW_SHOW); RenderGlassSheet(g_mailListWnd); }
                     return 0;
@@ -14203,6 +14412,16 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             break;
         }
         case WM_SIZE:
+            // 邮件两个窗口（build29.9+ 第五轮）：按新客户区重排控件表，正文按新宽度重新折行
+            if (GetSheetKind(hwnd) == SheetKind::MAILVIEW || GetSheetKind(hwnd) == SheetKind::MAILLIST) {
+                RECT crM; GetClientRect(hwnd, &crM);
+                int nw = crM.right - crM.left, nh = crM.bottom - crM.top;
+                if (nw <= 0 || nh <= 0) break;
+                if (GetSheetKind(hwnd) == SheetKind::MAILVIEW) { g_mvW = nw; g_mvH = nh; MailRewrap(nw); }
+                else { g_mlW = nw; g_mlH = nh; }
+                RenderGlassSheet(hwnd);
+                return 0;
+            }
             // 浏览器面板缩放 / 最大化后：按新客户区重排网页子窗口，外壳交给 WM_PAINT 重绘
             if (GetSheetKind(hwnd) == SheetKind::BROWSER) {
                 RECT cr; GetClientRect(hwnd, &cr);
@@ -14277,6 +14496,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (g_quickWnd == hwnd) { g_quickWnd = NULL; g_editTarget = 0; }   // build29.9+：速记小窗
             if (g_mailListWnd == hwnd) g_mailListWnd = NULL;   // build29.9+ 第四轮：邮件列表窗
             if (g_mailViewWnd == hwnd) g_mailViewWnd = NULL;
+            if (g_mailResizeWnd == hwnd) { g_mailResizeWnd = NULL; g_mailResizeEdge = 0; }
             if (g_aiWnd == hwnd)    { g_aiWnd = NULL; KillTimer(hwnd, 30); }
             if (g_focusWnd == hwnd) g_focusWnd = NULL;
             if (g_browserWnd == hwnd) g_browserWnd = NULL;   // build25.5
