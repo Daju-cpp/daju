@@ -321,6 +321,15 @@
 #define IDC_MAIL_STATUS   3247
 #define IDC_MAIL_LAST     3248
 #define IDC_MAIL_CLOSE    3249// 一句话速记窗（build29.9+）：Ctrl+Alt+Q 弹出
+// 大橘邮箱服务商预设与 SMTP 字段（build29.9+ 第二轮）
+#define IDC_MAIL_P_QQ     3260
+#define IDC_MAIL_P_163    3261
+#define IDC_MAIL_P_126    3262
+#define IDC_MAIL_P_OL     3263
+#define IDC_MAIL_P_GMAIL  3264
+#define IDC_MAIL_P_CUSTOM 3265
+#define IDC_MAIL_SMTP     3266
+#define IDC_MAIL_SMTP_PORT 3267
 #define IDC_QUICK_TEXT    3250
 #define IDC_QUICK_STICKY  3251
 #define IDC_QUICK_TODO    3252

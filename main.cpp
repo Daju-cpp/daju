@@ -6637,6 +6637,10 @@ static std::wstring VoiceRowText(int idx) {
 // ---------- build29.9+：大橘邮箱小窗（菜单「大橘邮箱」打开） ----------
 static std::wstring g_mailAddr, g_mailPass, g_mailHost;
 static int  g_mailPort = 993;
+static std::wstring g_mailSmtpHost = L"smtp.qq.com";   // build29.9+ 第二轮：发信用
+static int  g_mailSmtpPort = 465;
+static std::wstring g_mailSmtpPortTxt = L"465";
+static std::wstring g_mailPresetName;                  // 当前选的服务商预设名
 static bool g_mailOn   = true;            // 新邮件人声提醒开关
 static std::wstring g_mailStatus = L"还没检查过";
 static std::wstring g_mailLast   = L"（还没有新邮件）";
@@ -6645,20 +6649,30 @@ static std::wstring MailFieldText(int id);
 static const std::vector<GlassCtrl>& MailControls() {
     static std::vector<GlassCtrl> v;
     if (v.empty()) {
-        v.push_back({GC::LABEL, 0, {20,12,440,38}, L"大橘邮箱 · IMAP 收信提醒", NULL});
-        v.push_back({GC::LABEL, 0, {20,48,124,76}, L"邮箱地址", NULL});
-        v.push_back({GC::BUTTON, IDC_MAIL_ADDR, {130,48,440,76}, L"", NULL});
-        v.push_back({GC::LABEL, 0, {20,82,124,110}, L"IMAP 授权码", NULL});
-        v.push_back({GC::BUTTON, IDC_MAIL_PASS, {130,82,440,110}, L"", NULL});
-        v.push_back({GC::LABEL, 0, {20,116,124,144}, L"服务器", NULL});
-        v.push_back({GC::BUTTON, IDC_MAIL_HOST, {130,116,296,144}, L"", NULL});
-        v.push_back({GC::BUTTON, IDC_MAIL_PORT, {306,116,440,144}, L"", NULL});
-        v.push_back({GC::BUTTON, IDC_MAIL_TOGGLE, {20,152,440,182}, L"", NULL});
-        v.push_back({GC::LABEL, IDC_MAIL_STATUS, {20,190,440,216}, L"", NULL});
-        v.push_back({GC::LABEL, IDC_MAIL_LAST,   {20,218,440,244}, L"", NULL});
-        v.push_back({GC::BUTTON, IDC_MAIL_CHECK, {20,258,300,290}, L"检查新邮件", NULL});
-        v.push_back({GC::BUTTON, IDC_MAIL_SAVE,  {20,296,440,328}, L"保存并记住", NULL});
-        v.push_back({GC::BUTTON, IDC_MAIL_CLOSE, {20,334,440,368}, L"关闭", NULL});
+        v.push_back({GC::LABEL, 0, {20,12,440,38}, L"大橘邮箱 · 选服务商 → 填地址和授权码", NULL});
+        // 服务商预设（build29.9+ 第二轮）：点一下填好 IMAP + SMTP 域名与端口，不动已填的地址和授权码
+        v.push_back({GC::BUTTON, IDC_MAIL_P_QQ,     {20,44,86,72},  L"QQ邮箱", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_P_163,    {92,44,158,72}, L"163邮箱", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_P_126,    {164,44,230,72}, L"126邮箱", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_P_OL,     {236,44,302,72}, L"Outlook", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_P_GMAIL,  {308,44,374,72}, L"Gmail", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_P_CUSTOM, {380,44,440,72}, L"自定义", NULL});
+        v.push_back({GC::LABEL, 0, {20,86,124,114}, L"邮箱地址", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_ADDR, {130,86,440,114}, L"", NULL});
+        v.push_back({GC::LABEL, 0, {20,120,124,148}, L"授权码", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_PASS, {130,120,440,148}, L"", NULL});
+        v.push_back({GC::LABEL, 0, {20,154,124,182}, L"收信 IMAP", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_HOST, {130,154,296,182}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_PORT, {306,154,440,182}, L"", NULL});
+        v.push_back({GC::LABEL, 0, {20,188,124,216}, L"发信 SMTP", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_SMTP, {130,188,296,216}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_SMTP_PORT, {306,188,440,216}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_TOGGLE, {20,224,440,254}, L"", NULL});
+        v.push_back({GC::LABEL, IDC_MAIL_STATUS, {20,260,440,286}, L"", NULL});
+        v.push_back({GC::LABEL, IDC_MAIL_LAST,   {20,288,440,314}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_CHECK, {20,324,300,356}, L"检查新邮件", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_SAVE,  {20,362,440,394}, L"保存并记住", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_CLOSE, {20,400,440,432}, L"关闭", NULL});
     }
     return v;
 }
@@ -6675,10 +6689,42 @@ static std::wstring MailFieldText(int id) {
         if (g_editTarget == IDC_MAIL_PORT) return g_mailPortTxt;
         wchar_t b[16]; swprintf(b, 16, L"%d", g_mailPort); return b;
     }
+    if (id == IDC_MAIL_SMTP) return g_mailSmtpHost.empty() ? L"（smtp.qq.com）" : g_mailSmtpHost;
+    if (id == IDC_MAIL_SMTP_PORT) {
+        if (g_editTarget == IDC_MAIL_SMTP_PORT) return g_mailSmtpPortTxt;
+        wchar_t b[16]; swprintf(b, 16, L"%d", g_mailSmtpPort); return b;
+    }
     if (id == IDC_MAIL_TOGGLE) return g_mailOn ? L"新邮件提醒：开（点一下关掉）" : L"新邮件提醒：关（点一下打开）";
     if (id == IDC_MAIL_STATUS) return g_mailStatus;
     if (id == IDC_MAIL_LAST)   return g_mailLast;
     return L"";
+}
+// build29.9+ 第二轮：服务商预设。中文厂商（QQ/163/126）走 465 加密发信，
+// Outlook / Gmail 只有 587 STARTTLS 或 465 SSL 两条路，这里统一用各自最稳的一档。
+static void ApplyMailPreset(int id) {
+    struct P { int id; const wchar_t* name; const wchar_t* imap; int iport; const wchar_t* smtp; int sport; };
+    static const P ps[] = {
+        { IDC_MAIL_P_QQ,     L"QQ邮箱",  L"imap.qq.com",             993, L"smtp.qq.com",             465 },
+        { IDC_MAIL_P_163,    L"163邮箱", L"imap.163.com",            993, L"smtp.163.com",            465 },
+        { IDC_MAIL_P_126,    L"126邮箱", L"imap.126.com",            993, L"smtp.126.com",            465 },
+        { IDC_MAIL_P_OL,     L"Outlook", L"outlook.office365.com",   993, L"smtp.office365.com",      587 },
+        { IDC_MAIL_P_GMAIL,  L"Gmail",   L"imap.gmail.com",          993, L"smtp.gmail.com",          465 },
+    };
+    if (id == IDC_MAIL_P_CUSTOM) {
+        g_mailPresetName = L"自定义";
+        g_mailStatus = L"自定义：自己填收信 / 发信服务器和端口";
+        return;
+    }
+    for (const P& p : ps) {
+        if (p.id != id) continue;
+        g_mailHost = p.imap;      g_mailPort = p.iport;
+        g_mailSmtpHost = p.smtp;  g_mailSmtpPort = p.sport;
+        wchar_t b[16]; swprintf(b, 16, L"%d", p.sport); g_mailSmtpPortTxt = b;
+        swprintf(b, 16, L"%d", p.iport);
+        g_mailPresetName = p.name;
+        g_mailStatus = std::wstring(L"已选 ") + p.name + L"：收 " + p.imap + L" / 发 " + p.smtp;
+        return;
+    }
 }
 
 // ---------- build29.9+：一句话速记窗（Ctrl+Alt+Q） ----------
@@ -7632,6 +7678,10 @@ static void MailSave() {
     std::wstring p; wchar_t b[16]; swprintf(b, 16, L"%d", g_mailPort); p = b;
     TtsRegSet(L"MailPort", p.c_str());
     TtsRegSet(L"MailOn", g_mailOn ? L"1" : L"0");
+    TtsRegSet(L"MailSmtpHost", g_mailSmtpHost.c_str());
+    swprintf(b, 16, L"%d", g_mailSmtpPort);
+    TtsRegSet(L"MailSmtpPort", b);
+    TtsRegSet(L"MailPreset", g_mailPresetName.c_str());
     BootMark(L"mail_saved");
 }
 static void MailLoad() {
@@ -7642,6 +7692,12 @@ static void MailLoad() {
     int p = 0; for (wchar_t c : port) if (c >= L'0' && c <= L'9') p = p * 10 + (c - L'0');
     if (p > 0) g_mailPort = p;
     g_mailOn = RegGetStrInt(L"MailOn", 1) != 0;
+    g_mailSmtpHost = TtsRegStr(L"MailSmtpHost", L"smtp.qq.com");
+    std::wstring sp = TtsRegStr(L"MailSmtpPort", L"465");
+    int spv = 0; for (wchar_t c : sp) if (c >= L'0' && c <= L'9') spv = spv * 10 + (c - L'0');
+    if (spv > 0) g_mailSmtpPort = spv;
+    g_mailSmtpPortTxt = std::to_wstring(g_mailSmtpPort);
+    g_mailPresetName = TtsRegStr(L"MailPreset", L"QQ邮箱");
     if (!g_mailPass.empty()) g_mailStatus = L"已保存账号，点「检查新邮件」试试";
 }
 // 真正去拉一次：未读邮件数 + 最新一封的发件人/主题
@@ -9226,6 +9282,7 @@ static void RenderGlassSheet(HWND hwnd) {
             // build29.9+：邮箱小窗的动态文字（输入框/开关/状态/摘要）
             if (kind == SheetKind::MAIL && (c.id == IDC_MAIL_ADDR || c.id == IDC_MAIL_PASS || c.id == IDC_MAIL_HOST
                                             || c.id == IDC_MAIL_PORT || c.id == IDC_MAIL_TOGGLE
+                                            || c.id == IDC_MAIL_SMTP || c.id == IDC_MAIL_SMTP_PORT
                                             || c.id == IDC_MAIL_STATUS || c.id == IDC_MAIL_LAST)) {
                 GlassCtrl t = c; t.text = MailFieldText(c.id); DrawGlassCtrl(g, t);
                 continue;
@@ -9594,7 +9651,7 @@ static void CreateVoiceSheet() {
 static void CreateMailSheet() {
     if (g_mailWnd) { SetForegroundWindow(g_mailWnd); return; }
     MailLoad();
-    g_mailWnd = CreateGlassSheet(L"大橘邮箱", 460, 400, SheetKind::MAIL);
+    g_mailWnd = CreateGlassSheet(L"大橘邮箱", 460, 452, SheetKind::MAIL);
 }
 // build29.9+：Ctrl+Alt+Q → 一句话速记窗（只有一个输入格）
 static void CreateQuickNoteSheet() {
@@ -12933,9 +12990,17 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 return 0;
             } else if (kind == SheetKind::MAIL) {
                 // build29.9+：邮箱小窗。四个输入格点一下就聚焦，直接敲键盘
-                if (id == IDC_MAIL_ADDR || id == IDC_MAIL_PASS || id == IDC_MAIL_HOST || id == IDC_MAIL_PORT) {
+                if (id == IDC_MAIL_ADDR || id == IDC_MAIL_PASS || id == IDC_MAIL_HOST || id == IDC_MAIL_PORT
+                    || id == IDC_MAIL_SMTP || id == IDC_MAIL_SMTP_PORT) {
                     g_editTarget = id; g_focusEdit = hwnd; g_editLen = 0; SetFocus(hwnd);
                     if (id == IDC_MAIL_PORT) g_mailPortTxt = std::to_wstring(g_mailPort);
+                    if (id == IDC_MAIL_SMTP_PORT) g_mailSmtpPortTxt = std::to_wstring(g_mailSmtpPort);
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                }
+                if (id == IDC_MAIL_P_QQ || id == IDC_MAIL_P_163 || id == IDC_MAIL_P_126
+                    || id == IDC_MAIL_P_OL || id == IDC_MAIL_P_GMAIL || id == IDC_MAIL_P_CUSTOM) {
+                    ApplyMailPreset(id);
                     RenderGlassSheet(hwnd);
                     return 0;
                 }
@@ -13242,17 +13307,22 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 RenderGlassSheet(hwnd); return 0;
             }
             if (k == SheetKind::MAIL && (g_editTarget == IDC_MAIL_ADDR || g_editTarget == IDC_MAIL_PASS
-                                         || g_editTarget == IDC_MAIL_HOST || g_editTarget == IDC_MAIL_PORT)) {
-                // build29.9+：邮箱四个输入格的键盘输入
+                                         || g_editTarget == IDC_MAIL_HOST || g_editTarget == IDC_MAIL_PORT
+                                         || g_editTarget == IDC_MAIL_SMTP || g_editTarget == IDC_MAIL_SMTP_PORT)) {
+                // build29.9+：邮箱输入格的键盘输入（含发信 SMTP 两格）
                 wchar_t ch = (wchar_t)wp;
-                if (g_editTarget == IDC_MAIL_PORT) {
-                    if (ch == 8) { if (!g_mailPortTxt.empty()) g_mailPortTxt.pop_back(); }
-                    else if (ch >= L'0' && ch <= L'9') { if (g_mailPortTxt.size() < 5) g_mailPortTxt += ch; }
-                    int p = 0; for (wchar_t c : g_mailPortTxt) p = p * 10 + (c - L'0');
-                    if (p > 0 && p < 65536) g_mailPort = p;
+                if (g_editTarget == IDC_MAIL_PORT || g_editTarget == IDC_MAIL_SMTP_PORT) {
+                    std::wstring& buf = (g_editTarget == IDC_MAIL_PORT) ? g_mailPortTxt : g_mailSmtpPortTxt;
+                    if (ch == 8) { if (!buf.empty()) buf.pop_back(); }
+                    else if (ch >= L'0' && ch <= L'9') { if (buf.size() < 5) buf += ch; }
+                    int p = 0; for (wchar_t c : buf) p = p * 10 + (c - L'0');
+                    if (p > 0 && p < 65536) {
+                        if (g_editTarget == IDC_MAIL_PORT) g_mailPort = p; else g_mailSmtpPort = p;
+                    }
                 } else {
                     std::wstring* dst = (g_editTarget == IDC_MAIL_ADDR) ? &g_mailAddr
-                                      : (g_editTarget == IDC_MAIL_PASS) ? &g_mailPass : &g_mailHost;
+                                      : (g_editTarget == IDC_MAIL_PASS) ? &g_mailPass
+                                      : (g_editTarget == IDC_MAIL_HOST) ? &g_mailHost : &g_mailSmtpHost;
                     if (ch == 8) { if (!dst->empty()) dst->pop_back(); }
                     else if (ch >= 32 && dst->size() < 96) *dst += ch;
                 }
