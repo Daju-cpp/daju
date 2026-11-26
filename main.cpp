@@ -10684,7 +10684,14 @@ static void MailWinGeomKey(const wchar_t* kindName, wchar_t* buf, size_t n, cons
 }
 static int  MailWinGeomGet(const wchar_t* kindName, const wchar_t* field, int def) {
     wchar_t key[40]; MailWinGeomKey(kindName, key, 40, field);
-    return RegGetStrInt(key, def);
+    int v = RegGetStrInt(key, def);
+    if (def == 0) {
+        wchar_t dbg[128];
+        swprintf(dbg, 128, L"get key=%s def=%d -> %d\n", key, def, v);
+        FILE* f = _wfopen(DP(L"mail_dbg.txt").c_str(), L"a, ccs=UTF-8");
+        if (f) { fwrite(dbg, sizeof(wchar_t), wcslen(dbg), f); fclose(f); }
+    }
+    return v;
 }
 static void MailWinGeomSet(const wchar_t* kindName, const wchar_t* field, int val) {
     wchar_t key[40], v[24]; MailWinGeomKey(kindName, key, 40, field);
