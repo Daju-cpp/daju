@@ -320,7 +320,12 @@
 #define IDC_MAIL_SAVE     3246
 #define IDC_MAIL_STATUS   3247
 #define IDC_MAIL_LAST     3248
-#define IDC_MAIL_CLOSE    3249
+#define IDC_MAIL_CLOSE    3249// 一句话速记窗（build29.9+）：Ctrl+Alt+Q 弹出
+#define IDC_QUICK_TEXT    3250
+#define IDC_QUICK_STICKY  3251
+#define IDC_QUICK_TODO    3252
+#define IDC_QUICK_CLOSE   3253
 #endif
+
 
 

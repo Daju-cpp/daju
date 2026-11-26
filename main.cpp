@@ -252,7 +252,7 @@ static int  BrFavH();                      // 书签栏高度（0 = 不显示）
 static RECT BrFavPillRect(int idx);        // 书签栏第 idx 个站点矩形；定义在后面
 static HWND g_resWnd   = NULL;
 static int g_hoverId = 0;        // 当前鼠标悬停的控件
-enum class SheetKind { NONE, HOME, ALARM, CALENDAR, NOTEBOOK, MENU, RESOURCE, WEATHER, TODO, ANNIVERSARY, CLIPBOARD, STICKYHIST, AI, AIMODE, FOCUS, TOMATO, POCKET, OVERVIEW, BROWSER, SKIN, VOL, VOICE, MAIL };
+enum class SheetKind { NONE, HOME, ALARM, CALENDAR, NOTEBOOK, MENU, RESOURCE, WEATHER, TODO, ANNIVERSARY, CLIPBOARD, STICKYHIST, AI, AIMODE, FOCUS, TOMATO, POCKET, OVERVIEW, BROWSER, SKIN, VOL, VOICE, MAIL, QUICKNOTE };
 static HFONT g_uiFont = NULL;
 
 static std::map<HWND, Bitmap*>* g_panelBgMap = NULL;   // build19-fix：每个面板存自己的毛玻璃静态背景
@@ -546,6 +546,9 @@ static void TodoMiniRefresh();
 static void CrashSetInt(const wchar_t* name, int value);
 static int  CrashGetInt(const wchar_t* name, int def);
 static void CheckTodo();
+static bool SpeakSay(const std::wstring& text, bool force);   // build29.9+：人声播报（定义在 TTS 模块）
+static void SaveStickyText();
+static void CreateQuickNoteSheet();
 
 // ---------- 生日/纪念日提醒 ----------
 static std::vector<std::wstring> g_annivItems;    // 原始行：名称|MMDD
@@ -3530,6 +3533,12 @@ static void CheckTodo() {
         }
         // 内容过长由 LayoutBubbleBox 按行数上限补省略号，不再定长截断
         ShowBubbleImportant(bmsg, 250, L"大橘待办");
+        // build29.9+：到点也念一遍（受人声播报总开关与夜间免打扰约束，force=false）
+        {
+            std::wstring say = (dues.size() == 1) ? (L"待办时间到了：" + dues[0])
+                                                  : (std::to_wstring((long long)dues.size()) + L"条待办时间到了，第一件：" + dues[0]);
+            SpeakSay(say, false);
+        }
         LogEvent(std::wstring(L"todo: 到期汇总 ") + std::to_wstring((long long)dues.size()) + L" 条");
         if (g_hwnd) { g_mode = Mode::HAPPY; g_happyT = 40; Redraw(g_hwnd); }
     }
@@ -6671,6 +6680,59 @@ static std::wstring MailFieldText(int id) {
     return L"";
 }
 
+// ---------- build29.9+：一句话速记窗（Ctrl+Alt+Q） ----------
+// 目的：反复"点菜单→打开便签→打字→保存"太慢，这里只留一个输入格，回车即存进便签。
+static std::wstring g_quickText;
+static HWND g_quickWnd = NULL;
+static const std::vector<GlassCtrl>& QuickControls() {
+    static std::vector<GlassCtrl> v;
+    if (v.empty()) {
+        v.push_back({GC::LABEL, 0, {20,10,420,34}, L"一句话速记 · 回车存进便签", NULL});
+        v.push_back({GC::BUTTON, IDC_QUICK_TEXT,   {20,40,420,74}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_QUICK_STICKY, {20,82,205,114}, L"存进便签", NULL});
+        v.push_back({GC::BUTTON, IDC_QUICK_TODO,   {215,82,420,114}, L"存成待办（30 分钟后）", NULL});
+        v.push_back({GC::BUTTON, IDC_QUICK_CLOSE,  {20,122,420,154}, L"关闭", NULL});
+    }
+    return v;
+}
+static void QuickSaveAsSticky() {
+    std::wstring t = g_quickText;
+    while (!t.empty() && (t.back() == L' ' || t.back() == L'\r' || t.back() == L'\n')) t.pop_back();
+    if (t.empty()) { ShowBubble(L"还没写内容", 90); return; }
+    if (!g_stickyText.empty()) g_stickyText += L"\n";
+    g_stickyText += t;
+    SaveStickyText();
+    if (g_stickyWnd && IsWindow(g_stickyWnd)) InvalidateRect(g_stickyWnd, NULL, TRUE);
+    AppendUtf8File(DP(L"sticky_history.txt"),
+                   std::wstring(L"       [速记] ") + t + L"\n");
+    g_quickText.clear();
+    LogEvent(L"quick: 存进便签");
+    ShowBubble(L"记进便签了", 100);
+}
+static void QuickSaveAsTodo() {
+    std::wstring t = g_quickText;
+    while (!t.empty() && (t.back() == L' ' || t.back() == L'\r' || t.back() == L'\n')) t.pop_back();
+    if (t.empty()) { ShowBubble(L"还没写内容", 90); return; }
+    SYSTEMTIME st; GetLocalTime(&st);
+    struct tm tt = {};
+    tt.tm_year = st.wYear - 1900; tt.tm_mon = st.wMonth - 1; tt.tm_mday = st.wDay;
+    tt.tm_hour = st.wHour; tt.tm_min = st.wMinute; tt.tm_isdst = -1;
+    time_t now = mktime(&tt);
+    if ((time_t)0 == now) return;
+    time_t due = now + 30 * 60;                   // 速记默认 30 分钟后提醒，避免刚记下就吵
+    struct tm* r = localtime(&due);
+    if (!r) return;
+    wchar_t nb[32];
+    swprintf(nb, 32, L"%04d%02d%02d%02d%02d", r->tm_year + 1900, r->tm_mon + 1, r->tm_mday, r->tm_hour, r->tm_min);
+    std::wstring nl = L"0|";
+    nl += nb; nl += L"|0|"; nl += t;
+    g_todoItems.push_back(nl);
+    SaveTodo(); TodoMiniRefresh(); RemindRefreshNow();
+    g_quickText.clear();
+    LogEvent(L"quick: 存成待办 " + t);
+    ShowBubble(L"存成待办了，30 分钟后提醒你", 110);
+}
+
 static const std::vector<GlassCtrl>& MenuControls() {
     static std::vector<GlassCtrl> v;
     if (v.empty()) {
@@ -7680,6 +7742,27 @@ static void MailTick() {   // 挂在主定时器上，靠时间戳节流，不�
     if (g_mailAddr.empty() || g_mailPass.empty() || g_mailHost.empty()) return;
     if (g_mailNext && GetTickCount64() < g_mailNext) return;
     MailCheck(false);
+}
+
+// build29.9+：朗读扩展 —— 每天第一次「开口」时读一句当天情况（启动 90 秒后才念，避开启动期抢资源）
+static void BriefTick() {
+    if (!g_ttsOn) return;
+    if (InQuietHours()) return;
+    if (GetTickCount64() < 90000ULL) return;
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t key[16];
+    swprintf(key, 16, L"%04d%02d%02d", st.wYear, st.wMonth, st.wDay);
+    if (TtsRegStr(L"BriefDate", L"") == std::wstring(key)) return;   // 今天已经念过
+    size_t undone = 0;
+    for (auto& l : g_todoItems) if (!TodoDone(l)) undone++;
+    std::wstring hello = (st.wHour < 11) ? L"早上好" : (st.wHour < 14 ? L"中午好" : (st.wHour < 18 ? L"下午好" : L"晚上好"));
+    std::wstring say = undone
+        ? (hello + L"，今天还有 " + std::to_wstring((long long)undone) + L" 件待办在等你")
+        : (hello + L"，今天没有待办，想记什么按 Ctrl Alt Q");
+    if (SpeakSay(say, false)) {
+        TtsRegSet(L"BriefDate", key);
+        BootMark(L"brief_spoken");
+    }
 }
 
 // ---------- 位置记忆（重启后回到上次位置） ----------
@@ -9110,6 +9193,7 @@ static void RenderGlassSheet(HWND hwnd) {
         else if (kind == SheetKind::VOL) list = &VolControls();
         else if (kind == SheetKind::VOICE) list = &VoiceControls();
         else if (kind == SheetKind::MAIL) list = &MailControls();
+        else if (kind == SheetKind::QUICKNOTE) list = &QuickControls();
         else if (kind == SheetKind::AI) list = &AIControls();
         else if (kind == SheetKind::AIMODE) list = &AiModeControls();
         else if (kind == SheetKind::FOCUS) list = &FocusControls();
@@ -9143,6 +9227,10 @@ static void RenderGlassSheet(HWND hwnd) {
                                             || c.id == IDC_MAIL_STATUS || c.id == IDC_MAIL_LAST)) {
                 GlassCtrl t = c; t.text = MailFieldText(c.id); DrawGlassCtrl(g, t);
                 continue;
+            }
+            if (kind == SheetKind::QUICKNOTE && c.id == IDC_QUICK_TEXT) {
+                GlassCtrl t = c; t.text = g_quickText.empty() ? L"（在这里打一句话，回车就存进便签）" : g_quickText;
+                DrawGlassCtrl(g, t); continue;
             }
             if (kind == SheetKind::MENU && c.id == IDM_MAIL) { GlassCtrl t = c; t.text = L"大橘邮箱（新邮件提醒）"; DrawGlassCtrl(g, t); continue; }
             // build29.8：菜单里“文字动态”的几格必须就地 continue。
@@ -9207,6 +9295,7 @@ static int HitGlass(HWND hwnd, POINT pt) {
     else if (kind == SheetKind::VOL) list = &VolControls();
     else if (kind == SheetKind::VOICE) list = &VoiceControls();
     else if (kind == SheetKind::MAIL) list = &MailControls();
+    else if (kind == SheetKind::QUICKNOTE) list = &QuickControls();
     else if (kind == SheetKind::BROWSER) {
         RECT wr2; GetClientRect(hwnd, &wr2);
         int W = wr2.right - wr2.left;
@@ -9385,10 +9474,11 @@ static void RegisterDajuHotkeys(HWND h) {
     RegisterHotKey(h, 2, MOD_CONTROL | MOD_ALT, VK_SPACE);
     RegisterHotKey(h, 3, MOD_CONTROL | MOD_ALT, L'N');   // build26：直达便签
     RegisterHotKey(h, 4, MOD_CONTROL | MOD_ALT, L'T');   // build26：直达待办
+    RegisterHotKey(h, 5, MOD_CONTROL | MOD_ALT, L'Q');   // build29.9+：Ctrl+Alt+Q 一句话速记
 }
 static void UnregisterDajuHotkeys(HWND h) {
     if (!h) return;
-    for (int i = 1; i <= 4; i++) UnregisterHotKey(h, i);
+    for (int i = 1; i <= 5; i++) UnregisterHotKey(h, i);
 }
 
 static void TrayFill(HWND hwnd, bool useGuid) {
@@ -9503,6 +9593,12 @@ static void CreateMailSheet() {
     if (g_mailWnd) { SetForegroundWindow(g_mailWnd); return; }
     MailLoad();
     g_mailWnd = CreateGlassSheet(L"大橘邮箱", 460, 400, SheetKind::MAIL);
+}
+// build29.9+：Ctrl+Alt+Q → 一句话速记窗（只有一个输入格）
+static void CreateQuickNoteSheet() {
+    if (g_quickWnd) { SetForegroundWindow(g_quickWnd); SetFocus(g_quickWnd); return; }
+    g_quickWnd = CreateGlassSheet(L"一句话速记", 440, 180, SheetKind::QUICKNOTE);
+    if (g_quickWnd) { g_editTarget = IDC_QUICK_TEXT; g_focusEdit = g_quickWnd; g_editLen = 0; SetFocus(g_quickWnd); }
 }
 
 static void CreateMenuSheet(POINT pt) {
@@ -12865,6 +12961,17 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 }
                 if (id == IDC_MAIL_CLOSE) { DestroyWindow(hwnd); return 0; }
                 return 0;
+            } else if (kind == SheetKind::QUICKNOTE) {
+                // build29.9+：回车存便签；也可以点一下改成存待办
+                if (id == IDC_QUICK_TEXT) {
+                    g_editTarget = IDC_QUICK_TEXT; g_focusEdit = hwnd; g_editLen = 0; SetFocus(hwnd);
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                }
+                if (id == IDC_QUICK_STICKY) { QuickSaveAsSticky(); DestroyWindow(hwnd); return 0; }
+                if (id == IDC_QUICK_TODO)   { QuickSaveAsTodo();   DestroyWindow(hwnd); return 0; }
+                if (id == IDC_QUICK_CLOSE)  { DestroyWindow(hwnd); return 0; }
+                return 0;
             } else if (kind == SheetKind::CLIPBOARD) {
                 // build22：每根小条就是一个按钮，点它立刻把该条写回系统剪贴板
                 // build25：单击=复制，双击=复制并粘贴回上一个窗口
@@ -13123,6 +13230,14 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 else if (ch >= 32) g_noteText += ch;
                 RenderGlassSheet(hwnd); return 0;
             }
+            if (k == SheetKind::QUICKNOTE && g_editTarget == IDC_QUICK_TEXT) {
+                // build29.9+：一句话速记。回车 = 存进便签并关窗（Esc 由通用处理关窗）
+                wchar_t ch = (wchar_t)wp;
+                if (ch == 8) { if (!g_quickText.empty()) g_quickText.pop_back(); }
+                else if (ch == 13) { QuickSaveAsSticky(); DestroyWindow(hwnd); return 0; }
+                else if (ch >= 32 && g_quickText.size() < 200) g_quickText += ch;
+                RenderGlassSheet(hwnd); return 0;
+            }
             if (k == SheetKind::MAIL && (g_editTarget == IDC_MAIL_ADDR || g_editTarget == IDC_MAIL_PASS
                                          || g_editTarget == IDC_MAIL_HOST || g_editTarget == IDC_MAIL_PORT)) {
                 // build29.9+：邮箱四个输入格的键盘输入
@@ -13270,6 +13385,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (g_volWnd == hwnd)   g_volWnd = NULL;    // build29.5
             if (g_ttsWnd == hwnd)   g_ttsWnd = NULL;    // build29.9+：语音小窗
             if (g_mailWnd == hwnd)  { g_mailWnd = NULL; g_editTarget = 0; }   // build29.9+：邮箱小窗
+            if (g_quickWnd == hwnd) { g_quickWnd = NULL; g_editTarget = 0; }   // build29.9+：速记小窗
             if (g_aiWnd == hwnd)    { g_aiWnd = NULL; KillTimer(hwnd, 30); }
             if (g_focusWnd == hwnd) g_focusWnd = NULL;
             if (g_browserWnd == hwnd) g_browserWnd = NULL;   // build25.5
@@ -13678,6 +13794,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (wp == TIMER_FOCUS) { CheckFocusMode(hwnd); return 0; }
             MailTick();   // build29.9+：邮箱按 5 分钟节流自动看一眼（未配置时直接返回）
+            BriefTick();  // build29.9+：每天第一次说话时读一句当天情况
             // 全屏 / 演示结束：把攒下的提醒补发（锁屏由解锁消息负责，这里只兜全屏）
             if (!g_heldReminders.empty() && !g_sessionLocked && !IsFullscreenForeground()) FlushHeldReminders();
             if (g_focusActive) { CheckAlarm(hwnd); CheckTodo(); return 0; }   // 收缩态：只跑提醒，不跑动画
@@ -13949,6 +14066,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 CreateSticky();
             } else if (wp == 4) {                   // build26：Ctrl+Alt+T 直达待办输入
                 CreateTodoSheet();
+            } else if (wp == 5) {                   // build29.9+：Ctrl+Alt+Q 一句话速记
+                CreateQuickNoteSheet();
             }
             return 0;
         case WM_NCHITTEST: return OnHitTest(hwnd, lp);
