@@ -6083,7 +6083,9 @@ static const std::vector<GlassCtrl>& HomeControls() {
         v.push_back({GC::CHECK, IDC_HOME_MEMWARN,  {340,446,448,472}, L"内存告警", NULL});
         v.push_back({GC::CHECK, IDC_HOME_QUIET, {20,482,210,510}, L"夜间免打扰", NULL});
         v.push_back({GC::LABEL, 0, {240,484,448,508}, L"安静时段 23:00–07:00", NULL});
-        v.push_back({GC::BUTTON, IDC_HOME_CLEANDISK, {20,516,300,546}, L"清理C盘", NULL});
+        v.push_back({GC::BUTTON, IDC_HOME_CLEANDISK, {20,516,220,546}, L"清理C盘", NULL});
+        // build29.9+ 第六轮：「网页跳转」放这里（邮件里的网址 / AI 打开的网址走哪儿）
+        v.push_back({GC::BUTTON, IDM_WEBMODE, {228,516,440,546}, L"", NULL});
         v.push_back({GC::LABEL, 0, {150,554,330,580}, kAppVerStr, NULL});
         return v;
     }
@@ -6227,7 +6229,9 @@ static const std::vector<GlassCtrl>& HomeControls() {
         RECT btn = rowRect(cr, 2, 4);
         btn.right = btn.left + 190;
         v.push_back({GC::BUTTON, IDC_HOME_CLEANDISK, btn, L"清理C盘", NULL});
-        v.push_back({GC::LABEL, 0, rowRect(cr, 3, 4), L"卡顿时可先清理磁盘缓存", NULL});
+        RECT btn2 = rowRect(cr, 3, 4);                // build29.9+ 第六轮：网页跳转挪到大橘的家里
+        btn2.right = btn2.left + 250;
+        v.push_back({GC::BUTTON, IDM_WEBMODE, btn2, L"", NULL});
     }
 
     // 版本号：面板左下角（统一取 kAppVerStr，避免以后升版漏改这里）
@@ -6689,6 +6693,9 @@ static HWND g_mailListWnd = NULL, g_mailViewWnd = NULL;
 static bool g_mailFetching = false;
 static bool g_mailSpamHide = true;     // 列表窗默认把判为广告的邮件收起来（第五轮：广告拦截）
 static bool g_mailSpamOn   = true;     // 广告拦截总开关
+// build29.9+ 第六轮：大橘邮箱只有一个主窗（三个页签：看邮箱 / 发邮件 / 设置），点菜单直接开它
+static int g_mailTab = 0;              // 0=看邮箱 1=发邮件 2=设置
+static std::wstring g_mcTo, g_mcSubj, g_mcBody, g_mcStatus;   // 发邮件页的三个输入 + 状态行
 // build29.9+ 第五轮：两个邮件窗口都是可缩放的真窗口，控件表按当前客户区重排
 static int g_mvW = 640, g_mvH = 560, g_mvRows = 16;   // 读信窗
 static int g_mlW = 560, g_mlH = 420, g_mlRows = 8;    // 列表窗
@@ -6731,26 +6738,77 @@ static std::wstring MailListTitleText() {
     if (lab.size() > 2 && lab.compare(0, 2, L"● ") == 0) lab = lab.substr(2);
     return L"大橘邮箱 · 最近邮件（" + lab + L"）";
 }
-// 列表窗控件：随窗口尺寸重排（行数按高度算，最多 12 行；右上三钮固定 46×30）
+// build29.9+ 第六轮：大橘邮箱主窗（一个窗三个页签：看邮箱 / 发邮件 / 设置），全部控件按窗口尺寸重排
 static const std::vector<GlassCtrl>& MailListControls() {
     static std::vector<GlassCtrl> v;
     v.clear();
-    int W = g_mlW, H = g_mlH;
-    const int TITLE_H = 40, ROW_H = 34, BOTTOM = 52;
-    int rowsTop = 76;
-    int rows = (H - BOTTOM - rowsTop) / ROW_H;
-    if (rows > IDC_ML_ROWMAX2) rows = IDC_ML_ROWMAX2;
-    if (rows < 3) rows = 3;
-    g_mlRows = rows;
+    int W = (g_mlW > 500) ? g_mlW : 900;
+    int H = (g_mlH > 380) ? g_mlH : 640;
+    if (W < 760) W = 760;
+    if (H < 560) H = 560;
+    const int BOTTOM = 52, ROW_H = 34;
     v.push_back({GC::LABEL,  IDC_ML_TITLE,  {20,8,W-180,38}, L"", NULL});
     v.push_back({GC::BUTTON, IDC_ML_MIN,    {W-168,8,W-124,38}, L"—", NULL});
     v.push_back({GC::BUTTON, IDC_ML_MAX,    {W-118,8,W-74,38},  L"□", NULL});
     v.push_back({GC::BUTTON, IDC_ML_CLOSE,  {W-68,8,W-20,38},   L"✕", NULL});
-    v.push_back({GC::LABEL,  IDC_ML_STATUS, {20,42,W-180,66}, L"", NULL});
-    for (int i = 0; i < rows; ++i)
-        v.push_back({GC::BUTTON, IDC_ML_ROW0 + i, {20, rowsTop + i * ROW_H, W - 20, rowsTop + 30 + i * ROW_H}, L"", NULL});
-    v.push_back({GC::BUTTON, IDC_ML_REFRESH,  {20,H-BOTTOM,168,H-18}, L"刷新（去收一次）", NULL});
-    v.push_back({GC::BUTTON, IDC_ML_SPAMSHOW, {178,H-BOTTOM,330,H-18}, L"", NULL});
+    // 页签条
+    int tabW = (W - 40) / 3;
+    v.push_back({GC::BUTTON, IDC_MAILTAB_LIST, {20,44,20+tabW-8,74}, L"", NULL});
+    v.push_back({GC::BUTTON, IDC_MAILTAB_COMP, {20+tabW,44,20+tabW*2-8,74}, L"", NULL});
+    v.push_back({GC::BUTTON, IDC_MAILTAB_SET,  {20+tabW*2,44,W-20,74}, L"", NULL});
+
+    if (g_mailTab == 0) {                       // ---------- 看邮箱 ----------
+        v.push_back({GC::LABEL, IDC_ML_STATUS, {20,80,W-20,104}, L"", NULL});
+        int rowsTop = 112;
+        int rows = (H - BOTTOM - rowsTop) / ROW_H;
+        if (rows > IDC_ML_ROWMAX2) rows = IDC_ML_ROWMAX2;
+        if (rows < 3) rows = 3;
+        g_mlRows = rows;
+        for (int i = 0; i < rows; ++i)
+            v.push_back({GC::BUTTON, IDC_ML_ROW0 + i, {20, rowsTop + i * ROW_H, W - 20, rowsTop + 30 + i * ROW_H}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_ML_REFRESH,  {20,H-BOTTOM,168,H-18}, L"刷新（去收一次）", NULL});
+        v.push_back({GC::BUTTON, IDC_ML_SPAMSHOW, {178,H-BOTTOM,330,H-18}, L"", NULL});
+    } else if (g_mailTab == 1) {                // ---------- 发邮件 ----------
+        v.push_back({GC::LABEL, 0,            {20,88,150,112}, L"收件人", NULL});
+        v.push_back({GC::BUTTON, IDC_MC_TO,   {156,88,W-20,112}, L"", NULL});
+        v.push_back({GC::LABEL, 0,            {20,116,150,140}, L"主题", NULL});
+        v.push_back({GC::BUTTON, IDC_MC_SUBJ, {156,116,W-20,140}, L"", NULL});
+        v.push_back({GC::LABEL, 0,            {20,144,150,168}, L"正文", NULL});
+        v.push_back({GC::BUTTON, IDC_MC_BODY, {156,144,W-20,H-176}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MC_SEND, {20,H-170,220,H-138}, L"发送", NULL});
+        v.push_back({GC::LABEL,  IDC_MC_STATUS, {232,H-170,W-20,H-138}, L"", NULL});
+        v.push_back({GC::LABEL, 0, {20,H-130,W-20,H-104}, L"发信走「设置」页里的 SMTP 服务器和授权码；正文可以换行", NULL});
+    } else {                                    // ---------- 设置 ----------
+        int w3 = (W - 40 - 12) / 3;
+        v.push_back({GC::BUTTON, IDC_MAIL_ACC0, {20,88,20+w3,116}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_ACC1, {26+w3,88,26+w3*2,116}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_ACC2, {32+w3*2,88,W-20,116}, L"", NULL});
+        int pw = (W - 40 - 30) / 6;
+        v.push_back({GC::BUTTON, IDC_MAIL_P_QQ,     {20,120,20+pw-4,148}, L"QQ邮箱", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_P_163,    {20+pw,120,20+pw*2-4,148}, L"163邮箱", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_P_126,    {20+pw*2,120,20+pw*3-4,148}, L"126邮箱", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_P_OL,     {20+pw*3,120,20+pw*4-4,148}, L"Outlook", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_P_GMAIL,  {20+pw*4,120,20+pw*5-4,148}, L"Gmail", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_P_CUSTOM, {20+pw*5,120,W-20,148}, L"自定义", NULL});
+        v.push_back({GC::LABEL,  0, {20,154,150,178}, L"邮箱地址", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_ADDR, {156,154,W-20,178}, L"", NULL});
+        v.push_back({GC::LABEL,  0, {20,182,150,206}, L"授权码", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_PASS, {156,182,W-20,206}, L"", NULL});
+        v.push_back({GC::LABEL,  0, {20,210,150,234}, L"收信 IMAP", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_HOST, {156,210,W/2+10,234}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_PORT, {W/2+18,210,W-20,234}, L"", NULL});
+        v.push_back({GC::LABEL,  0, {20,238,150,262}, L"发信 SMTP", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_SMTP, {156,238,W/2+10,262}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_SMTP_PORT, {W/2+18,238,W-20,262}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_TOGGLE, {20,268,W-20,296}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_SPAM,    {20,302,W/2+10,330}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_SPAMAPI, {W/2+18,302,W-20,330}, L"", NULL});
+        v.push_back({GC::LABEL,  IDC_MAIL_STATUS, {20,336,W-20,360}, L"", NULL});
+        v.push_back({GC::LABEL,  IDC_MAIL_LAST,   {20,362,W-20,386}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_CHECK,  {20,392,240,424}, L"检查新邮件", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_SAVE,   {248,392,560,424}, L"保存并记住", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_ACCDEL, {568,392,W-20,424}, L"删除本账户", NULL});
+    }
     return v;
 }
 // 读信窗控件：正文区随窗口长高、折行宽度随窗口变宽，链接行与底排贴着下边
@@ -6966,6 +7024,9 @@ static std::wstring* MailEditPtr(int id) {
     if (id == IDC_MAIL_SMTP) return &g_mailSmtpHost;
     if (id == IDC_MAIL_PORT) return &g_mailPortTxt;
     if (id == IDC_MAIL_SMTP_PORT) return &g_mailSmtpPortTxt;
+    if (id == IDC_MC_TO) return &g_mcTo;              // build29.9+ 第六轮：发邮件三格也能 Ctrl+C/V
+    if (id == IDC_MC_SUBJ) return &g_mcSubj;
+    if (id == IDC_MC_BODY) return &g_mcBody;
     return NULL;
 }
 // 端口格只吃数字
@@ -7014,9 +7075,8 @@ static const std::vector<GlassCtrl>& MenuControls() {
         v.push_back({GC::BUTTON, IDM_VOICE,  {20,476,440,506}, L"", NULL});    // 动态：人声播报：开
         // build29.9+：再一行「大橘邮箱」；退出继续下移，高度 568 → 604
         v.push_back({GC::BUTTON, IDM_MAIL,   {20,512,440,542}, L"", NULL});    // 动态：大橘邮箱：未读 N
-        // build29.9+：再一行「网页跳转」（默认大橘内部浏览器）；退出继续下移，高度 604 → 640
-        v.push_back({GC::BUTTON, IDM_WEBMODE, {20,548,440,578}, L"", NULL});   // 动态：网页跳转：…
-        v.push_back({GC::BUTTON, IDM_EXIT,   {20,584,440,618}, L"退出", NULL});   // 跨两列底部
+        // build29.9+ 第六轮：「网页跳转」挪进「大橘的家」，菜单里这格收回，退出上移，高度 640 → 604
+        v.push_back({GC::BUTTON, IDM_EXIT,   {20,548,440,582}, L"退出", NULL});   // 跨两列底部
         v.push_back({GC::BUTTON, IDC_MENU_CLOSE, {416,15,442,41}, L"", NULL});   // 右上角圆形关闭钮
     }
     return v;
@@ -8484,6 +8544,77 @@ static void MailListRefresh(bool manual) {
     if (manual) ShowBubble(L"邮件拉好了，点一封看全文", 130);
     if (g_mailListWnd) RenderGlassSheet(g_mailListWnd);
 }
+// ---------- build29.9+ 第六轮：发邮件（SMTP 走 curl，和收信共用同一套账号/授权码） ----------
+static std::string MailB64Enc(const std::string& in) {
+    static const char* tb = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out; int val = 0, bits = -6;
+    for (unsigned char c : in) {
+        val = (val << 8) | (int)c; bits += 8;
+        while (bits >= 0) { out.push_back(tb[(val >> bits) & 0x3F]); bits -= 6; }
+    }
+    if (bits > -6) out.push_back(tb[((val << 8) >> (bits + 8)) & 0x3F]);
+    while (out.size() % 4) out.push_back('=');
+    return out;
+}
+static bool MailSend(const std::wstring& to, const std::wstring& subj, const std::wstring& body, std::wstring& why) {
+    if (g_mailAddr.empty() || g_mailPass.empty() || g_mailSmtpHost.empty()) {
+        why = L"先在「设置」页填好邮箱地址、授权码和 SMTP 服务器（填完点保存）";
+        return false;
+    }
+    if (to.find(L'@') == std::wstring::npos) { why = L"收件人不像邮箱地址（要带 @）"; return false; }
+    std::wstring eml = DP(L"mail_send.eml"), cfg = DP(L"mail_send.tmp"), outp = DP(L"mail_send_out.tmp");
+    {
+        std::string m;
+        m += "From: <" + MailUtf8(g_mailAddr) + ">\r\n";
+        m += "To: <" + MailUtf8(to) + ">\r\n";
+        m += "Subject: =?UTF-8?B?" + MailB64Enc(MailUtf8(subj.empty() ? L"（无主题）" : subj)) + "?=\r\n";
+        m += "MIME-Version: 1.0\r\n";
+        m += "Content-Type: text/plain; charset=utf-8\r\n";
+        m += "Content-Transfer-Encoding: 8bit\r\n";
+        m += "\r\n";
+        std::string b = MailUtf8(body);
+        for (size_t i = 0; i < b.size(); ++i) {
+            if (b[i] == '\n' && (i == 0 || b[i - 1] != '\r')) m += "\r\n";
+            else if (b[i] != '\r') m += b[i];
+        }
+        m += "\r\n";
+        HANDLE h = CreateFileW(eml.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) { why = L"临时文件写不进去"; return false; }
+        DWORD wr = 0; WriteFile(h, m.data(), (DWORD)m.size(), &wr, NULL); CloseHandle(h);
+    }
+    {
+        std::string c;
+        c += "url = \"smtps://" + MailUtf8(g_mailSmtpHost) + ":" + std::to_string(g_mailSmtpPort) + "\"\r\n";
+        std::string u = MailUtf8(g_mailAddr) + ":" + MailUtf8(g_mailPass);
+        std::string esc;
+        for (char ch : u) { if (ch == '"' || ch == '\\') esc += '\\'; esc += ch; }
+        c += "user = \"" + esc + "\"\r\n";
+        c += "mail-from = \"" + MailUtf8(g_mailAddr) + "\"\r\n";
+        c += "mail-rcpt = \"" + MailUtf8(to) + "\"\r\n";
+        c += "upload-file = \"" + MailUtf8(eml) + "\"\r\n";
+        c += "silent\r\nmax-time = 45\r\n";
+        HANDLE h = CreateFileW(cfg.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) { DeleteFileW(eml.c_str()); why = L"临时文件写不进去"; return false; }
+        DWORD wr = 0; WriteFile(h, c.data(), (DWORD)c.size(), &wr, NULL); CloseHandle(h);
+    }
+    DWORD code = 0; std::wstring err;
+    bool ran = MailRun(cfg, outp, code, err);
+    std::string raw = MailReadFile(outp);
+    DeleteFileW(cfg.c_str()); DeleteFileW(eml.c_str());       // 里面有明文授权码和正文，用完就删
+    DeleteFileW(outp.c_str());
+    if (!ran) { why = L"发不出去：" + err; return false; }
+    if (code != 0) {
+        std::string low = raw;
+        for (auto& ch : low) ch = (char)tolower((unsigned char)ch);
+        if (low.find("auth") != std::string::npos || low.find("535") != std::string::npos)
+            why = L"服务器拒了授权码（SMTP 要用邮箱的授权码，不是登录密码）";
+        else if (low.find("resolve") != std::string::npos) why = L"连不上 SMTP 服务器（域名或网络不对）";
+        else why = L"发送失败，退出码 " + std::to_wstring(code);
+        return false;
+    }
+    return true;
+}
+
 // 点开某一封：正文优先用内存，其次本地缓存
 static void MailExtractLinks(const std::wstring& body, std::vector<std::wstring>& out) {
     out.clear();
@@ -8583,8 +8714,7 @@ static int WebModeGet() {
     return g_webMode;
 }
 static std::wstring WebModeText() {
-    return WebModeGet() == 1 ? L"网页跳转：系统浏览器（点一下改回内部）"
-                             : L"网页跳转：大橘内部浏览器（默认）";
+    return WebModeGet() == 1 ? L"网页跳转：系统浏览器" : L"网页跳转：大橘浏览器";
 }
 static void OpenWebUrl(const std::wstring& url) {
     if (url.empty()) return;
@@ -10094,9 +10224,39 @@ static void RenderGlassSheet(HWND hwnd) {
                 GlassCtrl t = c; t.text = MailRowText(ri); DrawGlassCtrl(g, t); continue;
             }
             if (kind == SheetKind::MAILLIST && c.id == IDC_ML_TITLE) {
-                GlassCtrl t = c; t.text = MailListTitleText(); DrawGlassCtrl(g, t);
-                { std::wstring dbg = L"title=[" + t.text + L"]\n"; WriteUtf8File(L"C:\\Temp\\mail_dbg.txt", dbg); }
-                continue;
+                GlassCtrl t = c; t.text = L"大橘邮箱（" + MailAccLabel(g_mailAcc) + L"）"; DrawGlassCtrl(g, t); continue;
+            }
+            if (kind == SheetKind::MAILLIST && (c.id == IDC_MAILTAB_LIST || c.id == IDC_MAILTAB_COMP || c.id == IDC_MAILTAB_SET)) {
+                int ti = c.id - IDC_MAILTAB_LIST;
+                std::wstring tx = ti == 0 ? L"看邮箱" : (ti == 1 ? L"发邮件" : L"设置");
+                if (ti == g_mailTab) tx = L"● " + tx;
+                GlassCtrl t = c; t.text = tx; DrawGlassCtrl(g, t); continue;
+            }
+            if (kind == SheetKind::MAILLIST && (c.id == IDC_MC_TO || c.id == IDC_MC_SUBJ || c.id == IDC_MC_BODY)) {
+                GlassCtrl t = c;
+                t.text = (c.id == IDC_MC_TO) ? (g_mcTo.empty() ? L"（填收件人）" : g_mcTo)
+                       : (c.id == IDC_MC_SUBJ) ? (g_mcSubj.empty() ? L"（填主题）" : g_mcSubj)
+                       : (g_mcBody.empty() ? L"（写正文，可换行）" : g_mcBody);
+                DrawGlassCtrl(g, t); continue;
+            }
+            if (kind == SheetKind::MAILLIST && c.id == IDC_MC_STATUS) {
+                GlassCtrl t = c; t.text = g_mcStatus; DrawGlassCtrl(g, t); continue;
+            }
+            // 设置页复用邮箱面板那套动态文字（同一批 id，同一个落盘逻辑）
+            if (kind == SheetKind::MAILLIST && (c.id == IDC_MAIL_ADDR || c.id == IDC_MAIL_PASS || c.id == IDC_MAIL_HOST
+                                                || c.id == IDC_MAIL_PORT || c.id == IDC_MAIL_TOGGLE
+                                                || c.id == IDC_MAIL_SMTP || c.id == IDC_MAIL_SMTP_PORT
+                                                || c.id == IDC_MAIL_STATUS || c.id == IDC_MAIL_LAST)) {
+                GlassCtrl t = c; t.text = MailFieldText(c.id); DrawGlassCtrl(g, t); continue;
+            }
+            if (kind == SheetKind::MAILLIST && c.id >= IDC_MAIL_ACC0 && c.id <= IDC_MAIL_ACC2) {
+                GlassCtrl t = c; t.text = MailAccLabel(c.id - IDC_MAIL_ACC0); DrawGlassCtrl(g, t); continue;
+            }
+            if (kind == SheetKind::MAILLIST && c.id == IDC_MAIL_SPAM) {
+                GlassCtrl t = c; t.text = MailSpamText(); DrawGlassCtrl(g, t); continue;
+            }
+            if (kind == SheetKind::MAILLIST && c.id == IDC_MAIL_SPAMAPI) {
+                GlassCtrl t = c; t.text = MailSpamApiText(); DrawGlassCtrl(g, t); continue;
             }
             if (kind == SheetKind::MAILLIST && c.id == IDC_ML_SPAMSHOW) {
                 GlassCtrl t = c; t.text = g_mailSpamHide ? L"显示广告" : L"隐藏广告";
@@ -10129,8 +10289,10 @@ static void RenderGlassSheet(HWND hwnd) {
                 if (lb.empty()) continue;                     // 这封没那么多网址：不画空按钮
                 GlassCtrl t = c; t.text = lb; DrawGlassCtrl(g, t); continue;
             }
-            if (kind == SheetKind::MENU && c.id == IDM_MAIL) { GlassCtrl t = c; t.text = L"大橘邮箱（新邮件提醒）"; DrawGlassCtrl(g, t); continue; }
-            if (kind == SheetKind::MENU && c.id == IDM_WEBMODE) { GlassCtrl t = c; t.text = WebModeText(); DrawGlassCtrl(g, t); continue; }
+            if (kind == SheetKind::MENU && c.id == IDM_MAIL) {
+                GlassCtrl t = c; t.text = L"大橘邮箱（看信 · 写信 · 设置）"; DrawGlassCtrl(g, t); continue;
+            }
+            if (kind == SheetKind::HOME && c.id == IDM_WEBMODE) { GlassCtrl t = c; t.text = WebModeText(); DrawGlassCtrl(g, t); continue; }
             // build29.8：菜单里“文字动态”的几格必须就地 continue。
             // 原来这里写成独立 if + 另一条 if/else 链，第一遍画上文字后，第二遍又用空文字重画，
             // 结果「停止走动 / 好感度 / 专注档位 / 番茄钟」全部显示成空白按钮。
@@ -10488,13 +10650,21 @@ static void CreateVoiceSheet() {
     if (g_ttsWnd) { SetForegroundWindow(g_ttsWnd); return; }
     g_ttsWnd = CreateGlassSheet(L"大橘语音", 460, 460, SheetKind::VOICE);
 }
-// build29.9+：菜单「大橘邮箱」→ 填账号/授权码、手动检查、看最近一封
+static void CreateMailListSheet();      // 定义在后面（主窗创建）
+// build29.9+ 第六轮：菜单「大橘邮箱」不再弹小配置窗，直接开主窗（看邮箱 / 发邮件 / 设置三页）
 static void CreateMailSheet() {
-    if (g_mailWnd) { SetForegroundWindow(g_mailWnd); return; }
-    int acc = RegGetStrInt(L"MailAcc", 0);            // 第五轮：记住上次用哪个账户
+    if (g_mailListWnd && IsWindow(g_mailListWnd)) {
+        g_mailTab = 0;
+        ShowWindow(g_mailListWnd, SW_SHOW);
+        SetForegroundWindow(g_mailListWnd);
+        RenderGlassSheet(g_mailListWnd);
+        return;
+    }
+    int acc = RegGetStrInt(L"MailAcc", 0);
     g_mailAcc = (acc >= 0 && acc <= 2) ? acc : 0;
     MailLoad();
-    g_mailWnd = CreateGlassSheet(L"大橘邮箱", 460, 470, SheetKind::MAIL);
+    if (g_mailItems.empty()) MailListLoadCache();
+    CreateMailListSheet();
 }
 // build29.9+：Ctrl+Alt+Q → 一句话速记窗（只有一个输入格）
 static void CreateQuickNoteSheet() {
@@ -10527,6 +10697,8 @@ static RECT MailWinRestoreRect(const wchar_t* kindName, int defW, int defH, int&
     int w = MailWinGeomGet(kindName, L"W", defW);
     int h = MailWinGeomGet(kindName, L"H", defH);
     if (w < 420) w = defW; if (h < 320) h = defH;
+    // build29.9+ 第六轮：主窗现在要放设置/写信两页，旧记忆里的 560×430 太小，抬到最小可用尺寸
+    if (defW >= 860) { if (w < 780) w = defW; if (h < 580) h = defH; }
     if (w > wa.right - wa.left) w = wa.right - wa.left;
     if (h > wa.bottom - wa.top) h = wa.bottom - wa.top;
     int x = MailWinGeomGet(kindName, L"X", -100000);
@@ -10585,10 +10757,17 @@ static HWND CreateMailSheetWindow(LPCWSTR title, int defW, int defH, SheetKind k
     return wnd;
 }
 static void CreateMailListSheet() {
-    if (g_mailListWnd && IsWindow(g_mailListWnd)) { ShowWindow(g_mailListWnd, SW_SHOW); SetForegroundWindow(g_mailListWnd); return; }
+    if (g_mailListWnd && IsWindow(g_mailListWnd)) {
+        g_mailTab = 0;                                   // 再点一次菜单：回到「看邮箱」页
+        ShowWindow(g_mailListWnd, SW_SHOW); SetForegroundWindow(g_mailListWnd);
+        RenderGlassSheet(g_mailListWnd);
+        return;
+    }
     MailListLoadCache();                       // 先摆上次拉到的结果，断网也能翻
-    g_mailListWnd = CreateMailSheetWindow(L"大橘邮箱 · 列表", 560, 430, SheetKind::MAILLIST,
+    g_mailTab = 0;
+    g_mailListWnd = CreateMailSheetWindow(L"大橘邮箱", 900, 640, SheetKind::MAILLIST,
                                           L"List", g_mlPrev, g_mlMax);
+    g_mailWnd = g_mailListWnd;                 // 后台轮询/状态刷新统一走这个主窗
 }
 static void CreateMailViewSheet() {
     if (g_mailSel < 0 || g_mailSel >= (int)g_mailItems.size()) { ShowBubble(L"先点一封邮件", 100); return; }
@@ -10624,11 +10803,87 @@ static void MailToggleMax(HWND hwnd, bool isView) {
     MailWinRemember(isView ? L"View" : L"List", hwnd, flag);
 }
 
+// ---------- build29.9+ 第六轮：设置页点击（主窗「设置」页和旧小窗共用一套逻辑） ----------
+// 返回 true = 这个 id 已被处理
+static bool MailSettingsClick(HWND hwnd, int id) {
+    if (id == IDC_MAIL_ADDR || id == IDC_MAIL_PASS || id == IDC_MAIL_HOST || id == IDC_MAIL_PORT
+        || id == IDC_MAIL_SMTP || id == IDC_MAIL_SMTP_PORT) {
+        g_editTarget = id; g_focusEdit = hwnd; g_editLen = 0; SetFocus(hwnd);
+        if (id == IDC_MAIL_PORT) g_mailPortTxt = std::to_wstring(g_mailPort);
+        if (id == IDC_MAIL_SMTP_PORT) g_mailSmtpPortTxt = std::to_wstring(g_mailSmtpPort);
+        RenderGlassSheet(hwnd);
+        return true;
+    }
+    if (id == IDC_MAIL_P_QQ || id == IDC_MAIL_P_163 || id == IDC_MAIL_P_126
+        || id == IDC_MAIL_P_OL || id == IDC_MAIL_P_GMAIL || id == IDC_MAIL_P_CUSTOM) {
+        ApplyMailPreset(id);
+        RenderGlassSheet(hwnd);
+        return true;
+    }
+    if (id == IDC_MAIL_TOGGLE) {
+        g_mailOn = !g_mailOn;
+        TtsRegSet(L"MailOn", g_mailOn ? L"1" : L"0");
+        RenderGlassSheet(hwnd);
+        return true;
+    }
+    if (id == IDC_MAIL_SAVE) {
+        g_editTarget = 0;
+        MailSave();
+        g_mailStatus = L"已保存（授权码已用 DPAPI 加密）";
+        ShowBubble(L"记住啦，以后自动帮你看着信箱", 130);
+        RenderGlassSheet(hwnd);
+        return true;
+    }
+    if (id == IDC_MAIL_CHECK) {
+        g_editTarget = 0;
+        MailSave();                        // 检查前先把页面上的值落盘，避免"填了没点保存就不生效"
+        g_mailStatus = L"正在连服务器…";
+        RenderGlassSheet(hwnd);
+        MailCheck(true);
+        return true;
+    }
+    if (id >= IDC_MAIL_ACC0 && id <= IDC_MAIL_ACC2) {
+        int acc = id - IDC_MAIL_ACC0;
+        if (acc == g_mailAcc) { ShowBubble(L"现在就是账户" + std::to_wstring(acc + 1) + L"，改完点「保存并记住」", 120); return true; }
+        MailSave();                                  // 当前账户改过的内容先落盘
+        g_mailAcc = acc;
+        g_editTarget = 0;
+        g_mailItems.clear(); g_mailSel = 0; g_mailStatus.clear(); g_mailListMsg.clear();
+        MailLoad();
+        if (MailAccFilled(acc)) g_mailStatus = L"已切到账户" + std::to_wstring(acc + 1) + L"，点「检查新邮件」或回「看邮箱」刷新";
+        else g_mailStatus = L"账户" + std::to_wstring(acc + 1) + L"是空的：填地址+授权码，点「保存并记住」就算新建";
+        TtsRegSet(L"MailAcc", std::to_wstring(acc).c_str());
+        RenderGlassSheet(hwnd);
+        return true;
+    }
+    if (id == IDC_MAIL_ACCDEL) {
+        MailAccClear(g_mailAcc);
+        g_mailStatus = L"账户" + std::to_wstring(g_mailAcc + 1) + L"已删除（地址/授权码/邮件缓存都清了）";
+        if (g_mailAcc != 0) { g_mailAcc = 0; MailLoad(); TtsRegSet(L"MailAcc", L"0"); }
+        ShowBubble(L"这个账户删掉了", 120);
+        RenderGlassSheet(hwnd);
+        return true;
+    }
+    if (id == IDC_MAIL_SPAM) {
+        g_mailSpamOn = !g_mailSpamOn;
+        TtsRegSet(L"SpamOn", g_mailSpamOn ? L"1" : L"0");
+        g_mailStatus = g_mailSpamOn ? L"广告拦截已开：本地规则先判，命中就收进「广告」里"
+                                    : L"广告拦截已关：所有邮件都照常显示";
+        RenderGlassSheet(hwnd);
+        return true;
+    }
+    if (id == IDC_MAIL_SPAMAPI) {
+        ShowBubble(L"自动拦截现在跑本地规则（发件人/主题/退订密度）；要按语义判得更准得接一个 API（SpamApiUrl/SpamApiKey），接上再开云端判定", 240);
+        return true;
+    }
+    return false;
+}
+
 static void CreateMenuSheet(POINT pt) {
     if (g_menuWnd) { SetForegroundWindow(g_menuWnd); return; }
     // build26：高度 420→460。新增「导入数据」一行（368..398），退出下移到 404..438，下方留 22px 边距。
     // build25.5：右列再补「大橘浏览器」一格（368..398），导入/退出整体下移 36px，高度 460→496
-    int W = 460, H = 640;   // build29.9+：新增「人声播报」「大橘邮箱」「网页跳转」三行，532 → 604 → 640
+    int W = 460, H = 604;   // build29.9+ 第六轮：网页跳转挪进「大橘的家」，640 → 604
     RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
     int cx = wa.left + (wa.right - wa.left - W) / 2;   // 固定显示在屏幕中央，不可移动
     int cy = wa.top + (wa.bottom - wa.top - H) / 2;
@@ -12980,8 +13235,8 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             break;
         case WM_KEYDOWN:
             // build29.9+ 第三轮：邮箱输入格的复制粘贴（Ctrl+C 复制整格、Ctrl+V 粘贴）
-            if (GetSheetKind(hwnd) == SheetKind::MAIL && g_editTarget
-                && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            if ((GetSheetKind(hwnd) == SheetKind::MAIL || GetSheetKind(hwnd) == SheetKind::MAILLIST) && g_editTarget
+                && g_focusEdit == hwnd && (GetKeyState(VK_CONTROL) & 0x8000)) {
                 if (wp == 'C' || wp == 'c') {
                     std::wstring* p = MailEditPtr(g_editTarget);
                     if (p && !p->empty()) CopyClipText(*p) ? ShowBubble(L"已复制这一格的内容", 90)
@@ -13723,6 +13978,14 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                         // 打开系统存储管理（可查看 C 盘用量 + 清理临时文件）
                         ShellExecuteW(NULL, L"open", L"ms-settings:storagesense", NULL, NULL, SW_SHOWNORMAL);
                         break;
+                    case IDM_WEBMODE: {                          // build29.9+ 第六轮：网页跳转开关（从菜单挪进来）
+                        g_webMode = (WebModeGet() == 1) ? 0 : 1;
+                        TtsRegSet(L"WebOpenMode", g_webMode ? L"1" : L"0");
+                        ShowBubble(g_webMode ? L"邮件/AI 里的网址以后交给系统浏览器打开"
+                                             : L"邮件/AI 里的网址以后都在「大橘浏览器」里打开", 160);
+                        RenderGlassSheet(hwnd);
+                        break;
+                    }
                     case IDC_HOME_FEED:
                         if (g_homeMax) g_homeReopenAfterFeed = true;    // build21：大面板吃完自动回来
                         DestroyWindow(hwnd);
@@ -14037,97 +14300,47 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 if (id == IDC_VOICE_CLOSE) { DestroyWindow(hwnd); return 0; }
                 return 0;
             } else if (kind == SheetKind::MAIL) {
-                // build29.9+：邮箱小窗。四个输入格点一下就聚焦，直接敲键盘
-                if (id == IDC_MAIL_ADDR || id == IDC_MAIL_PASS || id == IDC_MAIL_HOST || id == IDC_MAIL_PORT
-                    || id == IDC_MAIL_SMTP || id == IDC_MAIL_SMTP_PORT) {
-                    g_editTarget = id; g_focusEdit = hwnd; g_editLen = 0; SetFocus(hwnd);
-                    if (id == IDC_MAIL_PORT) g_mailPortTxt = std::to_wstring(g_mailPort);
-                    if (id == IDC_MAIL_SMTP_PORT) g_mailSmtpPortTxt = std::to_wstring(g_mailSmtpPort);
-                    RenderGlassSheet(hwnd);
-                    return 0;
-                }
-                if (id == IDC_MAIL_P_QQ || id == IDC_MAIL_P_163 || id == IDC_MAIL_P_126
-                    || id == IDC_MAIL_P_OL || id == IDC_MAIL_P_GMAIL || id == IDC_MAIL_P_CUSTOM) {
-                    ApplyMailPreset(id);
-                    RenderGlassSheet(hwnd);
-                    return 0;
-                }
-                if (id == IDC_MAIL_TOGGLE) {
-                    g_mailOn = !g_mailOn;
-                    TtsRegSet(L"MailOn", g_mailOn ? L"1" : L"0");
-                    RenderGlassSheet(hwnd);
-                    return 0;
-                }
-                if (id == IDC_MAIL_SAVE) {
-                    g_editTarget = 0;
-                    MailSave();
-                    g_mailStatus = L"已保存（授权码已用 DPAPI 加密）";
-                    ShowBubble(L"记住啦，以后自动帮你看着信箱", 130);
-                    RenderGlassSheet(hwnd);
-                    return 0;
-                }
-                if (id == IDC_MAIL_CHECK) {
-                    g_editTarget = 0;
-                    MailSave();                        // 检查前先把面板上的值落盘，避免"填了没点保存就不生效"
-                    g_mailStatus = L"正在连服务器…";
-                    RenderGlassSheet(hwnd);
-                    MailCheck(true);
-                    return 0;
-                }
-                // build29.9+ 第五轮：账户切换 / 新建 / 删除，广告拦截开关
-                if (id >= IDC_MAIL_ACC0 && id <= IDC_MAIL_ACC2) {
-                    int acc = id - IDC_MAIL_ACC0;
-                    if (acc == g_mailAcc) { ShowBubble(L"现在就是账户" + std::to_wstring(acc + 1) + L"，改完点「保存并记住」", 120); return 0; }
-                    MailSave();                                  // 当前账户改过的内容先落盘
-                    g_mailAcc = acc;
-                    g_editTarget = 0;
-                    g_mailItems.clear(); g_mailSel = 0; g_mailStatus.clear(); g_mailListMsg.clear();
-                    MailLoad();
-                    if (MailAccFilled(acc)) g_mailStatus = L"已切到账户" + std::to_wstring(acc + 1) + L"，点「检查新邮件」或「看邮件」";
-                    else g_mailStatus = L"账户" + std::to_wstring(acc + 1) + L"是空的：填地址+授权码，点「保存并记住」就算新建";
-                    TtsRegSet(L"MailAcc", std::to_wstring(acc).c_str());
-                    RenderGlassSheet(hwnd);
-                    return 0;
-                }
-                if (id == IDC_MAIL_ACCDEL) {
-                    MailAccClear(g_mailAcc);
-                    g_mailStatus = L"账户" + std::to_wstring(g_mailAcc + 1) + L"已删除（地址/授权码/邮件缓存都清了）";
-                    if (g_mailAcc != 0) { g_mailAcc = 0; MailLoad(); TtsRegSet(L"MailAcc", L"0"); }
-                    ShowBubble(L"这个账户删掉了", 120);
-                    RenderGlassSheet(hwnd);
-                    return 0;
-                }
-                if (id == IDC_MAIL_SPAM) {
-                    g_mailSpamOn = !g_mailSpamOn;
-                    TtsRegSet(L"SpamOn", g_mailSpamOn ? L"1" : L"0");
-                    g_mailStatus = g_mailSpamOn ? L"广告拦截已开：本地规则先判，命中就收进「广告」里"
-                                                : L"广告拦截已关：所有邮件都照常显示";
-                    RenderGlassSheet(hwnd);
-                    return 0;
-                }
-                if (id == IDC_MAIL_SPAMAPI) {
-                    ShowBubble(L"自动拦截现在跑本地规则（发件人/主题/退订密度）；想按语义判得更准，要接一个 API（SpamApiUrl/SpamApiKey），接上再开云端判定", 240);
-                    return 0;
-                }
-                if (id == IDC_MAIL_CLOSE) { DestroyWindow(hwnd); return 0; }
-                if (id == IDC_MAIL_LIST) {           // build29.9+ 第四轮：看邮件
-                    g_editTarget = 0;
-                    MailSave();                      // 面板上的地址/授权码先落盘，列表要用
-                    CreateMailListSheet();
-                    return 0;
-                }
+                MailSettingsClick(hwnd, id);      // 旧小窗路径：逻辑已搬到共用函数
                 return 0;
             } else if (kind == SheetKind::MAILLIST) {
-                // 邮件列表：点一行 → 开二级窗口看全文
+                // build29.9+ 第六轮：主窗三页签 + 三钮 + 列表行
                 if (id == IDC_ML_MIN) { MailWinRemember(L"List", hwnd, g_mlMax); ShowWindow(hwnd, SW_MINIMIZE); return 0; }
                 if (id == IDC_ML_MAX) { MailToggleMax(hwnd, false); return 0; }
-                if (id == IDC_ML_SPAMSHOW) {
+                if (id == IDC_ML_CLOSE) { MailWinRemember(L"List", hwnd, g_mlMax); DestroyWindow(hwnd); return 0; }
+                if (id == IDC_MAILTAB_LIST || id == IDC_MAILTAB_COMP || id == IDC_MAILTAB_SET) {
+                    g_mailTab = id - IDC_MAILTAB_LIST;
+                    g_editTarget = 0;
+                    if (g_mailTab == 0) MailListLoadCache();
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                }
+                if (g_mailTab == 1) {                 // 发邮件页
+                    if (id == IDC_MC_TO || id == IDC_MC_SUBJ || id == IDC_MC_BODY) {
+                        g_editTarget = id; g_focusEdit = hwnd; g_editLen = 0; SetFocus(hwnd);
+                        RenderGlassSheet(hwnd);
+                        return 0;
+                    }
+                    if (id == IDC_MC_SEND) {
+                        g_editTarget = 0;
+                        g_mcStatus = L"正在发送…";
+                        RenderGlassSheet(hwnd);
+                        std::wstring why;
+                        bool ok = MailSend(g_mcTo, g_mcSubj, g_mcBody, why);
+                        g_mcStatus = ok ? L"发出去了（SMTP 已接收）" : why;
+                        if (ok) { g_mcBody.clear(); g_mcSubj.clear(); g_mcStatus = L"发出去了（SMTP 已接收），正文已清空"; }
+                        ShowBubble(g_mcStatus.c_str(), 200);
+                        RenderGlassSheet(hwnd);
+                        return 0;
+                    }
+                }
+                if (MailSettingsClick(hwnd, id)) return 0;   // 设置页的所有格子
+                if (g_mailTab == 0 && id == IDC_ML_SPAMSHOW) {
                     g_mailSpamHide = !g_mailSpamHide;
                     TtsRegSet(L"SpamHide", g_mailSpamHide ? L"1" : L"0");
                     RenderGlassSheet(hwnd);
                     return 0;
                 }
-                if (id >= IDC_ML_ROW0 && id < IDC_ML_ROW0 + IDC_ML_ROWMAX2) {
+                if (g_mailTab == 0 && id >= IDC_ML_ROW0 && id < IDC_ML_ROW0 + IDC_ML_ROWMAX2) {
                     int row = id - IDC_ML_ROW0;
                     std::vector<int> vis = MailVisibleIdx();
                     if (row >= (int)vis.size()) { ShowBubble(L"这一行还没有邮件，点「刷新」收一次", 110); return 0; }
@@ -14135,8 +14348,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     CreateMailViewSheet();
                     return 0;
                 }
-                if (id == IDC_ML_REFRESH) { MailListRefresh(true); return 0; }
-                if (id == IDC_ML_CLOSE)   { MailWinRemember(L"List", hwnd, g_mlMax); DestroyWindow(hwnd); return 0; }
+                if (g_mailTab == 0 && id == IDC_ML_REFRESH) { MailListRefresh(true); return 0; }
                 return 0;
             } else if (kind == SheetKind::MAILVIEW) {
                 if (id == IDC_MV_MIN) { MailWinRemember(L"View", hwnd, g_mvMax); ShowWindow(hwnd, SW_MINIMIZE); return 0; }
@@ -14309,14 +14521,6 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                         case IDM_VOLUME: CreateVolSheet(); break;
                         case IDM_VOICE:  CreateVoiceSheet(); break;
                         case IDM_MAIL:   CreateMailSheet(); break;    // build29.9+：大橘邮箱
-                        case IDM_WEBMODE: {                            // build29.9+ 第四轮：网页跳转开关
-                            g_webMode = (WebModeGet() == 1) ? 0 : 1;
-                            TtsRegSet(L"WebOpenMode", g_webMode ? L"1" : L"0");
-                            ShowBubble(g_webMode ? L"以后网页跳到系统浏览器打开"
-                                                 : L"以后网页都留在「大橘浏览器」里打开", 130);
-                            RenderGlassSheet(hwnd);
-                            break;
-                        }
                         case IDM_VOL0: case IDM_VOL1: case IDM_VOL2: case IDM_VOL3: {   // 兼容旧 ID
                             int lv = (id == IDM_VOL0) ? 0 : (id == IDM_VOL1 ? 1 : (id == IDM_VOL2 ? 2 : 3));
                             ApplyVolLevel(lv, true);
@@ -14468,9 +14672,10 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 else if (ch >= 32 && g_quickText.size() < 200) g_quickText += ch;
                 RenderGlassSheet(hwnd); return 0;
             }
-            if (k == SheetKind::MAIL && (g_editTarget == IDC_MAIL_ADDR || g_editTarget == IDC_MAIL_PASS
-                                         || g_editTarget == IDC_MAIL_HOST || g_editTarget == IDC_MAIL_PORT
-                                         || g_editTarget == IDC_MAIL_SMTP || g_editTarget == IDC_MAIL_SMTP_PORT)) {
+            if ((k == SheetKind::MAIL || k == SheetKind::MAILLIST) && g_focusEdit == hwnd
+                && (g_editTarget == IDC_MAIL_ADDR || g_editTarget == IDC_MAIL_PASS
+                    || g_editTarget == IDC_MAIL_HOST || g_editTarget == IDC_MAIL_PORT
+                    || g_editTarget == IDC_MAIL_SMTP || g_editTarget == IDC_MAIL_SMTP_PORT)) {
                 // build29.9+：邮箱输入格的键盘输入（含发信 SMTP 两格）
                 wchar_t ch = (wchar_t)wp;
                 if (ch == 13) {   // 回车：地址框按所选服务商把 @域名 补上，其它框当作收尾
@@ -14503,6 +14708,17 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     if (ch == 8) { if (!dst->empty()) dst->pop_back(); }
                     else if (ch >= 32 && dst->size() < 96) *dst += ch;
                 }
+                RenderGlassSheet(hwnd); return 0;
+            }
+            // build29.9+ 第六轮：发邮件页三个输入框（正文里回车当换行）
+            if (k == SheetKind::MAILLIST && g_focusEdit == hwnd
+                && (g_editTarget == IDC_MC_TO || g_editTarget == IDC_MC_SUBJ || g_editTarget == IDC_MC_BODY)) {
+                wchar_t ch = (wchar_t)wp;
+                std::wstring* dst = (g_editTarget == IDC_MC_TO) ? &g_mcTo
+                                  : (g_editTarget == IDC_MC_SUBJ) ? &g_mcSubj : &g_mcBody;
+                if (ch == 13) { if (g_editTarget == IDC_MC_BODY) *dst += L'\n'; }   // 正文可换行，其它两格回车只收尾
+                else if (ch == 8) { if (!dst->empty()) dst->pop_back(); }
+                else if (ch >= 32) { if (dst->size() < (g_editTarget == IDC_MC_BODY ? 2000u : 120u)) *dst += ch; }
                 RenderGlassSheet(hwnd); return 0;
             }
             if (g_editTarget == IDC_CAL_NOTE) {              // 日历备注输入

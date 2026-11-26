@@ -337,7 +337,7 @@
 // 大橘邮箱 · 邮件列表窗与读信窗（build29.9+ 第四轮）
 #define IDM_WEBMODE       242   // 大橘菜单 → 网页跳转：大橘内部浏览器（默认）/ 系统默认浏览器
 #define IDC_MAIL_LIST     3268  // 邮箱面板 → 看邮件（打开邮件列表窗）
-#define IDC_ML_ROW0       3280  // 列表中一行一封（3280..3287）
+#define IDC_ML_ROW0       3400  // 列表中一行一封（3400..3411；原先 3280 段与标题/状态/刷新 撞号，已挪开）
 #define IDC_ML_ROWMAX     8
 #define IDC_ML_STATUS     3290
 #define IDC_ML_TITLE      3289  // 列表窗标题（带当前账户名）
@@ -369,6 +369,15 @@
 // 广告邮件自动拦截
 #define IDC_MAIL_SPAM     3330  // 邮箱面板：广告拦截开关
 #define IDC_MAIL_SPAMAPI  3331  // 邮箱面板：接入 AI 过滤（需 API Key）
+// build29.9+ 第六轮：大橘邮箱主窗三个页签（看邮箱 / 发邮件 / 设置）
+#define IDC_MAILTAB_LIST  3413
+#define IDC_MAILTAB_COMP  3414
+#define IDC_MAILTAB_SET   3415
+#define IDC_MC_TO         3416  // 发邮件：收件人
+#define IDC_MC_SUBJ       3417  // 发邮件：主题
+#define IDC_MC_BODY       3418  // 发邮件：正文
+#define IDC_MC_SEND       3419  // 发邮件：发送
+#define IDC_MC_STATUS     3420  // 发邮件：状态行
 #endif
 
 
