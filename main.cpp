@@ -7925,7 +7925,15 @@ static void MailLoad() {
     int p = 0; for (wchar_t c : port) if (c >= L'0' && c <= L'9') p = p * 10 + (c - L'0');
     if (p > 0) g_mailPort = p;
     g_mailOn = RegGetStrInt(L"MailOn", 1) != 0;
-    swprintf(k, 40, L"MailSmtpHost%s", MailAccSuffix(g_mailAcc)); g_mailSmtpHost = TtsRegStr(k, L"smtp.qq.com");
+    swprintf(k, 40, L"MailPreset%s", MailAccSuffix(g_mailAcc)); g_mailPresetName = TtsRegStr(k, L"QQ邮箱");
+    swprintf(k, 40, L"MailSmtpHost%s", MailAccSuffix(g_mailAcc)); g_mailSmtpHost = TtsRegStr(k, L"");
+    if (g_mailSmtpHost.empty()) {                      // 新账户没填过 SMTP：按选的服务商补一个默认
+        if (g_mailPresetName.find(L"163") != std::wstring::npos)      g_mailSmtpHost = L"smtp.163.com";
+        else if (g_mailPresetName.find(L"126") != std::wstring::npos) g_mailSmtpHost = L"smtp.126.com";
+        else if (g_mailPresetName.find(L"Outlook") != std::wstring::npos) g_mailSmtpHost = L"smtp.office365.com";
+        else if (g_mailPresetName.find(L"Gmail") != std::wstring::npos) g_mailSmtpHost = L"smtp.gmail.com";
+        else g_mailSmtpHost = L"smtp.qq.com";
+    }
     swprintf(k, 40, L"MailSmtpPort%s", MailAccSuffix(g_mailAcc));
     std::wstring sp = TtsRegStr(k, L"465");
     int spv = 0; for (wchar_t c : sp) if (c >= L'0' && c <= L'9') spv = spv * 10 + (c - L'0');
@@ -8543,9 +8551,9 @@ static std::wstring MailSpamText() {
 static std::wstring MailSpamApiText() {
     std::wstring u = TtsRegStr(L"SpamApiUrl", L"");
     std::wstring k = TtsRegStr(L"SpamApiKey", L"");
-    if (u.empty()) return L"接入 AI 过滤（需 API，未配置）";
-    if (k.empty()) return L"接入 AI 过滤（有地址，缺 Key）";
-    return L"AI 过滤：已配置（云端判定未开）";
+    if (u.empty()) return L"AI 过滤：未接 API";
+    if (k.empty()) return L"AI 过滤：缺 API Key";
+    return L"AI 过滤：已配置";
 }
 
 static void MailBodyLoad(int idx) {
@@ -10086,7 +10094,9 @@ static void RenderGlassSheet(HWND hwnd) {
                 GlassCtrl t = c; t.text = MailRowText(ri); DrawGlassCtrl(g, t); continue;
             }
             if (kind == SheetKind::MAILLIST && c.id == IDC_ML_TITLE) {
-                GlassCtrl t = c; t.text = MailListTitleText(); DrawGlassCtrl(g, t); continue;
+                GlassCtrl t = c; t.text = MailListTitleText(); DrawGlassCtrl(g, t);
+                { std::wstring dbg = L"title=[" + t.text + L"]\n"; WriteUtf8File(L"C:\\Temp\\mail_dbg.txt", dbg); }
+                continue;
             }
             if (kind == SheetKind::MAILLIST && c.id == IDC_ML_SPAMSHOW) {
                 GlassCtrl t = c; t.text = g_mailSpamHide ? L"显示广告" : L"隐藏广告";
