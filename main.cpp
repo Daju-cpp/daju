@@ -10767,6 +10767,14 @@ static void CreateMailListSheet() {
     g_mailTab = 0;
     g_mailListWnd = CreateMailSheetWindow(L"大橘邮箱", 900, 640, SheetKind::MAILLIST,
                                           L"List", g_mlPrev, g_mlMax);
+    {   // 临时排查：记录创建后的真实窗口矩形
+        RECT rr; GetWindowRect(g_mailListWnd, &rr);
+        wchar_t buf[256];
+        swprintf(buf, 256, L"create=%ld,%ld %ldx%ld mlW=%d mlH=%d\n", rr.left, rr.top,
+                 rr.right - rr.left, rr.bottom - rr.top, g_mlW, g_mlH);
+        FILE* f = _wfopen(DP(L"mail_dbg.txt").c_str(), L"a, ccs=UTF-8");
+        if (f) { fwrite(buf, sizeof(wchar_t), wcslen(buf), f); fclose(f); }
+    }
     g_mailWnd = g_mailListWnd;                 // 后台轮询/状态刷新统一走这个主窗
 }
 static void CreateMailViewSheet() {
