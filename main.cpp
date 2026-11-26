@@ -13234,6 +13234,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (k == SheetKind::QUICKNOTE) {   // 速记窗只有一个输入格，不依赖 g_editTarget（它可能被别的定时逻辑清掉）
                 // build29.9+：一句话速记。回车 = 存进便签并关窗（Esc 由通用处理关窗）
                 wchar_t ch = (wchar_t)wp;
+                LogEvent(std::wstring(L"quick_char code=") + std::to_wstring((int)ch));
                 if (ch == 8) { if (!g_quickText.empty()) g_quickText.pop_back(); }
                 else if (ch == 13) { QuickSaveAsSticky(); DestroyWindow(hwnd); return 0; }
                 else if (ch >= 32 && g_quickText.size() < 200) g_quickText += ch;
