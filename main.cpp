@@ -4875,6 +4875,23 @@ static bool CopyClipText(const std::wstring& t) {   // 把指定历史写回系�
     }
     return false;
 }
+// build29.9+ 第三轮：从剪贴板取文本（邮箱输入框的 Ctrl+V 用）
+static std::wstring ClipGetText() {
+    std::wstring t;
+    for (int tryN = 0; tryN < 5; tryN++) {
+        if (OpenClipboard(NULL)) {
+            if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+                HANDLE h = GetClipboardData(CF_UNICODETEXT);
+                wchar_t* p = h ? (wchar_t*)GlobalLock(h) : NULL;
+                if (p) { t = p; GlobalUnlock(h); }
+            }
+            CloseClipboard();
+            break;
+        }
+        Sleep(20);
+    }
+    return t;
+}
 // build25：复制 + 把焦点还给打开面板前的窗口并投一次 Ctrl+V
 static void ClipPasteToPrev(const std::wstring& text) {
     if (!CopyClipText(text)) { ShowBubble(L"剪贴板被占用，粘贴失败", 90); return; }
@@ -6778,6 +6795,32 @@ static void QuickSaveAsTodo() {
     g_quickText.clear();
     LogEvent(L"quick: 存成待办 " + t);
     ShowBubble(L"存成待办了，30 分钟后提醒你", 110);
+}
+
+// build29.9+ 第三轮：选过服务商后，邮箱地址只要打前缀、回车就把 @域名 补上
+static const wchar_t* MailSuffix() {
+    if (g_mailPresetName == L"QQ邮箱")  return L"qq.com";
+    if (g_mailPresetName == L"163邮箱") return L"163.com";
+    if (g_mailPresetName == L"126邮箱") return L"126.com";
+    if (g_mailPresetName == L"Outlook") return L"outlook.com";
+    if (g_mailPresetName == L"Gmail")   return L"gmail.com";
+    return NULL;   // 自定义：域名自己写，不猜
+}
+// 当前正在编辑的那个邮箱输入格对应的字符串（复制、粘贴都按它取）
+static std::wstring* MailEditPtr(int id) {
+    if (id == IDC_MAIL_ADDR) return &g_mailAddr;
+    if (id == IDC_MAIL_PASS) return &g_mailPass;
+    if (id == IDC_MAIL_HOST) return &g_mailHost;
+    if (id == IDC_MAIL_SMTP) return &g_mailSmtpHost;
+    if (id == IDC_MAIL_PORT) return &g_mailPortTxt;
+    if (id == IDC_MAIL_SMTP_PORT) return &g_mailSmtpPortTxt;
+    return NULL;
+}
+// 端口格只吃数字
+static void MailPortCommit(int id) {
+    std::wstring& buf = (id == IDC_MAIL_PORT) ? g_mailPortTxt : g_mailSmtpPortTxt;
+    int p = 0; for (wchar_t c : buf) if (c >= L'0' && c <= L'9') p = p * 10 + (c - L'0');
+    if (p > 0 && p < 65536) { if (id == IDC_MAIL_PORT) g_mailPort = p; else g_mailSmtpPort = p; }
 }
 
 static const std::vector<GlassCtrl>& MenuControls() {
@@ -12010,6 +12053,30 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
             break;
         case WM_KEYDOWN:
+            // build29.9+ 第三轮：邮箱输入格的复制粘贴（Ctrl+C 复制整格、Ctrl+V 粘贴）
+            if (GetSheetKind(hwnd) == SheetKind::MAIL && g_editTarget
+                && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                if (wp == 'C' || wp == 'c') {
+                    std::wstring* p = MailEditPtr(g_editTarget);
+                    if (p && !p->empty()) CopyClipText(*p) ? ShowBubble(L"已复制这一格的内容", 90)
+                                                          : ShowBubble(L"剪贴板被占用，复制失败", 90);
+                    return 0;
+                }
+                if (wp == 'V' || wp == 'v') {
+                    std::wstring* p = MailEditPtr(g_editTarget);
+                    std::wstring in = ClipGetText();
+                    if (p && !in.empty()) {
+                        bool isPort = (g_editTarget == IDC_MAIL_PORT || g_editTarget == IDC_MAIL_SMTP_PORT);
+                        for (wchar_t c : in) {
+                            if (isPort) { if (c >= L'0' && c <= L'9' && p->size() < 5) *p += c; }
+                            else if (c >= 32 && c != L'\r' && c != L'\n' && p->size() < 96) *p += c;
+                        }
+                        if (isPort) MailPortCommit(g_editTarget);
+                        RenderGlassSheet(hwnd);
+                    }
+                    return 0;
+                }
+            }
             // 浏览器面板快捷键（WebView / 面板焦点时兜底；地址框焦点时由 Edit 子类化再拦一层）
             if (GetSheetKind(hwnd) == SheetKind::BROWSER) {
                 bool ctrlB = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -13311,14 +13378,22 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                                          || g_editTarget == IDC_MAIL_SMTP || g_editTarget == IDC_MAIL_SMTP_PORT)) {
                 // build29.9+：邮箱输入格的键盘输入（含发信 SMTP 两格）
                 wchar_t ch = (wchar_t)wp;
+                if (ch == 13) {   // 回车：地址框按所选服务商把 @域名 补上，其它框当作收尾
+                    if (g_editTarget == IDC_MAIL_ADDR) {
+                        const wchar_t* suf = MailSuffix();
+                        if (suf && !g_mailAddr.empty() && g_mailAddr.find(L'@') == std::wstring::npos
+                            && g_mailAddr.size() + wcslen(suf) + 1 < 96) {
+                            g_mailAddr += L'@'; g_mailAddr += suf;
+                            ShowBubble(std::wstring(L"补成 ") + g_mailAddr, 120);
+                        }
+                    }
+                    RenderGlassSheet(hwnd); return 0;
+                }
                 if (g_editTarget == IDC_MAIL_PORT || g_editTarget == IDC_MAIL_SMTP_PORT) {
                     std::wstring& buf = (g_editTarget == IDC_MAIL_PORT) ? g_mailPortTxt : g_mailSmtpPortTxt;
                     if (ch == 8) { if (!buf.empty()) buf.pop_back(); }
                     else if (ch >= L'0' && ch <= L'9') { if (buf.size() < 5) buf += ch; }
-                    int p = 0; for (wchar_t c : buf) p = p * 10 + (c - L'0');
-                    if (p > 0 && p < 65536) {
-                        if (g_editTarget == IDC_MAIL_PORT) g_mailPort = p; else g_mailSmtpPort = p;
-                    }
+                    MailPortCommit(g_editTarget);
                 } else {
                     std::wstring* dst = (g_editTarget == IDC_MAIL_ADDR) ? &g_mailAddr
                                       : (g_editTarget == IDC_MAIL_PASS) ? &g_mailPass
