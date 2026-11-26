@@ -38,6 +38,7 @@
 #include <commdlg.h>
 #include <zlib.h>
 #include <dpapi.h>      // build29.7：剪贴板历史加密落盘（CryptProtectData）
+#include <imm.h>        // build29.9+：速记窗输入法组字（ImmGetCompositionStringW）
 #include <cwctype>
 #include <cstring>
 #include <cstdlib>
@@ -13222,6 +13223,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             RenderGlassSheet(hwnd);
             return 0;
         }
+        case WM_IME_CHAR:   // 输入法上屏的字符走这里（关了输入法时是 WM_CHAR）
         case WM_CHAR: {
             SheetKind k = GetSheetKind(hwnd);
             if (k == SheetKind::NOTEBOOK && g_noteFocus) {   // 笔记本多行输入
@@ -13234,7 +13236,6 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (k == SheetKind::QUICKNOTE) {   // 速记窗只有一个输入格，不依赖 g_editTarget（它可能被别的定时逻辑清掉）
                 // build29.9+：一句话速记。回车 = 存进便签并关窗（Esc 由通用处理关窗）
                 wchar_t ch = (wchar_t)wp;
-                LogEvent(std::wstring(L"quick_char code=") + std::to_wstring((int)ch));
                 if (ch == 8) { if (!g_quickText.empty()) g_quickText.pop_back(); }
                 else if (ch == 13) { QuickSaveAsSticky(); DestroyWindow(hwnd); return 0; }
                 else if (ch >= 32 && g_quickText.size() < 200) g_quickText += ch;
@@ -13312,6 +13313,27 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 }
                 RenderGlassSheet(hwnd);
                 return 0;
+            }
+            break;
+        }
+        case WM_IME_COMPOSITION: {
+            // build29.9+：速记窗的中文输入。自绘窗口不在输入法候选框里出字，
+            // 只能等组字结束拿 GCS_RESULTSTR 整段补进去（composition 预览不画，先保证能上屏）。
+            SheetKind k = GetSheetKind(hwnd);
+            if (k == SheetKind::QUICKNOTE && (lp & GCS_RESULTSTR)) {
+                HIMC hc = ImmGetContext(hwnd);
+                if (hc) {
+                    long n = ImmGetCompositionStringW(hc, GCS_RESULTSTR, NULL, 0);
+                    if (n > 0) {
+                        std::wstring buf((size_t)n / sizeof(wchar_t), L'\0');
+                        ImmGetCompositionStringW(hc, GCS_RESULTSTR, &buf[0], (DWORD)n);
+                        for (wchar_t c : buf) {
+                            if (c >= 32 && c != 0x3000 && g_quickText.size() < 200) g_quickText += c;
+                        }
+                    }
+                    ImmReleaseContext(hwnd, hc);
+                }
+                RenderGlassSheet(hwnd);
             }
             break;
         }
