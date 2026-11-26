@@ -7748,7 +7748,8 @@ static void MailTick() {   // 挂在主定时器上，靠时间戳节流，不�
 static void BriefTick() {
     if (!g_ttsOn) return;
     if (InQuietHours()) return;
-    if (GetTickCount64() < 90000ULL) return;
+    static ULONGLONG t0 = GetTickCount64();          // 注意：GetTickCount64 是开机时长，不是本进程时长
+    if (GetTickCount64() - t0 < 90000ULL) return;    // 所以这里记一次自身起点，启动 90 秒后再念
     SYSTEMTIME st; GetLocalTime(&st);
     wchar_t key[16];
     swprintf(key, 16, L"%04d%02d%02d", st.wYear, st.wMonth, st.wDay);
@@ -13230,7 +13231,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 else if (ch >= 32) g_noteText += ch;
                 RenderGlassSheet(hwnd); return 0;
             }
-            if (k == SheetKind::QUICKNOTE && g_editTarget == IDC_QUICK_TEXT) {
+            if (k == SheetKind::QUICKNOTE) {   // 速记窗只有一个输入格，不依赖 g_editTarget（它可能被别的定时逻辑清掉）
                 // build29.9+：一句话速记。回车 = 存进便签并关窗（Esc 由通用处理关窗）
                 wchar_t ch = (wchar_t)wp;
                 if (ch == 8) { if (!g_quickText.empty()) g_quickText.pop_back(); }
