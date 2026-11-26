@@ -10017,6 +10017,8 @@ static int HitGlass(HWND hwnd, POINT pt) {
     else if (kind == SheetKind::VOICE) list = &VoiceControls();
     else if (kind == SheetKind::MAIL) list = &MailControls();
     else if (kind == SheetKind::QUICKNOTE) list = &QuickControls();
+    else if (kind == SheetKind::MAILLIST) list = &MailListControls();   // build29.9+ 第四轮
+    else if (kind == SheetKind::MAILVIEW) list = &MailViewControls();
     else if (kind == SheetKind::BROWSER) {
         RECT wr2; GetClientRect(hwnd, &wr2);
         int W = wr2.right - wr2.left;
