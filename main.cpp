@@ -10679,24 +10679,27 @@ static void CreateQuickNoteSheet() {
 static bool g_mvMax = false, g_mlMax = false;
 static RECT g_mvPrev = {0,0,0,0}, g_mlPrev = {0,0,0,0};
 
-static void MailWinGeomKey(const wchar_t* kindName, wchar_t* buf, size_t n, const wchar_t* field) {
-    swprintf(buf, n, L"Mail%s%s", kindName, field);
+// build29.9+ 第六轮修：原来用 swprintf(L"Mail%s%s") 拼键名，MinGW 的宽字符 swprintf 把 %s 当窄字符串，
+// 只吃进每个参数的第一个字符，键名缩成 MailLW / MailLM …（记忆互相覆盖，Max 还被残留成 1 → 一开窗就最大化）。
+// 改成 std::wstring 拼接，键名才是完整的 MailListW / MailListMax。
+static std::wstring MailWinGeomKeyStr(const wchar_t* kindName, const wchar_t* field) {
+    return std::wstring(L"Mail") + kindName + field;
 }
 static int  MailWinGeomGet(const wchar_t* kindName, const wchar_t* field, int def) {
-    wchar_t key[40]; MailWinGeomKey(kindName, key, 40, field);
-    int v = RegGetStrInt(key, def);
-    if (def == 0) {
-        wchar_t dbg[128];
-        swprintf(dbg, 128, L"get key=%s def=%d -> %d\n", key, def, v);
-        FILE* f = _wfopen(DP(L"mail_dbg.txt").c_str(), L"a, ccs=UTF-8");
-        if (f) { fwrite(dbg, sizeof(wchar_t), wcslen(dbg), f); fclose(f); }
-    }
-    return v;
+    return RegGetStrInt(MailWinGeomKeyStr(kindName, field).c_str(), def);
 }
 static void MailWinGeomSet(const wchar_t* kindName, const wchar_t* field, int val) {
-    wchar_t key[40], v[24]; MailWinGeomKey(kindName, key, 40, field);
-    swprintf(v, 24, L"%d", val);
-    TtsRegSet(key, v);
+    TtsRegSet(MailWinGeomKeyStr(kindName, field).c_str(), std::to_wstring(val).c_str());
+}
+// 旧的短键（MailLW/MailLH/MailLX/MailLY/MailLM、MailVW…）删掉，免得留着没人用
+static void MailWinGeomCleanOldKeys() {
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+        for (const wchar_t* n : { L"MailLW", L"MailLH", L"MailLX", L"MailLY", L"MailLM",
+                                  L"MailVW", L"MailVH", L"MailVX", L"MailVY", L"MailVM" })
+            RegDeleteValueW(k, n);
+        RegCloseKey(k);
+    }
 }
 // 记忆里的窗口矩形：没记过/越界就用默认尺寸居中（按物理工作区算，125% 缩放下才不会偏）
 static RECT MailWinRestoreRect(const wchar_t* kindName, int defW, int defH, int& outW, int& outH) {
@@ -10759,12 +10762,6 @@ static HWND CreateMailSheetWindow(LPCWSTR title, int defW, int defH, SheetKind k
         RECT wa; WorkAreaPhysical(wa);
         prev = r;
         maxFlag = true;
-        {
-            wchar_t dbg[128];
-            swprintf(dbg, 128, L"MAXBLOCK def=%dx%d restore=%ld,%ld %ldx%ld\n", defW, defH, r.left, r.top, r.right - r.left, r.bottom - r.top);
-            FILE* f = _wfopen(DP(L"mail_dbg.txt").c_str(), L"a, ccs=UTF-8");
-            if (f) { fwrite(dbg, sizeof(wchar_t), wcslen(dbg), f); fclose(f); }
-        }
         SetWindowPos(wnd, NULL, wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top, SWP_NOZORDER);
     }
     return wnd;
@@ -10778,16 +10775,9 @@ static void CreateMailListSheet() {
     }
     MailListLoadCache();                       // 先摆上次拉到的结果，断网也能翻
     g_mailTab = 0;
+    MailWinGeomCleanOldKeys();                 // 清掉拼错的旧键，别让它们再影响新键
     g_mailListWnd = CreateMailSheetWindow(L"大橘邮箱", 900, 640, SheetKind::MAILLIST,
                                           L"List", g_mlPrev, g_mlMax);
-    {   // 临时排查：记录创建后的真实窗口矩形
-        RECT rr; GetWindowRect(g_mailListWnd, &rr);
-        wchar_t buf[256];
-        swprintf(buf, 256, L"create=%ld,%ld %ldx%ld mlW=%d mlH=%d\n", rr.left, rr.top,
-                 rr.right - rr.left, rr.bottom - rr.top, g_mlW, g_mlH);
-        FILE* f = _wfopen(DP(L"mail_dbg.txt").c_str(), L"a, ccs=UTF-8");
-        if (f) { fwrite(buf, sizeof(wchar_t), wcslen(buf), f); fclose(f); }
-    }
     g_mailWnd = g_mailListWnd;                 // 后台轮询/状态刷新统一走这个主窗
 }
 static void CreateMailViewSheet() {
