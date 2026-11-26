@@ -13383,7 +13383,14 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                         const wchar_t* suf = MailSuffix();
                         if (suf && !g_mailAddr.empty() && g_mailAddr.find(L'@') == std::wstring::npos
                             && g_mailAddr.size() + wcslen(suf) + 1 < 96) {
-                            g_mailAddr += L'@'; g_mailAddr += suf;
+                            // 有人习惯把点写成 "@" 的位置（如 17361645508.163.com），这里把尾巴上的域名修成 @域名
+                            std::wstring tail = std::wstring(L".") + suf;
+                            if (g_mailAddr.size() > tail.size()
+                                && g_mailAddr.compare(g_mailAddr.size() - tail.size(), tail.size(), tail) == 0) {
+                                g_mailAddr = g_mailAddr.substr(0, g_mailAddr.size() - tail.size()) + L"@" + suf;
+                            } else {
+                                g_mailAddr += L'@'; g_mailAddr += suf;
+                            }
                             ShowBubble(std::wstring(L"补成 ") + g_mailAddr, 120);
                         }
                     }
