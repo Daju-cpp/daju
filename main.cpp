@@ -6812,10 +6812,9 @@ static const std::vector<GlassCtrl>& MailControls() {
     if (v.empty()) {
         v.push_back({GC::LABEL, 0, {20,8,440,32}, L"大橘邮箱 · 选账户 → 选服务商 → 填地址和授权码", NULL});
         // 第五轮：最多 3 个账户，点空账户就是新建，点「删除本账户」清掉当前这个
-        v.push_back({GC::BUTTON, IDC_MAIL_ACC0, {20,36,120,64},  L"", NULL});
-        v.push_back({GC::BUTTON, IDC_MAIL_ACC1, {126,36,226,64}, L"", NULL});
-        v.push_back({GC::BUTTON, IDC_MAIL_ACC2, {232,36,332,64}, L"", NULL});
-        v.push_back({GC::BUTTON, IDC_MAIL_ACCDEL, {338,36,440,64}, L"删除本账户", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_ACC0, {20,36,156,64},  L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_ACC1, {162,36,300,64}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_ACC2, {306,36,440,64}, L"", NULL});
         v.push_back({GC::BUTTON, IDC_MAIL_P_QQ,     {20,70,86,96},  L"QQ邮箱", NULL});
         v.push_back({GC::BUTTON, IDC_MAIL_P_163,    {92,70,158,96}, L"163邮箱", NULL});
         v.push_back({GC::BUTTON, IDC_MAIL_P_126,    {164,70,230,96}, L"126邮箱", NULL});
@@ -6837,10 +6836,11 @@ static const std::vector<GlassCtrl>& MailControls() {
         v.push_back({GC::LABEL, IDC_MAIL_LAST,   {20,276,440,300}, L"", NULL});
         // 第五轮：广告邮件自动拦截（本地规则先跑，接 API 后升级为模型判定）
         v.push_back({GC::BUTTON, IDC_MAIL_SPAM,    {20,304,232,332}, L"", NULL});
-        v.push_back({GC::BUTTON, IDC_MAIL_SPAMAPI, {242,304,440,332}, L"接入 AI 过滤（需 API Key）", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_SPAMAPI, {242,304,440,332}, L"AI 过滤：未接 API", NULL});
         v.push_back({GC::BUTTON, IDC_MAIL_CHECK, {20,338,220,370}, L"检查新邮件", NULL});
         v.push_back({GC::BUTTON, IDC_MAIL_LIST,  {230,338,440,370}, L"看邮件", NULL});
-        v.push_back({GC::BUTTON, IDC_MAIL_SAVE,  {20,376,440,408}, L"保存并记住", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_SAVE,  {20,376,300,408}, L"保存并记住", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_ACCDEL, {306,376,440,408}, L"删除本账户", NULL});
         v.push_back({GC::BUTTON, IDC_MAIL_CLOSE, {20,414,440,446}, L"关闭", NULL});
     }
     return v;
@@ -7894,11 +7894,11 @@ static void MailAccClear(int acc) {                 // 删账户：抹掉该账�
 static std::wstring MailAccLabel(int acc) {
     wchar_t k[40]; swprintf(k, 40, L"MailAddr%s", MailAccSuffix(acc));
     std::wstring a = TtsRegStr(k, L"");
-    std::wstring t = L"账户" + std::to_wstring(acc + 1);
-    if (acc == g_mailAcc) t = L"● " + t;
+    std::wstring t = (acc == g_mailAcc ? L"● " : L"") + std::wstring(L"账户") + std::to_wstring(acc + 1);
     if (a.empty()) return t + L"（空）";
     size_t at = a.find(L'@');
-    return t + L"：" + (at == std::wstring::npos ? a : a.substr(0, at));
+    if (at != std::wstring::npos) a = a.substr(0, at);           // 按钮窄，只显示 @ 前面那段
+    return t + L"：" + MailClipText(a, 8);
 }
 static void MailSave() {
     wchar_t k[40];
@@ -10089,7 +10089,7 @@ static void RenderGlassSheet(HWND hwnd) {
                 GlassCtrl t = c; t.text = MailListTitleText(); DrawGlassCtrl(g, t); continue;
             }
             if (kind == SheetKind::MAILLIST && c.id == IDC_ML_SPAMSHOW) {
-                GlassCtrl t = c; t.text = g_mailSpamHide ? L"显示广告（现在隐藏着）" : L"隐藏广告（现在全显示）";
+                GlassCtrl t = c; t.text = g_mailSpamHide ? L"显示广告" : L"隐藏广告";
                 DrawGlassCtrl(g, t); continue;
             }
             if (kind == SheetKind::MAILLIST && c.id == IDC_ML_STATUS) {
