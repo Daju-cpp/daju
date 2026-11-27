@@ -6751,33 +6751,38 @@ static const std::vector<GlassCtrl>& MailListControls() {
     v.push_back({GC::BUTTON, IDC_ML_MIN,    {W-168,8,W-124,38}, L"—", NULL});
     v.push_back({GC::BUTTON, IDC_ML_MAX,    {W-118,8,W-74,38},  L"□", NULL});
     v.push_back({GC::BUTTON, IDC_ML_CLOSE,  {W-68,8,W-20,38},   L"✕", NULL});
-    // 页签条
-    int tabW = (W - 40) / 3;
+    // 页签条：两个页签（邮箱 / 设置）——看邮箱与发邮件合并成一页，左右分栏
+    int tabW = (W - 40) / 2;
     v.push_back({GC::BUTTON, IDC_MAILTAB_LIST, {20,44,20+tabW-8,74}, L"", NULL});
-    v.push_back({GC::BUTTON, IDC_MAILTAB_COMP, {20+tabW,44,20+tabW*2-8,74}, L"", NULL});
-    v.push_back({GC::BUTTON, IDC_MAILTAB_SET,  {20+tabW*2,44,W-20,74}, L"", NULL});
+    v.push_back({GC::BUTTON, IDC_MAILTAB_SET,  {20+tabW,44,W-20,74}, L"", NULL});
 
-    if (g_mailTab == 0) {                       // ---------- 看邮箱 ----------
-        v.push_back({GC::LABEL, IDC_ML_STATUS, {20,80,W-20,104}, L"", NULL});
-        int rowsTop = 112;
+    if (g_mailTab == 0) {                       // ---------- 邮箱（左列表 / 右写信） ----------
+        int leftW = (int)((W - 40 - 24) * 0.42);
+        if (leftW < 300) leftW = 300;
+        if (leftW > 470) leftW = 470;
+        int x1 = 20 + leftW;                    // 列表列右边界
+        int rx0 = x1 + 24, rx1 = W - 20;        // 写信列左右边界
+        // 左列：状态 + 邮件行 + 底部两钮
+        v.push_back({GC::LABEL, IDC_ML_STATUS, {20,80,x1,104}, L"", NULL});
+        int rowsTop = 110;
         int rows = (H - BOTTOM - rowsTop) / ROW_H;
         if (rows > IDC_ML_ROWMAX2) rows = IDC_ML_ROWMAX2;
         if (rows < 3) rows = 3;
         g_mlRows = rows;
         for (int i = 0; i < rows; ++i)
-            v.push_back({GC::BUTTON, IDC_ML_ROW0 + i, {20, rowsTop + i * ROW_H, W - 20, rowsTop + 30 + i * ROW_H}, L"", NULL});
-        v.push_back({GC::BUTTON, IDC_ML_REFRESH,  {20,H-BOTTOM,168,H-18}, L"刷新（去收一次）", NULL});
-        v.push_back({GC::BUTTON, IDC_ML_SPAMSHOW, {178,H-BOTTOM,330,H-18}, L"", NULL});
-    } else if (g_mailTab == 1) {                // ---------- 发邮件 ----------
-        v.push_back({GC::LABEL, 0,            {20,88,150,112}, L"收件人", NULL});
-        v.push_back({GC::BUTTON, IDC_MC_TO,   {156,88,W-20,112}, L"", NULL});
-        v.push_back({GC::LABEL, 0,            {20,116,150,140}, L"主题", NULL});
-        v.push_back({GC::BUTTON, IDC_MC_SUBJ, {156,116,W-20,140}, L"", NULL});
-        v.push_back({GC::LABEL, 0,            {20,144,150,168}, L"正文", NULL});
-        v.push_back({GC::BUTTON, IDC_MC_BODY, {156,144,W-20,H-176}, L"", NULL});
-        v.push_back({GC::BUTTON, IDC_MC_SEND, {20,H-170,220,H-138}, L"发送", NULL});
-        v.push_back({GC::LABEL,  IDC_MC_STATUS, {232,H-170,W-20,H-138}, L"", NULL});
-        v.push_back({GC::LABEL, 0, {20,H-130,W-20,H-104}, L"发信走「设置」页里的 SMTP 服务器和授权码；正文可以换行", NULL});
+            v.push_back({GC::BUTTON, IDC_ML_ROW0 + i, {20, rowsTop + i * ROW_H, x1, rowsTop + 30 + i * ROW_H}, L"", NULL});
+        int lHalf = 20 + (leftW - 8) / 2;
+        v.push_back({GC::BUTTON, IDC_ML_REFRESH,  {20,H-BOTTOM,lHalf,H-18}, L"刷新（去收一次）", NULL});
+        v.push_back({GC::BUTTON, IDC_ML_SPAMSHOW, {lHalf+8,H-BOTTOM,x1,H-18}, L"", NULL});
+        // 右列：收件人 / 主题 / 正文 + 发送 + 状态
+        v.push_back({GC::LABEL,  0,             {rx0,80,rx0+52,104}, L"收件人", NULL});
+        v.push_back({GC::BUTTON, IDC_MC_TO,     {rx0+56,80,rx1,104}, L"", NULL});
+        v.push_back({GC::LABEL,  0,             {rx0,108,rx0+52,132}, L"主题", NULL});
+        v.push_back({GC::BUTTON, IDC_MC_SUBJ,   {rx0+56,108,rx1,132}, L"", NULL});
+        v.push_back({GC::LABEL,  0,             {rx0,136,rx0+52,160}, L"正文", NULL});
+        v.push_back({GC::BUTTON, IDC_MC_BODY,   {rx0+56,136,rx1,H-92}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MC_SEND,   {rx0,H-BOTTOM,rx0+96,H-18}, L"发送", NULL});
+        v.push_back({GC::LABEL,  IDC_MC_STATUS, {rx0+102,H-BOTTOM,rx1,H-18}, L"", NULL});
     } else {                                    // ---------- 设置 ----------
         int w3 = (W - 40 - 12) / 3;
         v.push_back({GC::BUTTON, IDC_MAIL_ACC0, {20,88,20+w3,116}, L"", NULL});
@@ -10155,7 +10160,12 @@ static void RenderGlassSheet(HWND hwnd) {
         g.FillPath(&clearBrush, &punch);
         // 亮白高光渐变（iOS 玻璃感）：上亮下稍淡，沿圆角填充
         // build19-fix：底色已改为不透明，这里把白层调到 240→200，保证深色桌面下文字依然清晰（不再发灰）
-        LinearGradientBrush lg(Rect(0,0,w,h), Color(240,255,255,255), Color(200,250,250,252), LinearGradientModeVertical);
+        // build29.9+ 第七轮：邮箱主窗/读信窗/「大橘的家」按用户要求改成完全不透底（alpha 255），
+        // 其它面板仍保留原来的半透明玻璃观感。
+        bool opaqueSheet = (kind == SheetKind::MAILLIST || kind == SheetKind::MAILVIEW || kind == SheetKind::HOME);
+        LinearGradientBrush lg(Rect(0,0,w,h),
+            Color(opaqueSheet ? 255 : 240, 255, 255, 255),
+            Color(opaqueSheet ? 255 : 200, 250, 250, 252), LinearGradientModeVertical);
         g.FillPath(&lg, &sheetPath);
         // 四周柔和高光描边（沿圆角路径）
         Pen hp(Color(150,255,255,255), 1.5f);
@@ -10226,9 +10236,9 @@ static void RenderGlassSheet(HWND hwnd) {
             if (kind == SheetKind::MAILLIST && c.id == IDC_ML_TITLE) {
                 GlassCtrl t = c; t.text = L"大橘邮箱 · 账户" + std::to_wstring(g_mailAcc + 1); DrawGlassCtrl(g, t); continue;
             }
-            if (kind == SheetKind::MAILLIST && (c.id == IDC_MAILTAB_LIST || c.id == IDC_MAILTAB_COMP || c.id == IDC_MAILTAB_SET)) {
-                int ti = c.id - IDC_MAILTAB_LIST;
-                std::wstring tx = ti == 0 ? L"看邮箱" : (ti == 1 ? L"发邮件" : L"设置");
+            if (kind == SheetKind::MAILLIST && (c.id == IDC_MAILTAB_LIST || c.id == IDC_MAILTAB_SET)) {
+                int ti = (c.id == IDC_MAILTAB_LIST) ? 0 : 1;
+                std::wstring tx = ti == 0 ? L"邮箱" : L"设置";
                 if (ti == g_mailTab) tx = L"● " + tx;
                 GlassCtrl t = c; t.text = tx; DrawGlassCtrl(g, t); continue;
             }
@@ -10790,15 +10800,38 @@ static void CreateMailViewSheet() {
 }
 // 最大化 / 还原：无边框窗口不能走 SW_MAXIMIZE（125% 下会按逻辑像素算，整窗偏到左上），
 // 一律用物理工作区自己做；还原回上次非最大化的矩形。
+// build29.9+ 第七轮：SetWindowPos 一步到位时 Windows 以左上角为锚点，观感是「先跳左上再往右下拉」。
+// 改成以窗口中心为锚点逐帧插值（约 130ms），视觉上就是从中间撑开 / 收回中间。
+static bool g_mailAnimating = false;
+static void MailAnimateRect(HWND hwnd, const RECT& from, const RECT& to) {
+    const int steps = 9;
+    double fw = from.right - from.left, fh = from.bottom - from.top;
+    double tw = to.right - to.left,    th = to.bottom - to.top;
+    double fcx = (from.left + from.right) / 2.0, fcy = (from.top + from.bottom) / 2.0;
+    double tcx = (to.left + to.right) / 2.0,     tcy = (to.top + to.bottom) / 2.0;
+    g_mailAnimating = true;
+    for (int i = 1; i <= steps; ++i) {
+        double t = (double)i / steps;
+        double e = 1.0 - (1.0 - t) * (1.0 - t);          // ease-out，前快后慢
+        int w = (int)(fw + (tw - fw) * e);
+        int h = (int)(fh + (th - fh) * e);
+        int cx = (int)(fcx + (tcx - fcx) * e);
+        int cy = (int)(fcy + (tcy - fcy) * e);
+        SetWindowPos(hwnd, NULL, cx - w / 2, cy - h / 2, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        Sleep(14);
+    }
+    SetWindowPos(hwnd, NULL, to.left, to.top, (int)tw, (int)th, SWP_NOZORDER);
+    g_mailAnimating = false;
+}
 static void MailToggleMax(HWND hwnd, bool isView) {
     bool& flag = isView ? g_mvMax : g_mlMax;
     RECT& prev = isView ? g_mvPrev : g_mlPrev;
+    RECT cur; GetWindowRect(hwnd, &cur);
     if (!flag) {
-        RECT r; GetWindowRect(hwnd, &r);
-        prev = r;
+        prev = cur;
         RECT wa; WorkAreaPhysical(wa);
         flag = true;
-        SetWindowPos(hwnd, NULL, wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top, SWP_NOZORDER);
+        MailAnimateRect(hwnd, cur, wa);
     } else {
         RECT t = prev;
         if (t.right - t.left < 420 || t.bottom - t.top < 300) {
@@ -10809,7 +10842,7 @@ static void MailToggleMax(HWND hwnd, bool isView) {
             t = { lx, ly, lx + w, ly + h };
         }
         flag = false;
-        SetWindowPos(hwnd, NULL, t.left, t.top, t.right - t.left, t.bottom - t.top, SWP_NOZORDER);
+        MailAnimateRect(hwnd, cur, t);
     }
     MailWinRemember(isView ? L"View" : L"List", hwnd, flag);
 }
@@ -14319,13 +14352,13 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 if (id == IDC_ML_MAX) { MailToggleMax(hwnd, false); return 0; }
                 if (id == IDC_ML_CLOSE) { MailWinRemember(L"List", hwnd, g_mlMax); DestroyWindow(hwnd); return 0; }
                 if (id == IDC_MAILTAB_LIST || id == IDC_MAILTAB_COMP || id == IDC_MAILTAB_SET) {
-                    g_mailTab = id - IDC_MAILTAB_LIST;
+                    g_mailTab = (id == IDC_MAILTAB_SET) ? 1 : 0;   // 两个页签：邮箱 / 设置
                     g_editTarget = 0;
                     if (g_mailTab == 0) MailListLoadCache();
                     RenderGlassSheet(hwnd);
                     return 0;
                 }
-                if (g_mailTab == 1) {                 // 发邮件页
+                if (g_mailTab == 0) {                 // 邮箱页右侧的写信区
                     if (id == IDC_MC_TO || id == IDC_MC_SUBJ || id == IDC_MC_BODY) {
                         g_editTarget = id; g_focusEdit = hwnd; g_editLen = 0; SetFocus(hwnd);
                         RenderGlassSheet(hwnd);
@@ -14819,6 +14852,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 if (nw <= 0 || nh <= 0) break;
                 if (GetSheetKind(hwnd) == SheetKind::MAILVIEW) { g_mvW = nw; g_mvH = nh; MailRewrap(nw); }
                 else { g_mlW = nw; g_mlH = nh; }
+                if (g_mailAnimating) return 0;   // 最大化/还原的插值帧不多次重绘，动画结束再统一重画
                 RenderGlassSheet(hwnd);
                 return 0;
             }
