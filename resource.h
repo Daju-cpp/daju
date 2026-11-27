@@ -1,4 +1,4 @@
-#ifndef RESOURCE_H
+﻿#ifndef RESOURCE_H
 #define RESOURCE_H
 
 // 图标
@@ -366,6 +366,7 @@
 #define IDC_MAIL_ACC1     3321
 #define IDC_MAIL_ACC2     3322
 #define IDC_MAIL_ACCDEL   3323
+#define IDC_MAIL_ACCREST  3324  // 邮箱面板：恢复上一次删掉的账户（删除前自动备份）
 // 广告邮件自动拦截
 #define IDC_MAIL_SPAM     3330  // 邮箱面板：广告拦截开关
 #define IDC_MAIL_SPAMAPI  3331  // 邮箱面板：接入 AI 过滤（需 API Key）

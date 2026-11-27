@@ -557,6 +557,10 @@ static void MailListRefresh(bool manual);
 static void MailBodyLoad(int idx);
 static bool MailSpamJudge(const std::wstring& from, const std::wstring& subj, const std::wstring& body);
 static std::wstring MailAccLabel(int acc);
+static std::wstring MailAccBackupLabel();
+static bool MailAccRestore();
+static void MailAccBackup(int acc);
+static void MailLoad();
 static void OpenWebUrl(const std::wstring& url);
 static void CreateBrowserSheetPanel();
 
@@ -6902,9 +6906,10 @@ static const std::vector<GlassCtrl>& MailControls() {
         v.push_back({GC::BUTTON, IDC_MAIL_SPAMAPI, {242,304,440,332}, L"AI 过滤：未接 API", NULL});
         v.push_back({GC::BUTTON, IDC_MAIL_CHECK, {20,338,220,370}, L"检查新邮件", NULL});
         v.push_back({GC::BUTTON, IDC_MAIL_LIST,  {230,338,440,370}, L"看邮件", NULL});
-        v.push_back({GC::BUTTON, IDC_MAIL_SAVE,  {20,376,300,408}, L"保存并记住", NULL});
-        v.push_back({GC::BUTTON, IDC_MAIL_ACCDEL, {306,376,440,408}, L"删除本账户", NULL});
-        v.push_back({GC::BUTTON, IDC_MAIL_CLOSE, {20,414,440,446}, L"关闭", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_SAVE,  {20,376,240,408}, L"保存并记住", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_ACCDEL, {246,376,440,408}, L"删除本账户", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_ACCREST,{20,414,300,446}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_MAIL_CLOSE, {306,414,440,446}, L"关闭", NULL});
     }
     return v;
 }
@@ -6929,6 +6934,8 @@ static std::wstring MailFieldText(int id) {
     if (id == IDC_MAIL_TOGGLE) return g_mailOn ? L"新邮件提醒：开（点一下关掉）" : L"新邮件提醒：关（点一下打开）";
     if (id == IDC_MAIL_STATUS) return g_mailStatus;
     if (id == IDC_MAIL_LAST)   return g_mailLast;
+    if (id == IDC_MAIL_ACCDEL) return L"删除本账户（会先备份，可恢复）";
+    if (id == IDC_MAIL_ACCREST) return MailAccBackupLabel();
     return L"";
 }
 // build29.9+ 第二轮：服务商预设。中文厂商（QQ/163/126）走 465 加密发信，
@@ -6959,6 +6966,48 @@ static void ApplyMailPreset(int id) {
     }
 }
 
+// b20：地址和服务商不匹配是真实踩过的坑（账户2 填了 daju2@163.com 却配 smtp.qq.com）。
+// 已知域名就给出对应 IMAP/SMTP，保存时提醒一句，避免"看着填好了、其实永远收不到"。
+struct MailProv { const wchar_t* dom; const wchar_t* imap; int iport; const wchar_t* smtp; int sport; const wchar_t* name; };
+static const MailProv* MailProvByAddr(const std::wstring& addr) {
+    static const MailProv ps[] = {
+        { L"@qq.com",      L"imap.qq.com",          993, L"smtp.qq.com",       465, L"QQ邮箱"  },
+        { L"@163.com",     L"imap.163.com",         993, L"smtp.163.com",      465, L"163邮箱" },
+        { L"@126.com",     L"imap.126.com",         993, L"smtp.126.com",      465, L"126邮箱" },
+        { L"@gmail.com",   L"imap.gmail.com",       993, L"smtp.gmail.com",    465, L"Gmail"   },
+        { L"@outlook.com", L"outlook.office365.com",993, L"smtp.office365.com",587, L"Outlook" },
+        { L"@hotmail.com", L"outlook.office365.com",993, L"smtp.office365.com",587, L"Outlook" },
+        { L"@live.com",    L"outlook.office365.com",993, L"smtp.office365.com",587, L"Outlook" },
+    };
+    std::wstring low = addr;
+    for (auto& c : low) if (c >= L'A' && c <= L'Z') c = (wchar_t)(c + 32);
+    for (const MailProv& p : ps) {
+        size_t l = wcslen(p.dom);
+        if (low.size() >= l && low.compare(low.size() - l, l, p.dom) == 0) return &p;
+    }
+    return nullptr;
+}
+// 保存前的一致性检查：返回 false 表示用户选择"先不改"
+static bool MailAddrHostCheck(HWND owner) {
+    const MailProv* p = MailProvByAddr(g_mailAddr);
+    if (!p) return true;                                   // 自定义域名：不猜，直接放行
+    std::wstring lowHost = g_mailHost;
+    for (auto& c : lowHost) if (c >= L'A' && c <= L'Z') c = (wchar_t)(c + 32);
+    if (lowHost == p->imap && g_mailSmtpHost == p->smtp) return true;
+    std::wstring msg = L"地址是 " + g_mailAddr + L"（" + p->name + L"），但现在填的是：\n\n收信 "
+                     + (g_mailHost.empty() ? L"（空）" : g_mailHost) + L"  发信 "
+                     + (g_mailSmtpHost.empty() ? L"（空）" : g_mailSmtpHost)
+                     + L"\n\n按这个服务商应该是：收 " + p->imap + L" / 发 " + p->smtp + L"。\n"
+                     L"点「是」换成正确服务器；点「否」保留你填的（自定义反代之类可以保留）。";
+    if (MessageBoxW(owner, msg.c_str(), L"服务器和邮箱对不上", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+        g_mailHost = p->imap; g_mailPort = p->iport;
+        g_mailSmtpHost = p->smtp; g_mailSmtpPort = p->sport;
+        g_mailSmtpPortTxt = std::to_wstring(g_mailSmtpPort);
+        g_mailPortTxt = std::to_wstring(g_mailPort);
+        g_mailPresetName = p->name;
+    }
+    return true;
+}
 // ---------- build29.9+：一句话速记窗（Ctrl+Alt+Q） ----------
 // 目的：反复"点菜单→打开便签→打字→保存"太慢，这里只留一个输入格，回车即存进便签。
 static std::wstring g_quickText;
@@ -7972,6 +8021,58 @@ static std::wstring MailAccDir(int acc) {
 static bool MailAccFilled(int acc) {
     wchar_t k[40]; swprintf(k, 40, L"MailAddr%s", MailAccSuffix(acc));
     return !TtsRegStr(k, L"").empty();
+}
+// b20：删账户前先备份到 Bak* 一组键（只留最近一次），删完能在 UI 里一键恢复，
+// 不用再手动改注册表。空账户不备份，避免把上一次有效备份顶掉。
+static void MailAccBackup(int acc) {
+    wchar_t k[40];
+    swprintf(k, 40, L"MailAddr%s", MailAccSuffix(acc));     std::wstring addr = TtsRegStr(k, L"");
+    swprintf(k, 40, L"MailPass%s", MailAccSuffix(acc));     std::wstring pass = TtsRegStr(k, L"");
+    if (addr.empty() && pass.empty()) return;               // 本来就是空账户：没有可备份的内容
+    swprintf(k, 40, L"MailHost%s", MailAccSuffix(acc));     std::wstring host = TtsRegStr(k, L"");
+    swprintf(k, 40, L"MailPort%s", MailAccSuffix(acc));     std::wstring port = TtsRegStr(k, L"");
+    swprintf(k, 40, L"MailSmtpHost%s", MailAccSuffix(acc)); std::wstring smtp = TtsRegStr(k, L"");
+    swprintf(k, 40, L"MailSmtpPort%s", MailAccSuffix(acc)); std::wstring sport = TtsRegStr(k, L"");
+    swprintf(k, 40, L"MailPreset%s", MailAccSuffix(acc));   std::wstring preset = TtsRegStr(k, L"");
+    TtsRegSet(L"BakAcc",  std::to_wstring(acc).c_str());
+    TtsRegSet(L"BakAddr", addr.c_str());
+    TtsRegSet(L"BakHost", host.c_str());
+    TtsRegSet(L"BakPass", pass.c_str());
+    TtsRegSet(L"BakPort", port.c_str());
+    TtsRegSet(L"BakSmtp", smtp.c_str());
+    TtsRegSet(L"BakSmtpPort", sport.c_str());
+    TtsRegSet(L"BakPreset", preset.c_str());
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t ts[32]; swprintf(ts, 32, L"%02d-%02d %02d:%02d", st.wMonth, st.wDay, st.wHour, st.wMinute);
+    TtsRegSet(L"BakTime", ts);
+}
+static bool MailAccHasBackup() {
+    return !TtsRegStr(L"BakAddr", L"").empty() || !TtsRegStr(L"BakPass", L"").empty();
+}
+static std::wstring MailAccBackupLabel() {
+    if (!MailAccHasBackup()) return L"恢复已删账户（无备份）";
+    std::wstring t = TtsRegStr(L"BakTime", L"");
+    return t.empty() ? L"恢复已删账户" : (L"恢复已删账户（" + t + L"）");
+}
+static bool MailAccRestore() {                      // 把删除前备份的账户写回它原来的槽位
+    if (!MailAccHasBackup()) return false;
+    int acc = 0;
+    std::wstring a = TtsRegStr(L"BakAcc", L"0");
+    for (wchar_t c : a) if (c >= L'0' && c <= L'9') acc = acc * 10 + (c - L'0');
+    if (acc < 0 || acc > 2) acc = 0;
+    wchar_t k[40];
+    swprintf(k, 40, L"MailAddr%s", MailAccSuffix(acc));     TtsRegSet(k, TtsRegStr(L"BakAddr", L"").c_str());
+    swprintf(k, 40, L"MailHost%s", MailAccSuffix(acc));     TtsRegSet(k, TtsRegStr(L"BakHost", L"").c_str());
+    swprintf(k, 40, L"MailPass%s", MailAccSuffix(acc));     TtsRegSet(k, TtsRegStr(L"BakPass", L"").c_str());
+    swprintf(k, 40, L"MailPort%s", MailAccSuffix(acc));     TtsRegSet(k, TtsRegStr(L"BakPort", L"").c_str());
+    swprintf(k, 40, L"MailSmtpHost%s", MailAccSuffix(acc)); TtsRegSet(k, TtsRegStr(L"BakSmtp", L"").c_str());
+    swprintf(k, 40, L"MailSmtpPort%s", MailAccSuffix(acc)); TtsRegSet(k, TtsRegStr(L"BakSmtpPort", L"").c_str());
+    swprintf(k, 40, L"MailPreset%s", MailAccSuffix(acc));   TtsRegSet(k, TtsRegStr(L"BakPreset", L"").c_str());
+    g_mailAcc = acc;
+    TtsRegSet(L"MailAcc", std::to_wstring(acc).c_str());
+    MailLoad();
+    g_mailStatus = L"已恢复账户" + std::to_wstring(acc + 1) + L"，授权码也一起回来了";
+    return true;
 }
 static void MailAccClear(int acc) {                 // 删账户：抹掉该账户的键与列表缓存（正文目录留着不占事）
     wchar_t k[40];
@@ -10851,6 +10952,7 @@ static bool MailSettingsClick(HWND hwnd, int id) {
     }
     if (id == IDC_MAIL_SAVE) {
         g_editTarget = 0;
+        MailAddrHostCheck(hwnd);           // b20：地址与服务商对不上就提醒一句
         MailSave();
         g_mailStatus = L"已保存（授权码已用 DPAPI 加密）";
         ShowBubble(L"记住啦，以后自动帮你看着信箱", 130);
@@ -10859,6 +10961,7 @@ static bool MailSettingsClick(HWND hwnd, int id) {
     }
     if (id == IDC_MAIL_CHECK) {
         g_editTarget = 0;
+        MailAddrHostCheck(hwnd);
         MailSave();                        // 检查前先把页面上的值落盘，避免"填了没点保存就不生效"
         g_mailStatus = L"正在连服务器…";
         RenderGlassSheet(hwnd);
@@ -10880,10 +10983,36 @@ static bool MailSettingsClick(HWND hwnd, int id) {
         return true;
     }
     if (id == IDC_MAIL_ACCDEL) {
-        MailAccClear(g_mailAcc);
-        g_mailStatus = L"账户" + std::to_wstring(g_mailAcc + 1) + L"已删除（地址/授权码/邮件缓存都清了）";
-        if (g_mailAcc != 0) { g_mailAcc = 0; MailLoad(); TtsRegSet(L"MailAcc", L"0"); }
-        ShowBubble(L"这个账户删掉了", 120);
+        int acc = g_mailAcc;
+        // b20：删除是不可撤销的破坏性操作（授权码、缓存一起抹），必须先问一句；
+        // 且删前把该账户整组键备份到 Bak*，删完能在同一页点「恢复已删账户」找回来。
+        std::wstring addr = MailAccFilled(acc) ? TtsRegStr(acc == 1 ? L"MailAddr1" : (acc == 2 ? L"MailAddr2" : L"MailAddr"), L"") : L"";
+        if (addr.empty() && g_mailAddr.empty()) {
+            g_mailStatus = L"账户" + std::to_wstring(acc + 1) + L"本来就是空的，没什么可删";
+            RenderGlassSheet(hwnd);
+            return true;
+        }
+        if (!addr.empty()) {
+            std::wstring msg = L"确定删掉账户" + std::to_wstring(acc + 1) + L"（" + addr + L"）？\n\n"
+                               L"会清掉这个账户的地址、授权码和邮件列表缓存。\n"
+                               L"删除前会自动备份一份，删错了可以在设置页点「恢复已删账户」找回。";
+            if (MessageBoxW(hwnd, msg.c_str(), L"删除邮箱账户", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+                return true;
+        }
+        MailAccBackup(acc);
+        MailAccClear(acc);
+        g_mailStatus = L"账户" + std::to_wstring(acc + 1) + L"已删除（地址/授权码/邮件缓存都清了；已备份，可点左下角恢复）";
+        if (acc != 0) { g_mailAcc = 0; MailLoad(); TtsRegSet(L"MailAcc", L"0"); }
+        ShowBubble(L"这个账户删掉了，能恢复", 120);
+        RenderGlassSheet(hwnd);
+        return true;
+    }
+    if (id == IDC_MAIL_ACCREST) {
+        if (!MailAccRestore()) {
+            ShowBubble(L"还没有可恢复的备份：删过一次账户才会留下", 160);
+            return true;
+        }
+        ShowBubble(L"账户回来了", 120);
         RenderGlassSheet(hwnd);
         return true;
     }
