@@ -1746,6 +1746,9 @@ static void NavBuiltin(const std::wstring& html) {
 
 static void ShowErrorPage(const std::wstring& url, const std::wstring& why) {
     if (!g_sh.wv) return;
+    // 2026-11-27 巡检：此前渲染错误页不留痕，日志里 error page 恒为 0，日报统计失真。
+    // 这里只补一行取证日志，不改渲染流程。
+    Blog("error page url=%s", W2A(url).c_str());
     g_sh.err = why;
     NavBuiltin(ErrorHtml(url, why));
 }
