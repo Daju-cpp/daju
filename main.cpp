@@ -6817,6 +6817,8 @@ static const std::vector<GlassCtrl>& MailListControls() {
         v.push_back({GC::BUTTON, IDC_MAIL_CHECK,  {20,392,240,424}, L"检查新邮件", NULL});
         v.push_back({GC::BUTTON, IDC_MAIL_SAVE,   {248,392,560,424}, L"保存并记住", NULL});
         v.push_back({GC::BUTTON, IDC_MAIL_ACCDEL, {568,392,W-20,424}, L"删除本账户", NULL});
+        // b20：删除前的自动备份可以一键找回，整行放在删除下面（原 256 高布局下方正好空着）
+        v.push_back({GC::BUTTON, IDC_MAIL_ACCREST,{20,430,W-20,462}, L"", NULL});
     }
     return v;
 }
@@ -10299,7 +10301,8 @@ static void RenderGlassSheet(HWND hwnd) {
             if (kind == SheetKind::MAIL && (c.id == IDC_MAIL_ADDR || c.id == IDC_MAIL_PASS || c.id == IDC_MAIL_HOST
                                             || c.id == IDC_MAIL_PORT || c.id == IDC_MAIL_TOGGLE
                                             || c.id == IDC_MAIL_SMTP || c.id == IDC_MAIL_SMTP_PORT
-                                            || c.id == IDC_MAIL_STATUS || c.id == IDC_MAIL_LAST)) {
+                                            || c.id == IDC_MAIL_STATUS || c.id == IDC_MAIL_LAST
+                                            || c.id == IDC_MAIL_ACCREST)) {
                 GlassCtrl t = c; t.text = MailFieldText(c.id); DrawGlassCtrl(g, t);
                 continue;
             }
@@ -10338,6 +10341,9 @@ static void RenderGlassSheet(HWND hwnd) {
                                                 || c.id == IDC_MAIL_SMTP || c.id == IDC_MAIL_SMTP_PORT
                                                 || c.id == IDC_MAIL_STATUS || c.id == IDC_MAIL_LAST)) {
                 GlassCtrl t = c; t.text = MailFieldText(c.id); DrawGlassCtrl(g, t); continue;
+            }
+            if (kind == SheetKind::MAILLIST && (c.id == IDC_MAIL_ACCDEL || c.id == IDC_MAIL_ACCREST)) {
+                GlassCtrl t = c; t.text = MailFieldText(c.id); DrawGlassCtrl(g, t); continue;   // b20：删除带备份、恢复带时间
             }
             if (kind == SheetKind::MAILLIST && c.id >= IDC_MAIL_ACC0 && c.id <= IDC_MAIL_ACC2) {
                 GlassCtrl t = c; t.text = MailAccLabel(c.id - IDC_MAIL_ACC0); DrawGlassCtrl(g, t); continue;
