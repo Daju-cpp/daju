@@ -45,7 +45,7 @@ struct Tls {
     SecPkgContext_StreamSizes sizes = {};
     std::string plain;        // 已解密、还没被消费的字节
     std::wstring err;
-    std::wstring dbg;
+
 
     void closeTls() {
         if (haveCtx) { DeleteSecurityContext(&ctx); haveCtx = false; }
@@ -101,11 +101,11 @@ struct Tls {
                    | SCH_USE_STRONG_CRYPTO;
         SECURITY_STATUS cs = AcquireCredentialsHandleW(NULL, UNISP_NAME_W, SECPKG_CRED_OUTBOUND,
                                                        NULL, &sc, NULL, NULL, &cred, NULL);
-        dbg += L"cred=" + std::to_wstring((int)cs) + L";";
+
         if (cs != SEC_E_OK) {              // 老式结构在新系统上可能被拒，退回默认凭据
             cs = AcquireCredentialsHandleW(NULL, UNISP_NAME_W, SECPKG_CRED_OUTBOUND,
                                            NULL, &sc, NULL, NULL, &cred, NULL);
-            dbg += L"cred2=" + std::to_wstring((int)cs) + L";";
+
         }
         if (cs != SEC_E_OK) {
             err = L"TLS 凭据初始化失败（" + std::to_wstring((int)cs) + L"）";
@@ -140,7 +140,7 @@ struct Tls {
                 pend = pend.substr(pend.size() - inArr[1].cbBuffer);
             else
                 pend.clear();
-            dbg += L"ss" + std::to_wstring(step) + L"=" + std::to_wstring((int)ss) + L"(out" + std::to_wstring((int)out.cbBuffer) + L",left" + std::to_wstring((int)pend.size()) + L");";
+
             if (out.cbBuffer && out.pvBuffer) {
                 sendRaw(out.pvBuffer, (int)out.cbBuffer);
                 FreeContextBuffer(out.pvBuffer);
@@ -148,21 +148,16 @@ struct Tls {
             if (ss == SEC_E_OK) break;
             if (ss == SEC_I_CONTINUE_NEEDED || ss == SEC_E_INCOMPLETE_MESSAGE || ss == SEC_I_INCOMPLETE_CREDENTIALS) {
                 int r = ::recv(s, inBuf.data(), (int)inBuf.size(), 0);
-                if (r <= 0) { err = L"TLS 握手时服务器断开[" + dbg + L"]"; return false; }
+                if (r <= 0) { err = L"TLS 握手时服务器断开"; return false; }
                 pend.append(inBuf.data(), (size_t)r);
                 continue;
             }
-            err = L"TLS 握手失败（错误码 " + std::to_wstring((int)ss) + L"）[" + dbg + L"]";
+            err = L"TLS 握手失败（错误码 " + std::to_wstring((int)ss) + L"）";
             return false;
         }
-        if (ss != SEC_E_OK) { err = L"TLS 握手没完成[" + dbg + L"]"; return false; }
-        SECURITY_STATUS qs = QueryContextAttributesW(&ctx, SECPKG_ATTR_STREAM_SIZES, &sizes);
-        dbg += L"qs=" + std::to_wstring((int)qs) + L"(h" + std::to_wstring((int)sizes.cbHeader)
-             + L",t" + std::to_wstring((int)sizes.cbTrailer) + L",m" + std::to_wstring((int)sizes.cbMaximumMessage) + L");";
-        SecPkgContext_ConnectionInfo ci = {};
-        SECURITY_STATUS cs2 = QueryContextAttributesW(&ctx, SECPKG_ATTR_CONNECTION_INFO, &ci);
-        dbg += L"ci=" + std::to_wstring((int)cs2) + L"(p" + std::to_wstring((int)ci.dwProtocol)
-             + L",c" + std::to_wstring((int)ci.aiCipher) + L");";
+        if (ss != SEC_E_OK) { err = L"TLS 握手没完成"; return false; }
+        QueryContextAttributesW(&ctx, SECPKG_ATTR_STREAM_SIZES, &sizes);
+
         if (!pend.empty()) {                 // 握手包里夹带的后续加密数据，别丢
             std::string carry = pend;
             pend.clear();
@@ -188,7 +183,7 @@ struct Tls {
             SecBufferDesc d = { SECBUFFER_VERSION, 3, b };
             SECURITY_STATUS es = EncryptMessage(&ctx, 0, &d, 0);
             if (es != SEC_E_OK) {
-                err = L"TLS 加密失败(" + std::to_wstring((int)es) + L")[" + dbg + L"]";
+                err = L"TLS 加密失败(" + std::to_wstring((int)es) + L")";
                 return false;
             }
             if (!sendRaw(buf.data(), sizes.cbHeader + (int)n + sizes.cbTrailer)) { err = L"发送失败（连接断了）"; return false; }
@@ -293,7 +288,7 @@ bool ImapFetchRecent(const std::wstring& host, int port, const std::wstring& use
     };
     std::vector<std::string> outL;
 
-    if (!doCmd("a1", "CAPABILITY", outL)) return fail(L"读服务器问候失败[" + tr + L"] " + tls.err + L" {" + tls.dbg + L"}");
+    if (!doCmd("a1", "CAPABILITY", outL)) return fail(L"读服务器问候失败（服务器没回话）");
     outL.clear();
     doCmd("a2", "LOGIN " + Quote(W2U(user)) + " " + Quote(W2U(pass)), outL);
     for (const auto& l : outL) {

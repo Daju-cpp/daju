@@ -7571,7 +7571,7 @@ static bool g_ttsTried = false;      // 只尝试初始化一次，失败就不�
 static std::wstring TtsRegStr(const wchar_t* name, const wchar_t* def) {
     HKEY k; std::wstring out = def;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, KEY_READ, &k) == ERROR_SUCCESS) {
-        wchar_t buf[256] = {0}; DWORD sz = sizeof(buf), type = 0;
+        wchar_t buf[4096] = {0}; DWORD sz = sizeof(buf), type = 0;
         if (RegQueryValueExW(k, name, NULL, &type, (BYTE*)buf, &sz) == ERROR_SUCCESS && buf[0]) out = buf;
         RegCloseKey(k);
     }
