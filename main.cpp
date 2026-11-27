@@ -1,4 +1,4 @@
-// ============================================================
+﻿// ============================================================
 //  大橘 桌面宠物 v9.0 · build29.9 (C++ / Win32 + GDI+)
 //  【版本口径】对外显示统一为 "v9.0 · build29.8"：面板左下角、崩溃日志里的
 //  version=v9.0-build29.9 三处一致。下面代码注释里的 build17 / build22 / build24
@@ -7882,6 +7882,34 @@ static std::wstring MailUnprotect(const std::wstring& hexW) {
     LocalFree(out.pbData);
     return w;
 }
+// build29.9+ 第八轮：自带的 IMAP 客户端（SChannel TLS + 手工发 ID 命令）。
+// 网易在 SELECT 前强制要 ID，curl 发不出来（退出码 67），所以收信改走这里。
+// 实现在 src\mail_imap.cpp。
+bool ImapFetchRecent(const std::wstring& host, int port, const std::wstring& user, const std::wstring& pass,
+                     bool unseen, int maxMsgs, std::vector<std::wstring>* uids,
+                     std::vector<std::string>* raws, std::wstring* errOut);
+// 从整封原文里取一个头字段（只扫头部，遇到空行就停；折行续行也拼上）
+static std::wstring MailHeadValue(const std::string& raw, const char* key) {
+    std::string want = std::string(key) + ":";
+    for (auto& ch : want) ch = (char)tolower((unsigned char)ch);
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t e = raw.find('\n', pos);
+        if (e == std::string::npos) break;
+        std::string line = raw.substr(pos, e - pos);
+        pos = e + 1;
+        while (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) break;                       // 头部结束
+        std::string low = line;
+        for (size_t i = 0; i < low.size() && i < want.size(); ++i) low[i] = (char)tolower((unsigned char)low[i]);
+        if (low.rfind(want, 0) == 0) {
+            std::string v = line.substr(want.size());
+            while (!v.empty() && v[0] == ' ') v.erase(0, 1);
+            return MailDecodeHeader(MailFromUtf8(v));
+        }
+    }
+    return std::wstring();
+}
 static std::wstring MailCurlExe() {
     std::wstring p = L"C:\\Windows\\System32\\curl.exe";
     if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
@@ -8020,64 +8048,26 @@ static void MailCheck(bool manual) {
         return;
     }
     g_mailBusy = true;
-    std::wstring cfg = DP(L"mail_cfg.tmp"), outp = DP(L"mail_out.tmp");
-    {
-        std::string c;
-        c += "url = \"imaps://" + MailUtf8(g_mailHost) + ":" + std::to_string(g_mailPort) + "/INBOX?UNSEEN\"\r\n";
-        std::string u = MailUtf8(g_mailAddr) + ":" + MailUtf8(g_mailPass);
-        std::string esc;
-        for (char ch : u) { if (ch == '"' || ch == '\\') esc += '\\'; esc += ch; }
-        c += "user = \"" + esc + "\"\r\n";
-        c += "silent\r\nmax-time = 30\r\n";
-        HANDLE h = CreateFileW(cfg.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (h != INVALID_HANDLE_VALUE) {
-            DWORD wr = 0; WriteFile(h, c.data(), (DWORD)c.size(), &wr, NULL); CloseHandle(h);
-        }
-    }
-    DWORD code = 0; std::wstring err;
-    bool ran = MailRun(cfg, outp, code, err);
-    std::string raw = MailReadFile(outp);
-    DeleteFileW(cfg.c_str());       // 配置里有明文授权码，用完立刻删
-    DeleteFileW(outp.c_str());
+    // 第八轮：收信改走自带 IMAP（能发 ID 命令，网易系不再报 67）
+    std::vector<std::wstring> chkUids;
+    std::vector<std::string> chkRaws;
+    std::wstring chkErr;
+    bool okCheck = ImapFetchRecent(g_mailHost, g_mailPort, g_mailAddr, g_mailPass, true, 30, &chkUids, &chkRaws, &chkErr);
     g_mailBusy = false;
 
     time_t now = time(NULL); struct tm* lt = localtime(&now);
     wchar_t tb[32]; swprintf(tb, 32, L"%02d:%02d", lt ? lt->tm_hour : 0, lt ? lt->tm_min : 0);
     std::wstring tm = tb;
 
-    if (!ran) { g_mailStatus = L"检查失败：" + err + L"（" + tm + L"）"; BootMark(L"mail_fail_curl"); }
-    else if (code != 0) {
-        std::string low = raw;
-        for (auto& ch : low) ch = (char)tolower((unsigned char)ch);
-        std::wstring why = L"退出码 " + std::to_wstring(code);
-        if (low.find("login") != std::string::npos || low.find("auth") != std::string::npos)
-            why = L"登录被拒（授权码或账号不对）";
-        else if (low.find("could not resolve") != std::string::npos || low.find("connection") != std::string::npos)
-            why = L"连不上服务器（网络或服务器名不对）";
-        g_mailStatus = L"检查失败：" + why + L"（" + tm + L"）";
-        BootMark(L"mail_fail_auth");
+    if (!okCheck) {
+        g_mailStatus = L"检查失败：" + chkErr + L"（" + tm + L"）";
+        BootMark(L"mail_fail_imap");
     } else {
-        // 解析：数 "From:" 行 = 未读封数；取最后一封的 Subject
-        int cnt = 0; std::wstring lastFrom, lastSubj;
-        size_t pos = 0;
-        while (pos < raw.size()) {
-            size_t e = raw.find('\n', pos);
-            std::string line = raw.substr(pos, (e == std::string::npos ? raw.size() : e) - pos);
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            std::string low = line;
-            for (size_t k = 0; k < low.size() && k < 12; ++k) low[k] = (char)tolower((unsigned char)low[k]);
-            if (low.rfind("from:", 0) == 0) {
-                ++cnt;
-                std::string v = line.substr(5);
-                while (!v.empty() && v[0] == ' ') v.erase(0, 1);
-                lastFrom = MailDecodeHeader(MailFromUtf8(v));
-            } else if (low.rfind("subject:", 0) == 0) {
-                std::string v = line.substr(8);
-                while (!v.empty() && v[0] == ' ') v.erase(0, 1);
-                lastSubj = MailDecodeHeader(MailFromUtf8(v));
-            }
-            if (e == std::string::npos) break;
-            pos = e + 1;
+        int cnt = (int)chkRaws.size();
+        std::wstring lastFrom, lastSubj;
+        if (cnt > 0) {
+            lastFrom = MailHeadValue(chkRaws.back(), "From");
+            lastSubj = MailHeadValue(chkRaws.back(), "Subject");
         }
         if (cnt > 0) {
             g_mailStatus = std::wstring(L"未读 ") + std::to_wstring(cnt) + L" 封（检查于 " + tm + L"）";
@@ -8480,45 +8470,34 @@ static void MailListRefresh(bool manual) {
     g_mailListMsg = L"正在连服务器拉最近邮件…（最多十几秒）";
     if (g_mailListWnd) RenderGlassSheet(g_mailListWnd);
 
-    DWORD code = 0; std::wstring err; bool ran = false;
-    std::string raw = MailCurlRaw(L"INBOX?ALL", code, err, ran);
+    // 第八轮：一次连接把自己拉完（自带 IMAP，能发 ID，网易也能收）
     std::vector<std::wstring> uids;
-    if (ran && code == 0) MailParseUidList(raw, uids);
-
-    if (!ran) {
-        g_mailListMsg = L"拉取失败：" + err;
+    std::vector<std::string> raws;
+    std::wstring ierr;
+    bool okList = ImapFetchRecent(g_mailHost, g_mailPort, g_mailAddr, g_mailPass, false, IDC_ML_ROWMAX, &uids, &raws, &ierr);
+    if (!okList) {
+        g_mailListMsg = L"拉取失败：" + ierr;
         g_mailFetching = false;
         if (g_mailListWnd) RenderGlassSheet(g_mailListWnd);
         return;
     }
-    if (code != 0) {
-        std::string low = MailLowerStr(raw);
-        std::wstring why = L"退出码 " + std::to_wstring(code);
-        if (low.find("login") != std::string::npos || low.find("auth") != std::string::npos) why = L"登录被拒（授权码或账号不对）";
-        else if (low.find("resolve") != std::string::npos) why = L"连不上服务器（网络或服务器名不对）";
-        g_mailListMsg = L"拉取失败：" + why;
-        g_mailFetching = false;
-        if (g_mailListWnd) RenderGlassSheet(g_mailListWnd);
-        return;
-    }
-    if (uids.empty()) {
-        g_mailListMsg = L"服务器没回邮件编号（邮箱可能是空的）";
+    if (raws.empty()) {
+        g_mailListMsg = L"信箱是空的（一封都没有）";
         g_mailFetching = false;
         if (g_mailListWnd) RenderGlassSheet(g_mailListWnd);
         return;
     }
 
     g_mailItems.clear();
-    int want = IDC_ML_ROWMAX, fail = 0;
-    for (int k = (int)uids.size() - 1; k >= 0 && want > 0; --k, --want) {
-        DWORD c2 = 0; std::wstring e2; bool r2 = false;
-        std::string msg = MailCurlRaw(L"INBOX;UID=" + uids[(size_t)k], c2, e2, r2);
-        if (!r2 || c2 != 0 || msg.empty()) { ++fail; continue; }
+    int fail = 0;
+    for (size_t k = 0; k < raws.size(); ++k) {         // 服务器端已经按「新→旧」返回
+        std::string msg = raws[k];
+        if (msg.empty()) { ++fail; continue; }
         std::string head, body;
         MailSplitHead(msg, head, body);
         auto fs = MailHeadFields(head);
         MailItem it;
-        it.uid = uids[(size_t)k];
+        it.uid = uids[k];
         it.from = MailHeadText(MailFieldOf(fs, "from"));
         it.subj = MailHeadText(MailFieldOf(fs, "subject"));
         it.date = MailHeadText(MailFieldOf(fs, "date"));
