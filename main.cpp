@@ -10951,38 +10951,21 @@ static void SheetRepaintNow(HWND hwnd) {
     else return;
     RenderGlassSheet(hwnd);
 }
-static void MailAnimateRect(HWND hwnd, const RECT& from, const RECT& to) {
-    const int steps = 9;
-    double fw = from.right - from.left, fh = from.bottom - from.top;
-    double tw = to.right - to.left,    th = to.bottom - to.top;
-    double fcx = (from.left + from.right) / 2.0, fcy = (from.top + from.bottom) / 2.0;
-    double tcx = (to.left + to.right) / 2.0,     tcy = (to.top + to.bottom) / 2.0;
-    g_mailAnimating = true;
-    for (int i = 1; i <= steps; ++i) {
-        double t = (double)i / steps;
-        double e = 1.0 - (1.0 - t) * (1.0 - t);          // ease-out，前快后慢
-        int w = (int)(fw + (tw - fw) * e);
-        int h = (int)(fh + (th - fh) * e);
-        int cx = (int)(fcx + (tcx - fcx) * e);
-        int cy = (int)(fcy + (tcy - fcy) * e);
-        SetWindowPos(hwnd, NULL, cx - w / 2, cy - h / 2, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-        SheetRepaintNow(hwnd);                            // 关键：每帧都重排重绘，内容跟着撑开
-        Sleep(12);
-    }
-    SetWindowPos(hwnd, NULL, to.left, to.top, (int)tw, (int)th, SWP_NOZORDER);
-    g_mailAnimating = false;
-    SheetRepaintNow(hwnd);                                // 收尾再画一次，确保终态像素正确
-}
+// build29.9+ 第十一轮（第二次）：用户不要「慢慢撑开」的过程，要一步直接铺满全屏。
+// 那就去掉逐帧插值，改成一步 SetWindowPos 到位 + 立即按新尺寸重排重绘。
+// 关键是重绘一定要做：分层窗口只改矩形不重绘，多出来的区域会全透明（旧版「跑到左上角/看不到正文」就是这个）。
 static void MailToggleMax(HWND hwnd, bool isView) {
     bool& flag = isView ? g_mvMax : g_mlMax;
     RECT& prev = isView ? g_mvPrev : g_mlPrev;
     RECT cur; GetWindowRect(hwnd, &cur);
-    PrepAnimBg(hwnd);                                  // 一次抓满工作区的底图，动画期间不用反复抓
+    PrepAnimBg(hwnd);                                  // 一次抓满工作区的底图，放大后不用再抓
     if (!flag) {
         prev = cur;
         RECT wa; WorkAreaPhysical(wa);
         flag = true;
-        MailAnimateRect(hwnd, cur, wa);
+        SetWindowPos(hwnd, NULL, wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        SheetRepaintNow(hwnd);                         // 一步全屏，立刻重排重绘
     } else {
         RECT t = prev;
         if (t.right - t.left < 420 || t.bottom - t.top < 300) {
@@ -10993,7 +10976,9 @@ static void MailToggleMax(HWND hwnd, bool isView) {
             t = { lx, ly, lx + w, ly + h };
         }
         flag = false;
-        MailAnimateRect(hwnd, cur, t);
+        SetWindowPos(hwnd, NULL, t.left, t.top, t.right - t.left, t.bottom - t.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        SheetRepaintNow(hwnd);
     }
     MailWinRemember(isView ? L"View" : L"List", hwnd, flag);
 }
@@ -11179,8 +11164,8 @@ static void ApplyHomeLayout() {
     int ly = wa.top + ((wa.bottom - wa.top) - th) / 2;
     RECT to = { lx, ly, lx + tw, ly + th };
     RECT cur; GetWindowRect(g_homeWnd, &cur);
-    // build29.9+ 第十一轮：「大橘的家」大/小切换也走邮箱窗那套以中心为锚点的动画，
-    // 不再一下跳过去；动画每帧按当前尺寸重排重绘，不会出现左上角一块旧内容。
+    // build29.9+ 第十一轮：「大橘的家」大/小切换也改成一步到位（用户不要慢慢撑开的过程），
+    // 一步 SetWindowPos + 立刻按新尺寸重绘，避免左上角残留旧内容。
     if (cur.left == to.left && cur.top == to.top &&
         cur.right - cur.left == tw && cur.bottom - cur.top == th) {
         g_homeW = tw; g_homeH = th;
@@ -11191,7 +11176,8 @@ static void ApplyHomeLayout() {
         return;
     }
     PrepAnimBg(g_homeWnd);
-    MailAnimateRect(g_homeWnd, cur, to);
+    SetWindowPos(g_homeWnd, NULL, to.left, to.top, tw, th, SWP_NOZORDER | SWP_NOACTIVATE);
+    SheetRepaintNow(g_homeWnd);
     g_homeW = tw; g_homeH = th;
 }
 
