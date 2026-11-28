@@ -8017,7 +8017,7 @@ static bool MailRun(const std::wstring& cfg, const std::wstring& outp, DWORD& co
     std::wstring cmd = L"\"" + exe + L"\" -sS -K \"" + cfg + L"\"";
     BOOL ok = CreateProcessW(NULL, cmd.data(), NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
     if (!ok) { CloseHandle(hOut); DeleteFileW(outp.c_str()); err = L"curl 起不来"; return false; }
-    DWORD w = WaitForSingleObject(pi.hProcess, 45000);
+    DWORD w = WaitForSingleObject(pi.hProcess, 35000);   // 比 curl 自己的 max-time 多留 5 秒给进程收尾
     if (w == WAIT_TIMEOUT) { TerminateProcess(pi.hProcess, 99); code = 99; err = L"超时（连不上服务器）"; }
     else GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(hOut);
@@ -8532,6 +8532,8 @@ static void MailListLoadCache() {
         if (!it.uid.empty()) g_mailItems.push_back(it);
         if ((int)g_mailItems.size() >= IDC_ML_ROWMAX2) break;
     }
+    if (!g_mailItems.empty() && g_mailListMsg == L"还没拉过，点「刷新」收一次")
+        g_mailListMsg = L"上次拉到的 " + std::to_wstring(g_mailItems.size()) + L" 封（本地缓存），点「刷新」收新的";
 }
 static void MailListSaveCache() {
     std::wstring txt;
@@ -8696,7 +8698,7 @@ static bool MailSend(const std::wstring& fromAddr, const std::wstring& pass,
         c += "mail-from = \"" + MailUtf8(fromAddr) + "\"\r\n";
         c += "mail-rcpt = \"" + MailUtf8(to) + "\"\r\n";
         c += "upload-file = \"" + MailUtf8(eml) + "\"\r\n";
-        c += "silent\r\nmax-time = 45\r\n";
+        c += "silent\r\nmax-time = 30\r\n";
         HANDLE h = CreateFileW(cfg.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (h == INVALID_HANDLE_VALUE) { DeleteFileW(eml.c_str()); why = L"临时文件写不进去"; return false; }
         DWORD wr = 0; WriteFile(h, c.data(), (DWORD)c.size(), &wr, NULL); CloseHandle(h);
@@ -8713,7 +8715,13 @@ static bool MailSend(const std::wstring& fromAddr, const std::wstring& pass,
         if (low.find("auth") != std::string::npos || low.find("535") != std::string::npos)
             why = L"服务器拒了授权码（SMTP 要用邮箱的授权码，不是登录密码）";
         else if (low.find("resolve") != std::string::npos) why = L"连不上 SMTP 服务器（域名或网络不对）";
-        else why = L"发送失败，退出码 " + std::to_wstring(code);
+        else if (low.find("rcpt") != std::string::npos || low.find("550") != std::string::npos
+                 || low.find("551") != std::string::npos || low.find("553") != std::string::npos
+                 || low.find("554") != std::string::npos || low.find("552") != std::string::npos)
+            why = L"收件人被服务器拒了（地址不存在或被判垃圾邮件）";
+        else if (low.find("too slow") != std::string::npos || low.find("timeout") != std::string::npos)
+            why = L"SMTP 服务器响应太慢，过一会儿再试";
+        else why = L"发送失败（网络或服务器原因，退出码 " + std::to_wstring(code) + L"）";
         return false;
     }
     return true;
@@ -8730,9 +8738,9 @@ static DWORD WINAPI MailJobProc(LPVOID p) {
     else
         j->ok = ImapFetchRecent(j->host, j->port, j->addr, j->pass, j->kind == 1,
                                 j->kind == 1 ? 30 : IDC_ML_ROWMAX, &j->uids, &j->raws, &j->err);
-    if (g_hwnd) {
+    if (g_hwnd && IsWindow(g_hwnd)) {
         PostMessageW(g_hwnd, WM_APP_MAILJOB, 0, (LPARAM)j);
-    } else {                                     // 主窗已经没了（正在退出）
+    } else {                                     // 主窗已经没了（正在退出），自己收尾，别把标志留在真上
         delete j;
         InterlockedExchange(&g_mailJobRunning, 0);
     }
@@ -10396,7 +10404,10 @@ static void RenderGlassSheet(HWND hwnd) {
                 DrawGlassCtrl(g, t); continue;
             }
             if (kind == SheetKind::MAILLIST && c.id == IDC_MC_STATUS) {
-                GlassCtrl t = c; t.text = g_mcStatus; DrawGlassCtrl(g, t); continue;
+                GlassCtrl t = c;
+                size_t fit = (size_t)((c.r.right - c.r.left) / 15);       // 状态行只有发送键右边那一条，估计放不下就先截（比按 7px 保守，宁可提前省略也不顶到窗口边）
+                t.text = MailCut(g_mcStatus, fit > 4 ? fit : 4);
+                DrawGlassCtrl(g, t); continue;
             }
             // 设置页复用邮箱面板那套动态文字（同一批 id，同一个落盘逻辑）
             if (kind == SheetKind::MAILLIST && (c.id == IDC_MAIL_ADDR || c.id == IDC_MAIL_PASS || c.id == IDC_MAIL_HOST

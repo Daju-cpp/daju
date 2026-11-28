@@ -46,6 +46,7 @@ struct Tls {
     std::string plain;        // 已解密、还没被消费的字节
     std::wstring err;
     bool preGreeted = false;  // 143 走 STARTTLS 时，服务器问候语在升级前就读掉了
+    ULONGLONG deadline = 0;   // 整次会话的硬上限：单次超时之外再兜一层，避免一封信一封信慢慢磨
 
 
     void closeTls() {
@@ -73,7 +74,7 @@ struct Tls {
         for (addrinfo* p = res; p; p = p->ai_next) {
             SOCKET t = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
             if (t == INVALID_SOCKET) continue;
-            DWORD to = 20000;
+            DWORD to = 12000;   // 单次收发上限：邮件服务器正常 1 秒内就回，12 秒没动就是卡住了
             setsockopt(t, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof(to));
             setsockopt(t, SOL_SOCKET, SO_SNDTIMEO, (const char*)&to, sizeof(to));
             if (::connect(t, p->ai_addr, (int)p->ai_addrlen) == 0) { s = t; break; }
@@ -81,6 +82,7 @@ struct Tls {
         }
         freeaddrinfo(res);
         if (s == INVALID_SOCKET) { err = L"连不上服务器（网络不通或被拦）"; return false; }
+        deadline = GetTickCount64() + 45000;   // 整次会话 45 秒封顶，慢就早点回话，别让界面等成“没反应”
         if (port == 993) return handshake(host);       // 993 = 连上即 TLS
         // 143 / 其它端口：明文问候 → STARTTLS → 就地升级为 TLS
         std::string greet, resp;
@@ -219,6 +221,7 @@ struct Tls {
 
     // 把 socket 上的一批数据解密后追加进 plain
     bool pump() {
+        if (deadline && GetTickCount64() > deadline) { err = L"邮件服务器响应太慢，先不收了"; return false; }
         char raw[65536];
         int r = ::recv(s, raw, sizeof(raw), 0);
         if (r <= 0) return false;
