@@ -1150,7 +1150,9 @@ static void PlayPurr() {
     TracePhase(PH_SOUND);
     if (g_silent) return;                       // 只受全局静音约束（抚摸是用户主动交互，不受自动猫叫/免打扰门控）
     if (!g_purr || !g_purrSize) return;
-    // build29.5：呼噜也走音量档，用缩放副本（100% 档为 NULL，直接播原声）
+    // build29.9+ 第十一轮：缩放副本没做出来（音源不是 16bit PCM）时，除最大档外宁可不响，
+    // 也不要拿原声满电平去轰人。
+    if (!g_purrVolData && g_volLevel < 3) return;
     PlaySoundW((LPCWSTR)(g_purrVolData ? g_purrVolData : g_purr), NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
     g_purrLastPlay = GetTickCount64();
 }
@@ -1199,10 +1201,18 @@ static void BuildMeowVolume() {
     g_meowVolData = ScaleWavPcm(g_meow, g_meowSize, g_meowVol, &g_meowVolSize);
 }
 
+// build29.9+ 第十一轮：呼噜单独做电平标定（用户反馈「呼噜就算音量调小还是特别响」）。
+// 实测两段音源本身的电平差很多：purr.wav 峰值 -13.0 dBFS / RMS -30.6 dBFS，
+// meow.wav 峰值 -27.8 dBFS / RMS -42.7 dBFS。同一个档位百分比对它们并不等价，
+// 呼噜实际比喵叫高十几 dB，而且它是持续低频碾压感更强。
+// 所以呼噜在喵叫档位基础上再压到 30%（满档峰值约 -23，和喵叫满档听感接近）。
+static const int PURR_GAIN_PCT = 30;
 static void BuildPurrVolume() {
     if (g_purrVolData) { delete[] g_purrVolData; g_purrVolData = NULL; }
     g_purrVolSize = 0;
-    g_purrVolData = ScaleWavPcm(g_purr, g_purrSize, g_meowVol, &g_purrVolSize);   // 与喵叫同档
+    int pct = g_meowVol * PURR_GAIN_PCT / 100;
+    if (pct <= 0) return;                          // 静音档不生成副本（PlayPurr 另有 g_silent 门控）
+    g_purrVolData = ScaleWavPcm(g_purr, g_purrSize, pct, &g_purrVolSize);
 }
 
 static void PlayMeow(bool autoM = false) {
@@ -10831,9 +10841,14 @@ static void MailWinRemember(const wchar_t* kindName, HWND hwnd, bool maximized) 
 }
 // 无边框毛玻璃窗 + 三钮：用 WS_EX_APPWINDOW 拿到任务栏按钮，最小化后能从任务栏点回来
 static HWND CreateMailSheetWindow(LPCWSTR title, int defW, int defH, SheetKind kind,
-                                  const wchar_t* kindName, RECT& prev, bool& maxFlag) {
+                                  const wchar_t* kindName, RECT& prev, bool& maxFlag,
+                                  const RECT* forceRect = nullptr, int maxOverride = -1) {
     int w = defW, h = defH;
     RECT r = MailWinRestoreRect(kindName, defW, defH, w, h);
+    // build29.9+ 第十一轮：读信窗要跟列表窗同一个矩形（点邮件不该「缩成小窗」）
+    if (forceRect && forceRect->right - forceRect->left >= 420 && forceRect->bottom - forceRect->top >= 300) {
+        r = *forceRect; w = r.right - r.left; h = r.bottom - r.top;
+    }
     HWND wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW,
         L"DajuSheetWnd", title, WS_POPUP | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
         r.left, r.top, w, h, NULL, NULL, g_hInst, NULL);
@@ -10853,12 +10868,20 @@ static HWND CreateMailSheetWindow(LPCWSTR title, int defW, int defH, SheetKind k
     SetWindowPos(wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     SetForegroundWindow(wnd); SetActiveWindow(wnd); SetFocus(wnd);
     if (g_hwnd) ShowWindow(g_hwnd, SW_SHOW);
-    // 上次是最大化状态就直接铺满工作区
-    if (MailWinGeomGet(kindName, L"Max", 0)) {
+    // 上次是最大化状态就直接铺满工作区（forceRect 时由调用方用 maxOverride 指定初始大小态）
+    int maxMem = (maxOverride >= 0) ? maxOverride : (MailWinGeomGet(kindName, L"Max", 0) ? 1 : 0);
+    if (maxMem) {
         RECT wa; WorkAreaPhysical(wa);
-        prev = r;
+        if (prev.right - prev.left < 420 || prev.bottom - prev.top < 300) prev = r;
         maxFlag = true;
         SetWindowPos(wnd, NULL, wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top, SWP_NOZORDER);
+        RECT cr2; GetClientRect(wnd, &cr2);
+        cw = cr2.right - cr2.left; ch = cr2.bottom - cr2.top;
+        FreePanelBg(wnd);
+        SetPanelBg(wnd, CaptureBlur(wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top));
+        RenderGlassSheet(wnd);
+    } else {
+        maxFlag = false;
     }
     return wnd;
 }
@@ -10880,15 +10903,54 @@ static void CreateMailViewSheet() {
     if (g_mailSel < 0 || g_mailSel >= (int)g_mailItems.size()) { ShowBubble(L"先点一封邮件", 100); return; }
     if (g_mailViewWnd && IsWindow(g_mailViewWnd)) DestroyWindow(g_mailViewWnd);
     MailBodyLoad(g_mailSel);
-    if (g_mailListWnd) ShowWindow(g_mailListWnd, SW_HIDE);   // 二级窗口盖住列表，返回时再放出来
+    // build29.9+ 第十一轮：读信窗沿用列表窗的矩形与大小态。
+    // 以前读信窗总是按自己记忆的 760×620 新建，列表是最大化 1920×1030 时点一封邮件，
+    // 观感就是「窗口一下子变小」，小窗里正文只露出一小条。
+    bool hasList = (g_mailListWnd && IsWindow(g_mailListWnd));
+    RECT lr = { 0, 0, 0, 0 };
+    bool listMax = false;
+    if (hasList) {
+        GetWindowRect(g_mailListWnd, &lr);
+        listMax = g_mlMax;
+        if (listMax && g_mlPrev.right - g_mlPrev.left >= 420 && g_mlPrev.bottom - g_mlPrev.top >= 300)
+            g_mvPrev = g_mlPrev;                       // 读信窗还原时回到列表窗的还原矩形
+        ShowWindow(g_mailListWnd, SW_HIDE);            // 二级窗口盖住列表，返回时再放出来
+    }
     g_mailViewWnd = CreateMailSheetWindow(L"大橘邮箱 · 读信", 760, 620, SheetKind::MAILVIEW,
-                                          L"View", g_mvPrev, g_mvMax);
+                                          L"View", g_mvPrev, g_mvMax,
+                                          hasList ? &lr : nullptr, hasList ? (listMax ? 1 : 0) : -1);
+    if (hasList) MailWinRemember(L"View", g_mailViewWnd, g_mvMax);
 }
 // 最大化 / 还原：无边框窗口不能走 SW_MAXIMIZE（125% 下会按逻辑像素算，整窗偏到左上），
 // 一律用物理工作区自己做；还原回上次非最大化的矩形。
 // build29.9+ 第七轮：SetWindowPos 一步到位时 Windows 以左上角为锚点，观感是「先跳左上再往右下拉」。
 // 改成以窗口中心为锚点逐帧插值（约 130ms），视觉上就是从中间撑开 / 收回中间。
 static bool g_mailAnimating = false;
+// build29.9+ 第十一轮：这次「最大化跑到左上角 / 只看到左上角一小块白板」的真因不是锚点，
+// 而是插值帧只改了窗口矩形、从没重排重绘过内容：分层窗口(UpdateLayeredWindow)的位图
+// 还是旧尺寸那一张，窗口放大后多出来的区域全透明，正文自然「看不见」。
+// 修法：动画前先按整个工作区抓一张背景（这几块面板都是 alpha 255，不透底，抓到自己也没关系），
+// 每一帧都按当前客户区尺寸重排控件并重绘，最后一帧再补一次。
+static void PrepAnimBg(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    RECT wa; WorkAreaPhysical(wa);
+    FreePanelBg(hwnd);
+    Bitmap* b = CaptureBlur(wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top);
+    if (b) SetPanelBg(hwnd, b);
+}
+// 按窗口当前客户区重排该面板并重绘（HOME / 邮箱列表 / 读信窗三种）
+static void SheetRepaintNow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    SheetKind kind = GetSheetKind(hwnd);
+    RECT cr; GetClientRect(hwnd, &cr);
+    int nw = cr.right - cr.left, nh = cr.bottom - cr.top;
+    if (nw <= 0 || nh <= 0) return;
+    if (kind == SheetKind::MAILVIEW)      { g_mvW = nw; g_mvH = nh; MailRewrap(nw); }
+    else if (kind == SheetKind::MAILLIST) { g_mlW = nw; g_mlH = nh; }
+    else if (kind == SheetKind::HOME)     { g_homeW = nw; g_homeH = nh; }
+    else return;
+    RenderGlassSheet(hwnd);
+}
 static void MailAnimateRect(HWND hwnd, const RECT& from, const RECT& to) {
     const int steps = 9;
     double fw = from.right - from.left, fh = from.bottom - from.top;
@@ -10904,15 +10966,18 @@ static void MailAnimateRect(HWND hwnd, const RECT& from, const RECT& to) {
         int cx = (int)(fcx + (tcx - fcx) * e);
         int cy = (int)(fcy + (tcy - fcy) * e);
         SetWindowPos(hwnd, NULL, cx - w / 2, cy - h / 2, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-        Sleep(14);
+        SheetRepaintNow(hwnd);                            // 关键：每帧都重排重绘，内容跟着撑开
+        Sleep(12);
     }
     SetWindowPos(hwnd, NULL, to.left, to.top, (int)tw, (int)th, SWP_NOZORDER);
     g_mailAnimating = false;
+    SheetRepaintNow(hwnd);                                // 收尾再画一次，确保终态像素正确
 }
 static void MailToggleMax(HWND hwnd, bool isView) {
     bool& flag = isView ? g_mvMax : g_mlMax;
     RECT& prev = isView ? g_mvPrev : g_mlPrev;
     RECT cur; GetWindowRect(hwnd, &cur);
+    PrepAnimBg(hwnd);                                  // 一次抓满工作区的底图，动画期间不用反复抓
     if (!flag) {
         prev = cur;
         RECT wa; WorkAreaPhysical(wa);
@@ -11107,15 +11172,27 @@ static void ApplyHomeLayout() {
     if (!g_homeWnd) return;
     RECT wa; WorkAreaPhysical(wa);
     if (wa.right <= wa.left || wa.bottom <= wa.top) { wa.left = 0; wa.top = 0; wa.right = 1920; wa.bottom = 1080; }
-    if (g_homeMax) { g_homeW = wa.right - wa.left; g_homeH = wa.bottom - wa.top; }
-    else           { g_homeW = 460; g_homeH = 600; }
+    int tw = g_homeMax ? (wa.right - wa.left) : 460;
+    int th = g_homeMax ? (wa.bottom - wa.top) : 600;
     if (g_homeMax) HideWidgetsForBigPanel(); else RestoreWidgetsAfterBigPanel();
-    // build28.6-hotfix：统一走设计物理尺寸入口，切大小态也按物理工作区居中
-    SheetFitDesign(g_homeWnd, g_homeW, g_homeH, SWP_NOACTIVATE);
-    FreePanelBg(g_homeWnd);                       // 尺寸变了，旧背景作废，按新尺寸重捕获
-    RECT newR; GetWindowRect(g_homeWnd, &newR);
-    SetPanelBg(g_homeWnd, CaptureBlur(newR.left, newR.top, newR.right - newR.left, newR.bottom - newR.top));
-    RenderGlassSheet(g_homeWnd);
+    int lx = wa.left + ((wa.right - wa.left) - tw) / 2;
+    int ly = wa.top + ((wa.bottom - wa.top) - th) / 2;
+    RECT to = { lx, ly, lx + tw, ly + th };
+    RECT cur; GetWindowRect(g_homeWnd, &cur);
+    // build29.9+ 第十一轮：「大橘的家」大/小切换也走邮箱窗那套以中心为锚点的动画，
+    // 不再一下跳过去；动画每帧按当前尺寸重排重绘，不会出现左上角一块旧内容。
+    if (cur.left == to.left && cur.top == to.top &&
+        cur.right - cur.left == tw && cur.bottom - cur.top == th) {
+        g_homeW = tw; g_homeH = th;
+        FreePanelBg(g_homeWnd);
+        RECT nr; GetWindowRect(g_homeWnd, &nr);
+        SetPanelBg(g_homeWnd, CaptureBlur(nr.left, nr.top, nr.right - nr.left, nr.bottom - nr.top));
+        RenderGlassSheet(g_homeWnd);
+        return;
+    }
+    PrepAnimBg(g_homeWnd);
+    MailAnimateRect(g_homeWnd, cur, to);
+    g_homeW = tw; g_homeH = th;
 }
 
 static void CreateFocusSheet() {
