@@ -1,9 +1,8 @@
 ﻿// ============================================================
 //  大橘 桌面宠物 v9.0 · build29.9 (C++ / Win32 + GDI+)
-//  【版本口径】对外显示统一为 "v9.0 · build29.8"：面板左下角、崩溃日志里的
-//  version=v9.0-build29.9 三处一致。下面代码注释里的 build17 / build22 / build24
-//  是"这条改动首次出现在哪一版"的溯源标记，build23h…build23r 是 build23「整治修复版」
-//  批次内的补丁序号 —— 两者都按原样保留，不随对外版本号改写，否则会丢掉改动来源。
+//  【版本口径】对外显示统一为 "v9.0 · build29.9"：面板左下角、崩溃日志里的
+//  version 与这里三处一致。改动来源以 _archive\builds 里的备份和《大橘更新史》为准，
+//  代码注释只写"为什么这样写"，不再逐条标注首次出现在哪一版。
 //  - 透明、置顶、无边框窗口；任务栏不显示图标（桌宠本体）
 //  - 待机(坐下+眨眼+微动) / 走路循环(左右+上下随机、到边掉头、镜像)
 //  - 左键点击：实体"喵"声 + 转头面向用户，保持走动
@@ -19,7 +18,7 @@
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <windowsx.h>
-#include <psapi.h>      // build19：K32GetProcessMemoryInfo 采样自身工作集
+#include <psapi.h>      // K32GetProcessMemoryInfo 采样自身工作集
 #include <mmsystem.h>
 #include <wtypes.h>
 #include <objidl.h>
@@ -29,7 +28,7 @@
 #include <shlobj.h>
 #include <commctrl.h>
 #include <wininet.h>
-#include <wtsapi32.h>   // build25：锁屏/解锁感知（WM_WTSSESSION_CHANGE）
+#include <wtsapi32.h>   // 锁屏/解锁感知（WM_WTSSESSION_CHANGE）
 #include <setupapi.h>
 #include <uiautomation.h>
 #include <oleauto.h>
@@ -37,8 +36,8 @@
 #include <iphlpapi.h>
 #include <commdlg.h>
 #include <zlib.h>
-#include <dpapi.h>      // build29.7：剪贴板历史加密落盘（CryptProtectData）
-#include <imm.h>        // build29.9+：速记窗输入法组字（ImmGetCompositionStringW）
+#include <dpapi.h>      // 剪贴板历史加密落盘（CryptProtectData）
+#include <imm.h>        // 速记窗输入法组字（ImmGetCompositionStringW）
 #include <cwctype>
 #include <cstring>
 #include <cstdlib>
@@ -59,7 +58,7 @@
 
 #include "resource.h"
 #include "ai_engine.h"
-#include "browser.h"    // build25.5：大橘浏览器模块（browser.cpp），本体只负责外壳与外观
+#include "browser.h"    // 大橘浏览器模块（browser.cpp），本体只负责外壳与外观
 
 using namespace Gdiplus;
 
@@ -68,9 +67,9 @@ using namespace Gdiplus;
 #define TIMER_ID      1
 #define TIMER_MS      30
 #define TIMER_TOUCH   3   // 触摸长按计时（弹右键菜单）
-#define TIMER_MEM     12  // build18：内存水位巡检（30 秒一次）
-#define TIMER_FOCUS   13  // build18：专注模式全屏检测（2 秒一次）
-#define TIMER_TRAY    14  // build25：托盘图标重试（原先复用 1，撞了 TIMER_ID 把动画定时器杀掉）
+#define TIMER_MEM     12  // 内存水位巡检（30 秒一次）
+#define TIMER_FOCUS   13  // 专注模式全屏检测（2 秒一次）
+#define TIMER_TRAY    14  // 托盘图标重试（原先复用 1，撞了 TIMER_ID 把动画定时器杀掉）
 #define GLASS_TIMER   3
 #define GLASS_MS      250
 
@@ -88,12 +87,12 @@ enum class Behavior { FREE_RANDOM, TASKBAR_ONLY };
 static Bitmap* g_idle0 = NULL;
 static Bitmap* g_idle1 = NULL;
 static Bitmap* g_happy = NULL;
-static Bitmap* g_pet0  = NULL;                   // build29.3：抚摸眯眼享受帧
-static Bitmap* g_pet1  = NULL;                   // build29.3：呼噜埋头帧
-static Bitmap* g_pet2  = NULL;                   // build29.3：拖拽悬挂帧
+static Bitmap* g_pet0  = NULL;                   // 抚摸眯眼享受帧
+static Bitmap* g_pet1  = NULL;                   // 呼噜埋头帧
+static Bitmap* g_pet2  = NULL;                   // 拖拽悬挂帧
 static Bitmap* g_walk[4] = {NULL,NULL,NULL,NULL};
 static Bitmap* g_squat[3] = {NULL,NULL,NULL};    // 坐下动画中间帧
-static Bitmap* g_brIcon = NULL;                  // build28.5：浏览器标签条左侧的独立图标（猫头 + 地球）
+static Bitmap* g_brIcon = NULL;                  // 浏览器标签条左侧的独立图标（猫头 + 地球）
 
 static Mode     g_mode       = Mode::WALK;
 static Behavior g_behavior   = Behavior::FREE_RANDOM;
@@ -120,7 +119,7 @@ static double   g_feedTx = 0, g_feedTy = 0;   // 目标图标屏幕坐标
 static std::wstring g_feedPath;          // 待吃掉的路径
 static int      g_feedHintT  = 0;        // 开关未开时的提示气泡帧
 static int      g_feedTimeout = 0;       // 投喂走向目标超时计数（防永久卡走）
-// build21：从大面板点「投喂食物」时先关面板播吃饭动画，动画结束再自动把面板放回来。
+// 从大面板点「投喂食物」时先关面板播吃饭动画，动画结束再自动把面板放回来。
 // 这样既满足「点选项不要丢面板」，又不至于让吃饭动画被贴满工作区的大面板挡住。
 static bool     g_homeReopenAfterFeed = false;
 static POINT    g_rightClickPos = {0, 0};   // 全局钩子记录的用户最近一次右键位置（即被投喂文件图标位置）
@@ -181,16 +180,15 @@ static HWND     g_hwnd = NULL;
 
 static BYTE*    g_meow     = NULL;
 static DWORD    g_meowSize = 0;
-// build19：喵叫独立音量（40/70/100 三档）。原版直接播资源里的 WAV，音量只能跟着系统走；
-// 这里在内存里把 16bit PCM 采样按比例缩放，得到一份"调过音量的副本"，再交给 PlaySound 播放。
+// 音量：4 档（0=静音 1=小声 2=中等 3=大声），喵叫与呼噜共用同一档，档位存 HKCU 的 VolLevel。
+// 实现方式是在内存里把 16bit PCM 采样按比例缩放出一份副本再交给 PlaySound，
+// 不依赖系统音量。g_silent 只是「档位 0」的派生值，各处 Play* 的门控不用另改。
 static int      g_meowVol     = 100;
 static BYTE*    g_meowVolData = NULL;    // 缩放后的 WAV（音量=100 时为 NULL，直接播原数据）
 static DWORD    g_meowVolSize = 0;
 static bool     g_memWarnOn   = true;    // 内存告警气泡开关（关掉只是不弹气泡，降速保护照旧生效）
 static bool     g_quietOn     = false;   // 夜间免打扰：开启后安静时段内不自动喵叫（主动点击/投喂照常出声）
-// build29.5：把"静音开关"升级成 4 档音量（0=静音 1=小声 2=中等 3=大声），喵叫与呼噜一起走同一档，
-// 档位存 HKCU\VolLevel。g_silent 退化为"档位 0"的派生值，所有 Play* 的门控不用改。
-static int      g_volLevel    = 2;       // 默认中等（原先固定 100% 太吵，尤其呼噜）
+static int      g_volLevel    = 2;       // 默认中等（满档 100% 太吵，尤其呼噜）
 static BYTE*    g_purrVolData = NULL;    // 呼噜音量缩放副本（100% 时为 NULL，直接播原声）
 static DWORD    g_purrVolSize = 0;
 static int      g_quietFrom   = 23;      // 安静时段起点（小时，含）
@@ -213,7 +211,7 @@ static HWND g_calWnd   = NULL;
 static HWND g_noteWnd  = NULL;
 static HWND g_menuWnd  = NULL;
 static HWND g_focusWnd = NULL;    // 专注模式设置面板
-static HWND g_browserWnd = NULL;  // build25.5：大橘浏览器面板（外壳由本体画，内容区交给 browser.cpp）
+static HWND g_browserWnd = NULL;  // 大橘浏览器面板（外壳由本体画，内容区交给 browser.cpp）
 static HWND g_brAddrEdit = NULL;  // 浏览器外壳地址栏真输入框（EDIT 子控件）
 static WNDPROC g_brAddrOrig = nullptr; // 地址栏 EDIT 原窗口过程（子类化用）
 static HWND g_brSearchEdit = NULL;      // 顶部工具栏右半：搜索引擎输入框
@@ -256,7 +254,7 @@ static int g_hoverId = 0;        // 当前鼠标悬停的控件
 enum class SheetKind { NONE, HOME, ALARM, CALENDAR, NOTEBOOK, MENU, RESOURCE, WEATHER, TODO, ANNIVERSARY, CLIPBOARD, STICKYHIST, AI, AIMODE, FOCUS, TOMATO, POCKET, OVERVIEW, BROWSER, SKIN, VOL, VOICE, MAIL, QUICKNOTE, MAILLIST, MAILVIEW };
 static HFONT g_uiFont = NULL;
 
-static std::map<HWND, Bitmap*>* g_panelBgMap = NULL;   // build19-fix：每个面板存自己的毛玻璃静态背景
+static std::map<HWND, Bitmap*>* g_panelBgMap = NULL;   // 每个面板存自己的毛玻璃静态背景
 static Bitmap* GetPanelBg(HWND hw) {
     if (!g_panelBgMap) return NULL;
     auto it = g_panelBgMap->find(hw);
@@ -287,9 +285,9 @@ static void LogEvent(const std::wstring& what);   // 锁屏期间提醒攒着要
 static bool g_sessionLocked = false;              // 锁屏 / 挂起中（原定义移到此处，气泡要先判它）
 static std::wstring g_bubbleText;
 static int g_bubbleT = 0;               // 气泡剩余显示帧（30ms/帧）
-static int g_bubbleScale = 100;         // build19：气泡停留倍率（60=短 / 100=标准 / 150=长），启动时从注册表读
+static int g_bubbleScale = 100;         // 气泡停留倍率（60=短 / 100=标准 / 150=长），启动时从注册表读
 static void ShowBubble(const std::wstring& t, int frames) {
-    // build19：停留时长三档统一在这里换算，调用处各处的"帧数"保持原义
+    // 停留时长三档统一在这里换算，调用处各处的"帧数"保持原义
     if (frames > 0 && g_bubbleScale != 100) {
         frames = (int)((long long)frames * g_bubbleScale / 100);
         if (frames < 1) frames = 1;
@@ -297,13 +295,13 @@ static void ShowBubble(const std::wstring& t, int frames) {
     g_bubbleText = t; g_bubbleT = frames;
 }
 
-// build25：重要提醒的系统级兜底。自绘气泡只在桌宠可见时有用（专注模式收缩、桌面被遮挡、
+// 重要提醒的系统级兜底。自绘气泡只在桌宠可见时有用（专注模式收缩、桌面被遮挡、
 // 或大橘被隐藏时看不到），所以关键提醒再走一条托盘气泡（NIF_INFO），实现在托盘区（TrayAdd 之后）。
 static void BalloonNotify(const std::wstring& title, const std::wstring& text);
-// 2026-11-13（缺口①收尾）：锁屏 / 挂起期间到点的提醒，用户根本看不见。
+// 锁屏 / 挂起期间到点的提醒，用户根本看不见。
 // 这里不丢掉，先攒进 g_heldReminders，解锁时统一补一条汇总气泡 + 一条托盘通知。
 static std::vector<std::wstring> g_heldReminders;
-// 2026-11-13（缺口①收尾·全屏）：全屏跑游戏 / 看视频 / 放 PPT 时，自绘气泡被盖住、
+// 全屏跑游戏 / 看视频 / 放 PPT 时，自绘气泡被盖住、
 // 托盘横幅也被全屏窗口遮住，提醒等于没响。判据：前台窗口矩形覆盖所在显示器 95% 以上，
 // 且不是桌面/任务栏这类本来就满屏的窗口。全屏时同样攒进 g_heldReminders，退出全屏后补发。
 static bool IsFullscreenForeground() {
@@ -356,24 +354,24 @@ static int      g_festivalDelay = 0;    // 节日祝福延迟帧（避开问候�
 static std::wstring g_festivalMsg;      // 待显示的节日祝福
 static int GetFeedCount();              // 前向声明（好感度计数，实现在设置区）
 static void FeedGained();               // 投喂成功：好感+1 + 概率爱心气泡
-static const wchar_t* AffectionLevel(int n);   // build19：好感度关系档文字
-static int AffectionTier(int n);               // build19：关系档序号（0..5），用于判断"晋升"
+static const wchar_t* AffectionLevel(int n);   // 好感度关系档文字
+static int AffectionTier(int n);               // 关系档序号（0..5），用于判断"晋升"
 static std::wstring AffectionText();    // 大橘菜单「好感度」格的文字
 static void ShowAffection();            // 点「好感度」：气泡给出数值与关系档
-static int AffUnlockCount();            // build29.3（3.4）：按 20 点一档算已解锁条数
-static void AffectionUnlockCheck(int n);// build29.3（3.4）：跨阈值时一次性提示 + 写日志
-static ULONGLONG g_lastFeedTick = 0;    // build19：上次加分投喂的时刻（投喂冷却）
-#define FEED_COOL_MS 30000ULL           // build19：两次加分投喂至少间隔 30 秒，防连点刷满好感
+static int AffUnlockCount();            // 按 20 点一档算已解锁条数
+static void AffectionUnlockCheck(int n);// 跨阈值时一次性提示 + 写日志
+static ULONGLONG g_lastFeedTick = 0;    // 上次加分投喂的时刻（投喂冷却）
+#define FEED_COOL_MS 30000ULL           // 两次加分投喂至少间隔 30 秒，防连点刷满好感
 static bool     g_silent = false;       // 全局静音（所有喵声/播报静音，气泡照常）
 static bool     g_sitRemind = false;    // 久坐提醒开关（默认关）
 static int      g_sitRemindT = 0;       // 久坐提醒秒计数
 static bool     g_waterRemind = false;  // 喝水提醒开关（默认开）
 static int      g_waterRemindT = 0;     // 喝水提醒秒计数
-// build25：休眠 / 锁屏感知。合盖休眠或锁屏时人不在电脑前，久坐与喝水不该继续累加，
+// 休眠 / 锁屏感知。合盖休眠或锁屏时人不在电脑前，久坐与喝水不该继续累加，
 // 否则一觉醒来就立刻弹「坐太久啦」「该喝水啦」。由 WM_POWERBROADCAST 与 WM_WTSSESSION_CHANGE 维护。
 // （g_sessionLocked 本身因气泡函数要先判它，定义已上移到「通用提醒气泡」之前）
 static ULONGLONG g_lastWakeTick = 0;    // 最近一次唤醒/解锁时刻（GetTickCount64），用于气泡文案
-// ---------- build25：人不在电脑前判定（GetLastInputInfo） ----------
+// ---------- 人不在电脑前判定（GetLastInputInfo） ----------
 // 缺口表第 6 行。原状：不管你在不在，久坐/喝水到点就对空气喵；关机或休眠错过了闹钟时刻，
 // 开机后那分钟早过了，等于永久丢掉。现在补两件事——人不在就把提醒攒着、回来补一句；
 // 闹钟错过就补响一次并标明「补」，不连环响。
@@ -402,10 +400,10 @@ static ULONGLONG g_cWarnLast = 0;       // C盘提醒上次时间（毫秒）
 static FILETIME g_prevIdle = {0}, g_prevKernel = {0}, g_prevUser = {0};
 static bool     g_cpuInit = false;
 static std::wstring g_npuName;          // 检测到的 NPU 名称（空=未检测到）
-// build21：启动参数与「延后到消息循环之后再做」的一次性动作
+// 启动参数与「延后到消息循环之后再做」的一次性动作
 static std::wstring g_bootFeedPath;
 static bool g_bootCrashTest = false;
-static bool g_bootBrowse = false;      // build28.5：--browse 首次启动直接开浏览器面板
+static bool g_bootBrowse = false;      // --browse 首次启动直接开浏览器面板
 static bool g_bootDeferDone = false;
 // GPU：按适配器（LUID）分别统计，每块显卡一行
 // 修正（2026-11-10）：本机 DXGI 会把同一块 Intel 核显枚举出多个 LUID（面板上出现 3 行
@@ -421,15 +419,15 @@ static LONG (WINAPI *fnPdhAddEnglishCounter)(HANDLE, LPCWSTR, DWORD_PTR, HANDLE*
 static LONG (WINAPI *fnPdhCollect)(HANDLE) = NULL;
 static LONG (WINAPI *fnPdhGetFmt)(HANDLE, DWORD, LONG*, PdhFmtVal*) = NULL;
 static LONG (WINAPI *fnPdhExpand)(LPCWSTR, LPCWSTR, LPWSTR, LPDWORD, DWORD) = NULL;   // PdhExpandWildCardPathW
-// build23j：PdhExpandWildCardPathW 对 "\GPU Engine(*)" 在本机（Win10 19045）返回 0 个实例，
+// PdhExpandWildCardPathW 对 "\GPU Engine(*)" 在本机（Win10 19045）返回 0 个实例，
 // 导致 GPU 占用恒 0%。改用 PdhEnumObjectItemsW 枚举实例名，再逐个挂计数器（实测 179 个实例）。
 typedef LONG (WINAPI *PFN_PDH_ENUM_ITEMS)(LPCWSTR, LPCWSTR, LPCWSTR, LPWSTR, LPDWORD, LPWSTR, LPDWORD, DWORD, DWORD);
 static PFN_PDH_ENUM_ITEMS fnPdhEnumItems = NULL;   // PdhEnumObjectItemsW
 static LONG (WINAPI *fnPdhRemoveCounter)(HANDLE) = NULL;
 static std::vector<HANDLE> g_gpuCounters;             // 每个引擎实例一个计数器
 static std::vector<unsigned long long> g_gpuCounterLuid;  // 与计数器一一对应的 LUID
-static std::vector<std::wstring> g_gpuInstCache;      // build23n：上次重建时的实例名快照
-static bool   g_gpuJustRebuilt = false;               // build23n：本帧刚重建 → 跳过输出，避免闪 0%
+static std::vector<std::wstring> g_gpuInstCache;      // 上次重建时的实例名快照
+static bool   g_gpuJustRebuilt = false;               // 本帧刚重建 → 跳过输出，避免闪 0%
 static bool   g_gpuReady = false;
 
 // ---------- 天气预报 ----------
@@ -445,14 +443,14 @@ struct WthPack {
     std::wstring summary;   // 气泡文本
 };
 struct BarPack {
-    // 2026-11-10：小条这次请求同时把面板要的全部字段带回来。
+    // 小条这次请求同时把面板要的全部字段带回来。
     // 病因不是「两边数据源不同」那么简单——改成同一个 URL 之后仍然会差 1℃：
     // open-meteo 的 current 是按「请求时刻」插值算出来的，两次请求相隔几分钟就会差一点。
     // 所以真正要统一的是「一次请求、一份快照」，两个界面都渲染这份快照。
     std::wstring temp, hum, uv, desc;
     std::wstring panelTemp, uvPanel;   // 面板用的带符号/带等级写法，同样出自这一次响应
     std::wstring feels, wind, windLv, rain, pres, sunR, sunS, moon, time, summary;
-    // build18：24 小时温度折线。times 存 "yyyy-mm-ddThh:mm" 的整点小时序列，temps 与之等长；
+    // 24 小时温度折线。times 存 "yyyy-mm-ddThh:mm" 的整点小时序列，temps 与之等长；
     // null 值用 INT_MIN 标记，绘制时跳过。
     std::vector<int> hourOfDay, temps;
 };
@@ -462,9 +460,9 @@ static std::wstring g_weatherText;      // 最近一次获取的今日天气（�
 static std::wstring g_wthDesc, g_wthTemp, g_wthFeels, g_wthHum, g_wthWind, g_wthWindLv,
                    g_wthRain, g_wthUV, g_wthPres, g_wthSunR, g_wthSunS, g_wthMoon, g_wthTime;  // 天气面板字段
 static HWND g_weatherWnd = NULL;        // 天气面板窗口
-static volatile LONG g_wthFetching = 0;     // build19：天气抓取线程防重入
-static ULONG_PTR g_wthFailAt = 0;           // build19：上次失败时刻（60 秒后自动重取）
-static bool g_wthFailNotified = false;      // build19：失败提示只弹一次，不反复打扰
+static volatile LONG g_wthFetching = 0;     // 天气抓取线程防重入
+static ULONG_PTR g_wthFailAt = 0;           // 上次失败时刻（60 秒后自动重取）
+static bool g_wthFailNotified = false;      // 失败提示只弹一次，不反复打扰
 static int g_weatherLastHour = -1;      // 上次播报的小时（-1=首次立即播报）
 
 // ---------- 常驻天气小条（Open-Meteo，右下角） ----------
@@ -473,17 +471,17 @@ static int g_weatherLastHour = -1;      // 上次播报的小时（-1=首次立�
 #define WM_APP_MENU       (WM_APP + 4)   // 已有实例收到后弹出大橘右键菜单（--menu 快捷方式）
 #define WM_APP_TRAY       (WM_APP + 5)   // 托盘图标回调（lParam = 鼠标消息，如 WM_RBUTTONUP）
 #define WM_APP_QUIT       (WM_APP + 6)   // 面板里点"退出"→ 交给主窗口统一收尾，保证彻底停止
-#define WM_APP_CLIP       (WM_APP + 7)   // build22：已有实例收到后弹出剪贴板历史（--clip 快捷方式）
-#define WM_APP_SUMMARY    (WM_APP + 14)  // build25：已有实例收到后直接生成今日小结（--summary）
-#define WM_APP_POCKET     (WM_APP + 15)  // build25：已有实例收到后打开大橘口袋（--pocket）
-#define WM_APP_OVERVIEW   (WM_APP + 16)  // build26：已有实例收到后打开今日总览（--overview）
-#define WM_APP_BROWSE     (WM_APP + 17)  // build28.5：已有实例收到后打开大橘浏览器（--browse）
-#define WM_APP_NPU        (WM_APP + 11)  // build21：NPU 探测线程结果（lParam=new std::wstring）
-#define WM_APP_BOOTDEFER  (WM_APP + 12)  // build21：消息循环起来之后再做的启动项
-#define WM_APP_VISHEAL    (WM_APP + 13)  // build23m：主窗被面板 SW_HIDE 后无人恢复时，由自检兜底显示
+#define WM_APP_CLIP       (WM_APP + 7)   // 已有实例收到后弹出剪贴板历史（--clip 快捷方式）
+#define WM_APP_SUMMARY    (WM_APP + 14)  // 已有实例收到后直接生成今日小结（--summary）
+#define WM_APP_POCKET     (WM_APP + 15)  // 已有实例收到后打开大橘口袋（--pocket）
+#define WM_APP_OVERVIEW   (WM_APP + 16)  // 已有实例收到后打开今日总览（--overview）
+#define WM_APP_BROWSE     (WM_APP + 17)  // 已有实例收到后打开大橘浏览器（--browse）
+#define WM_APP_NPU        (WM_APP + 11)  // NPU 探测线程结果（lParam=new std::wstring）
+#define WM_APP_BOOTDEFER  (WM_APP + 12)  // 消息循环起来之后再做的启动项
+#define WM_APP_VISHEAL    (WM_APP + 13)  // 主窗被面板 SW_HIDE 后无人恢复时，由自检兜底显示
 static HWND g_weatherBar = NULL;        // 天气小条窗口
 static std::wstring g_barTemp, g_barHum, g_barUV, g_barDesc;   // 小条数据
-static std::vector<int> g_barHours, g_barTemps;                // build18：24 小时折线（整点小时 + 温度）
+static std::vector<int> g_barHours, g_barTemps;                // 24 小时折线（整点小时 + 温度）
 static unsigned long long g_barLast = 0;   // 上次拉取时刻（2026-11-10 由 DWORD 改 64 位：DWORD 在 uptime 49.7 天后回绕，会误判成"该刷新了"）
 static volatile LONG g_barFetching = 0;    // 在飞标记：全程序只允许一条天气请求同时存在（面板与小条共用这一条）
 static bool g_weatherBarOn = true;      // 开关（默认开）
@@ -491,10 +489,10 @@ static bool g_weatherBarOn = true;      // 开关（默认开）
 // ---------- 桌面便签（可编辑，右下角） ----------
 static HWND g_stickyWnd = NULL;         // 便签窗口
 static std::wstring g_stickyText;       // 便签文本（自绘，完全程序管理）
-static int  g_stickyFontPx = 14;        // build18：便签字号（Ctrl+滚轮调节，12~24）
-static bool g_memGuardLow = false;      // build18：内存吃紧时已切到低帧率省电模式
-static int  g_memLogT = 0;              // build19：自身资源采样计数（每 300 秒落一行 data\mem.log）
-static ULONGLONG g_memGuardLast = 0;    // build18：上次内存告警时间（限流）
+static int  g_stickyFontPx = 14;        // 便签字号（Ctrl+滚轮调节，12~24）
+static bool g_memGuardLow = false;      // 内存吃紧时已切到低帧率省电模式
+static int  g_memLogT = 0;              // 自身资源采样计数（每 300 秒落一行 data\mem.log）
+static ULONGLONG g_memGuardLast = 0;    // 上次内存告警时间（限流）
 
 static bool g_stickyOn = true;          // 开关（默认开）
 static bool g_stickyHover = false;      // 鼠标是否悬停叉号（hover 变红反馈）
@@ -503,24 +501,24 @@ static bool g_stickyFocus = false;      // 便签是否有焦点（绘制光标�
 
 // ---------- 番茄钟 ----------
 static bool g_pomoActive = false;
-static ULONGLONG g_pomoEnd = 0;          // build26：单位改为「绝对秒」（time(NULL)），合盖休眠不丢
+static ULONGLONG g_pomoEnd = 0;          // 单位改为「绝对秒」（time(NULL)），合盖休眠不丢
 static void SaveTomatoState();   // 持久化到 data\tomato.dat（实现在 ReadUtf8File 之后）
 static void LoadTomatoState();
-// build25 番茄钟升级：档位、绑定的待办、今日累计
+// 番茄钟升级：档位、绑定的待办、今日累计
 static int  g_pomoMinutes = 25;          // 档位：25 / 45 / 60
 static ULONGLONG g_pomoStart = 0;        // 本轮开始时刻（算实际专注分钟）
 static std::wstring g_pomoBind;          // 绑定的待办正文（空=不绑定）；存正文不存下标，列表变化也不会指错
 static int  g_pomoTodayMin = 0;          // 今日累计专注分钟
 static int  g_pomoTodayDate = 0;         // 累计归属日期 yyyymmdd（跨天自动清零）
 static HWND g_pomoWnd = NULL;
-static HWND g_overviewWnd = NULL;        // build26：今日总览面板
-static const wchar_t* kAppVerStr = L"v9.0 · build29.9";   // build29.3 对外版：夜蓝猫切皮肤闪退修复（越界 bases[] + GDI+ 懒解码资源释放）+ 静音升级为 4 档音量（菜单点开独立小窗选档）；内部注释的 build29.3/29.4/29.5 是功能阶段标记
+static HWND g_overviewWnd = NULL;        // 今日总览面板
+static const wchar_t* kAppVerStr = L"v9.0 · build29.9";   // 面板左下角与崩溃日志共用这一串，改版本时只改这里
 static ULONGLONG g_pomoLastSec = (ULONGLONG)-1;   // 面板倒计时按秒重绘的节流标记
 static void SavePomoCfg();
 static void LoadPomoCfg();
 
 // ---------- CPU 温度（WMI ACPI 热区，0.1K） ----------
-// build18：改为独立线程采样。原因见 TempThreadProc 上方注释。
+// 改为独立线程采样。原因见 TempThreadProc 上方注释。
 static volatile LONG g_cpuTempC = -1;        // -1 = 未读到（跨线程读写，用 LONG 保证原子）
 static HANDLE g_tempThread = NULL;
 static HANDLE g_tempQuit   = NULL;
@@ -537,20 +535,20 @@ static int g_todoHour = 9, g_todoMin = 0;
 static std::wstring g_todoText;                  // 正在编辑的新待办内容
 static int g_todoRepeat = 0;                     // 0=一次性 1=每日 2=每周 3=工作日
 static int g_todoSel = -1;                       // 列表选中的索引
-static int g_todoPage = 0;                       // 2026-11-10：待办列表当前页（每页 7 行）
+static int g_todoPage = 0;                       // 待办列表当前页（每页 7 行）
 static const int TODO_PAGE_ROWS = 6;   // 列表区高 108px，18px 行高只放得下 6 行
 static HWND g_todoWnd = NULL;
-static bool g_todoMiniOn = false;   // build18：待办迷你浮窗开关
+static bool g_todoMiniOn = false;   // 待办迷你浮窗开关
 static void LoadTodo();
 static void SaveTodo();
 static void TodoMiniRefresh();
 static void CrashSetInt(const wchar_t* name, int value);
 static int  CrashGetInt(const wchar_t* name, int def);
 static void CheckTodo();
-static bool SpeakSay(const std::wstring& text, bool force);   // build29.9+：人声播报（定义在 TTS 模块）
+static bool SpeakSay(const std::wstring& text, bool force);   // 人声播报（定义在 TTS 模块）
 static void SaveStickyText();
 static void CreateQuickNoteSheet();
-// build29.9+ 第四轮：邮件列表窗 / 读信窗 / 网页跳转设置
+// 邮件列表窗 / 读信窗 / 网页跳转设置
 static void CreateMailListSheet();
 static void CreateMailViewSheet();
 static void MailListRefresh(bool manual);
@@ -569,7 +567,7 @@ static std::vector<std::wstring> g_annivItems;    // 原始行：名称|MMDD
 static std::wstring g_annivMMDD;                  // 正在编辑的日期（MMDD）
 static std::wstring g_annivText;                  // 正在编辑的名称
 static int g_annivSel = -1;                       // 列表选中索引
-static int g_annivPage = 0;                       // 2026-11-10：纪念日列表当前页（每页 8 行）
+static int g_annivPage = 0;                       // 纪念日列表当前页（每页 8 行）
 static const int ANNIV_PAGE_ROWS = 8;
 static int g_lastAnnivCheck = -1;                 // 上次检查的日期（YYYYMMDD，防同天重复）
 static HWND g_annivWnd = NULL;
@@ -577,20 +575,20 @@ static HWND g_annivWnd = NULL;
 // ---------- 剪贴板历史 ----------
 #define CLIP_MAX 20
 #define CLIP_LINE_MAX 4096   // 单条剪贴板文本长度上限（字符），超长截断防止超大文本占用内存/渲染卡顿
-#define CLIP_KEEP_DAYS 3     // build26：历史按天过期，只留最近 3 天（收藏不删）
+#define CLIP_KEEP_DAYS 3     // 历史按天过期，只留最近 3 天（收藏不删）
 static std::wstring g_clip[CLIP_MAX];
-static std::wstring g_clipDay[CLIP_MAX];   // build26：每条入库日期 yyyymmdd（旁路文件 clip_day.dat）
+static std::wstring g_clipDay[CLIP_MAX];   // 每条入库日期 yyyymmdd（旁路文件 clip_day.dat）
 static int g_clipCount = 0;
-static int g_clipSkipCnt = 0;              // build26：今天被敏感规则拦下的条数（面板上给个可见痕迹）
+static int g_clipSkipCnt = 0;              // 今天被敏感规则拦下的条数（面板上给个可见痕迹）
 static int g_clipSel = -1;
 static HWND g_clipWnd = NULL;
-static int g_clipCopiedRow = -1;              // build22：刚点过的小条（显示「已复制」，存的是真实历史下标）
+static int g_clipCopiedRow = -1;              // 刚点过的小条（显示「已复制」，存的是真实历史下标）
 static DWORD g_clipCopiedTick = 0;
-static int g_clipPage = 0;                    // build23：当前页（0 基，每页 IDC_CLIP_ROWMAX 条）
-// build25 剪贴板升级：收藏（存储用 \x01 前缀，旧数据无前缀按普通处理）+ 关键词搜索 + 粘贴回前台窗口
+static int g_clipPage = 0;                    // 当前页（0 基，每页 IDC_CLIP_ROWMAX 条）
+// 剪贴板升级：收藏（存储用 \x01 前缀，旧数据无前缀按普通处理）+ 关键词搜索 + 粘贴回前台窗口
 static std::wstring g_clipSearch;             // 搜索关键词（空=不过滤）
 static int g_clipLastSel = -1;                // 最近点过的真实下标（收藏/粘贴作用于它）
-static int g_clipRowIdx = -1;                 // build25：双击判定用（上一次点的是哪条、什么时候）
+static int g_clipRowIdx = -1;                 // 双击判定用（上一次点的是哪条、什么时候）
 static DWORD g_clipRowTick = 0;
 static HWND g_clipPrevWnd = NULL;             // 打开面板前的前台窗口（粘贴目标）
 static HWND g_stickyHistWnd = NULL;
@@ -625,25 +623,25 @@ static void LoadClipImg();
 // ---------- AI 对话（build17） ----------
 static AiConfig   g_aiCfg;                 // 当前配置（打开面板时从注册表载入，可编辑）
 static HWND       g_aiWnd = NULL;          // AI 面板窗口
-static HWND       g_aiModeWnd = NULL;      // build26.7：AI 通道选择小面板（云端 / 本地）
+static HWND       g_aiModeWnd = NULL;      // AI 通道选择小面板（云端 / 本地）
 static std::wstring g_aiInput;             // 对话输入框内容
 static std::wstring g_aiReply;             // 对话记录（含多行回复，直接绘制）
 static bool       g_aiBusy = false;        // 后台请求进行中（防重复发送）
 static std::wstring g_aiStatus;            // 本地 AI 探测状态提示（面板顶部显示）
 static bool       g_aiStatusOk = false;    // 探测成功为 true（绿），失败为 false（橙）
 static bool       g_aiDetecting = false;   // 探测进行中
-// build26.9：云端账户余额不足时不再把请求发出去 —— DeepSeek 欠费一律回 402，
+// 云端账户余额不足时不再把请求发出去 —— DeepSeek 欠费一律回 402，
 // 发出去只会多一条注定失败的报错，不如在本地就拦下并说清原因。
 static bool       g_aiBalBlocked = false;  // 余额查询结果：账户不可用（欠费）
 static std::wstring g_aiBalMsg;            // 服务端给出的原因原话（已截断）
 static ULONGLONG  g_aiBalCheckedAt = 0;    // 上次核对余额的 tick，点发送时按它节流重查
 static bool AiRecheckBalanceSoon();        // 前置声明：被拦下时顺手再核一次余额（返回是否真的发起了查询）
-// build26.7：点「大橘 AI」先选通道。-1 未指定（沿用配置判断）；0 本地；1 云端。
+// 点「大橘 AI」先选通道。-1 未指定（沿用配置判断）；0 本地；1 云端。
 static int        g_aiForceMode = -1;
 static bool AiModeIsCloud() {
     return g_aiForceMode >= 0 ? (g_aiForceMode == 1) : BrowserAiIsCloud();
 }
-// build26.9：发送按钮是不是该置灰 —— 云端接口、Key 已填，但余额查下来不可用
+// 发送按钮是不是该置灰 —— 云端接口、Key 已填，但余额查下来不可用
 static bool AiSendDisabled() {
     return AiModeIsCloud() && g_aiBalBlocked && !g_aiCfg.apiKey.empty();
 }
@@ -657,7 +655,7 @@ static void SolarToLunar(int sy, int sm, int sd, int& ly, int& lm, int& ld, bool
 static int  SolarTermDay(int year, int idx);    // idx 0..23，返回当月日期
 static int  LunarDayLabel(int ld, wchar_t* out, int cap);   // 农历日中文（初一…三十）
 
-// ---------- build18 加固：飞行记录仪（崩溃前最后在跑什么） ----------
+// ---------- 加固：飞行记录仪（崩溃前最后在跑什么） ----------
 // 现状证据：crash_20261107_103023 那份日志里只有异常码/模块/偏移，20 层调用栈一行都没写出来
 // （CaptureStackBackTrace 在异常上下文返回 0），minidump 又是 0 字节 —— 崩溃后没有任何可用证据。
 // 这里加一个零分配、零锁的环形缓冲：只有一次 InterlockedIncrement + 一次数组写，
@@ -716,9 +714,9 @@ static Bitmap* LoadPngResource(int id) {
     if (!pmem) { GlobalFree(mem); return NULL; }
     memcpy(pmem, data, size);
     GlobalUnlock(mem);
-    // build18 修复（长期崩溃的根因之一）：原来用 CreateStreamOnHGlobal(mem, TRUE)+Release 之后
+    // 修复（长期崩溃的根因之一）：原来用 CreateStreamOnHGlobal(mem, TRUE)+Release 之后
     // 又 GlobalFree(mem)，等于每张素材释放两次（启动 11 次连调 = 堆从第一秒就被写脏）。
-    // build29.5 再修正：GDI+ 的 FromStream 是懒解码，Bitmap 会保留对 IStream 的引用，
+    // 再修正：GDI+ 的 FromStream 是懒解码，Bitmap 会保留对 IStream 的引用，
     // 所以"Release 流 + 立刻 GlobalFree"必然 use-after-free。正确做法是让流接管这块内存
     // （TRUE），先 Clone 成一份独立位图（像素已经落到新对象里），再删原图、最后 Release 流
     // 让 COM 释放那块 HGLOBAL —— 全程只释放一次，且不再有悬空引用。
@@ -743,9 +741,9 @@ static bool LoadAllAssets() {
     g_squat[0]= LoadPngResource(IDR_SQUAT0);
     g_squat[1]= LoadPngResource(IDR_SQUAT1);
     g_squat[2]= LoadPngResource(IDR_SQUAT2);
-    g_pet0   = LoadPngResource(IDR_PET0);      // build29.3：抚摸反应帧，缺失也不阻塞启动
+    g_pet0   = LoadPngResource(IDR_PET0);      // 抚摸反应帧，缺失也不阻塞启动
     g_pet1   = LoadPngResource(IDR_PET1);
-    g_pet2   = LoadPngResource(IDR_PET2);      // build29.3：拖拽悬挂帧
+    g_pet2   = LoadPngResource(IDR_PET2);      // 拖拽悬挂帧
     return g_idle0 && g_idle1 && g_happy
         && g_walk[0] && g_walk[1] && g_walk[2] && g_walk[3]
         && g_squat[0] && g_squat[1] && g_squat[2];
@@ -764,7 +762,7 @@ static bool LoadMeow() {
     return true;
 }
 
-// build29.3：呼噜音效（3.2 抚摸反应用）。和喵叫一样走内存播放，不改音量副本——
+// 呼噜音效（3.2 抚摸反应用）。和喵叫一样走内存播放，不改音量副本——
 // 呼噜音量本身在合成时已经压得比较轻，再缩放会直接听不见。
 static bool LoadPurr() {
     HRSRC hr = FindResource(NULL, MAKEINTRESOURCE(IDR_PURR), RT_RCDATA);
@@ -781,7 +779,7 @@ static bool LoadPurr() {
 }
 
 // ============================================================
-//  build29.4：大橘皮肤（皮肤包）
+// 大橘皮肤（皮肤包）
 //  · 一个皮肤 = data\skins\<名字>\ 目录：skin.ini（可选，name=显示名作者）
 //      必需帧 idle0/idle1/happy/walk0..3/squat0..2（缺 pet0..2 用内建兜底）
 //      可选 meow.wav / purr.wav（整包替换叫声音效）
@@ -789,14 +787,14 @@ static bool LoadPurr() {
 //  · 当前皮肤记在 HKCU\Software\DajuPet\Skin，空串 = 内建大橘
 // ============================================================
 static void BuildMeowVolume();       // 定义在后面，这里先声明（换皮肤要重建音量副本）
-static void BuildPurrVolume();       // build29.5：呼噜音量副本，换皮肤/换档都要重建
+static void BuildPurrVolume();       // 呼噜音量副本，换皮肤/换档都要重建
 static void ResetScaledFrameCache(); // 同上：换皮肤必须清缩放缓存
 static void BootMark(const wchar_t* tag);   // 启动/调试时间轴（定义在后面）
 static std::wstring g_skinName;      // 当前皮肤目录名（空 = 内建）
 static std::vector<std::wstring> g_skinsList;   // 皮肤面板打开时刷新的已装皮肤列表
 static HWND g_skinWnd = NULL;                   // 皮肤面板窗口
-static HWND g_volWnd = NULL;                    // build29.5：音量小窗（选档位）
-static HWND g_ttsWnd = NULL;                    // build29.9+：人声播报小窗（音色/音调/语速）
+static HWND g_volWnd = NULL;                    // 音量小窗（选档位）
+static HWND g_ttsWnd = NULL;                    // 人声播报小窗（音色/音调/语速）
 static std::wstring SkinRoot();   // 定义在 g_dataDir 之后（约 2075 行）
 static std::wstring SkinGetSaved() {
     HKEY k; std::wstring s;
@@ -828,7 +826,7 @@ static std::wstring SkinPicPath(const std::wstring& dir, const wchar_t* base) {
 }
 static Bitmap* LoadPngFile(const std::wstring& path) {
     if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return NULL;
-    // build29.5 修复：FromFile 同样懒解码，Bitmap 会一直攥着文件句柄和文件内容；
+    // 修复：FromFile 同样懒解码，Bitmap 会一直攥着文件句柄和文件内容；
     // 这里立刻深拷贝独立位图并销毁原对象，皮肤帧不再依赖磁盘文件，换皮肤 delete 时才安全。
     Bitmap* bmp = Bitmap::FromFile(path.c_str());
     if (!bmp) return NULL;
@@ -891,7 +889,7 @@ static bool ApplySkin(const std::wstring& name, std::wstring& err) {
     const wchar_t* bases[] = { L"idle0", L"idle1", L"happy",
                                L"walk0", L"walk1", L"walk2", L"walk3",
                                L"squat0", L"squat1", L"squat2" };
-    // build29.5 修复（夜色蓝猫切皮肤必崩 0xC0000005 的真凶）：
+    // 修复（夜色蓝猫切皮肤必崩 0xC0000005 的真凶）：
     // 这里原来是 for (i < 11)，但 bases 只有 10 项。i 走到 10 时 bases[10] 越界，
     // 读到的是 .rdata 后面一段随机内存，被当成 wchar_t* 拼进路径 → GDI+ 收到野指针路径，
     // 崩点随机落在 ucrtbase 的 free 里（read 0x0 / 0xCF），日志里甚至还出现过
@@ -926,7 +924,7 @@ static bool ApplySkin(const std::wstring& name, std::wstring& err) {
     BuildMeowVolume();
     BootMark(L"skin_F");
     if (!LoadWavFile(dir + L"purr.wav", &g_purr, &g_purrSize)) LoadPurr();
-    BuildPurrVolume();            // build29.5：换皮肤后按当前音量档重建呼噜副本
+    BuildPurrVolume();            // 换皮肤后按当前音量档重建呼噜副本
     g_skinName = name;
     SkinSetSaved(name);
     return true;
@@ -976,7 +974,7 @@ static std::wstring SkinDisplayName(const std::wstring& dirName) {
 }
 
 // 导入 .daju-skin（ZIP）：解到临时目录，找到真正的皮肤根后再搬进 data\skins\<包名>\
-// build29.4 修复：原来直接把 zip 解到 data\skins\<包名>\，包内若带一层文件夹
+// 修复：原来直接把 zip 解到 data\skins\<包名>\，包内若带一层文件夹
 // （打包工具默认行为），就会解成 skins\<包名>\<内层>\*.png，程序按 skins\<包名>\idle0.png
 // 找不到帧，用户看到的是「皮肤缺帧」，包明明导入成功却选不了。现在先在 .import_tmp 里解，
 // 剥掉多余层级、校验必需帧、同名皮肤问一句是否覆盖，再把干净的目录落到 skins\<包名>\。
@@ -1047,13 +1045,13 @@ static int CopySkinFiles(const std::wstring& src, const std::wstring& dest) {
     return n;
 }
 
-// build29.6：命令行/自检用的静默导入——不弹任何框，只写事件日志
+// 命令行/自检用的静默导入——不弹任何框，只写事件日志
 static void SkinMsg(HWND owner, bool quiet, const wchar_t* text, UINT flags) {
     if (quiet) { LogEvent(std::wstring(L"皮肤导入提示：") + text); return; }
     MessageBoxW(owner, text, L"大橘皮肤", flags);
 }
 
-// build29.6：导入实现（对话框与命令行共用）
+// 导入实现（对话框与命令行共用）
 // 解到临时目录 -> 自动剥掉包内多余文件夹层级 -> 校验十帧必需图 -> 同名问覆盖 -> 干净目录落到 skins 下的 包名 目录
 static bool ImportSkinPackFile(HWND owner, const std::wstring& p, bool quiet) {
     std::wstring file = p.substr(p.find_last_of(L"\\/") + 1);
@@ -1150,15 +1148,14 @@ static void PlayPurr() {
     TracePhase(PH_SOUND);
     if (g_silent) return;                       // 只受全局静音约束（抚摸是用户主动交互，不受自动猫叫/免打扰门控）
     if (!g_purr || !g_purrSize) return;
-    // build29.9+ 第十一轮：缩放副本没做出来（音源不是 16bit PCM）时，除最大档外宁可不响，
-    // 也不要拿原声满电平去轰人。
+    // 缩放副本没做出来（音源不是 16bit PCM）时，除最大档外宁可不响，也不拿满电平原声轰人
     if (!g_purrVolData && g_volLevel < 3) return;
     PlaySoundW((LPCWSTR)(g_purrVolData ? g_purrVolData : g_purr), NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
     g_purrLastPlay = GetTickCount64();
 }
 
-// build29.5：把 16bit PCM WAV 按百分比缩放的通用实现（喵叫与呼噜共用）
-// 只处理最常见的 PCM 16bit；遇到别的编码就放弃缩放（播原声），绝不猜格式硬改数据头。
+// 把 16bit PCM WAV 按百分比缩放（喵叫与呼噜共用）
+// 只处理最常见的 PCM 16bit；别的编码直接放弃缩放（播原声），绝不猜格式硬改数据头。
 static BYTE* ScaleWavPcm(const BYTE* src, DWORD srcSize, int percent, DWORD* outSize) {
     *outSize = 0;
     if (!src || srcSize < 44 || percent >= 100 || percent <= 0) return NULL;
@@ -1201,11 +1198,9 @@ static void BuildMeowVolume() {
     g_meowVolData = ScaleWavPcm(g_meow, g_meowSize, g_meowVol, &g_meowVolSize);
 }
 
-// build29.9+ 第十一轮：呼噜单独做电平标定（用户反馈「呼噜就算音量调小还是特别响」）。
-// 实测两段音源本身的电平差很多：purr.wav 峰值 -13.0 dBFS / RMS -30.6 dBFS，
-// meow.wav 峰值 -27.8 dBFS / RMS -42.7 dBFS。同一个档位百分比对它们并不等价，
-// 呼噜实际比喵叫高十几 dB，而且它是持续低频碾压感更强。
-// 所以呼噜在喵叫档位基础上再压到 30%（满档峰值约 -23，和喵叫满档听感接近）。
+// 呼噜电平单独标定：两段音源本身差很多（purr 峰值 -13.0 / RMS -30.6 dBFS，
+// meow 峰值 -27.8 / RMS -42.7 dBFS），同一档百分比对呼噜会偏响十几 dB，
+// 所以在喵叫档位基础上再压到 30%，满档峰值约 -23 dBFS，听感才和喵叫接近。
 static const int PURR_GAIN_PCT = 30;
 static void BuildPurrVolume() {
     if (g_purrVolData) { delete[] g_purrVolData; g_purrVolData = NULL; }
@@ -1219,12 +1214,12 @@ static void PlayMeow(bool autoM = false) {
     TracePhase(PH_SOUND);
     if (g_silent) return;              // 全局静音
     if (autoM && !g_autoMeow) return;   // 关闭"自动猫叫"后，所有系统自动触发的喵叫静音（保留点击/投喂等主动交互）
-    if (autoM && InQuietHours()) return;   // build19：夜间免打扰——安静时段内系统自动触发一律不叫
+    if (autoM && InQuietHours()) return;   // 夜间免打扰——安静时段内系统自动触发一律不叫
     if (g_meow && g_meowSize)
         PlaySoundW((LPCWSTR)(g_meowVolData ? g_meowVolData : g_meow), NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
 }
 
-// build25：喵叫播报改为「节奏区分场景」（不朗读文字）——闹钟急促三连、久坐中速两声、
+// 喵叫播报改为「节奏区分场景」（不朗读文字）——闹钟急促三连、久坐中速两声、
 // 喝水单声、番茄结束舒缓两声。同一段喵声靠次数与间隔区分，闭着眼也能听出是哪类提醒。
 enum MeowKind { MEOW_ALARM = 0, MEOW_SIT, MEOW_WATER, MEOW_POMO };
 static void PlayMeowPattern(int kind) {
@@ -1256,7 +1251,7 @@ static void PlayMeowPattern(int kind) {
 }
 
 // ============================================================
-//  build29.5：音量 4 档（0 静音 / 1 小声 / 2 中等 / 3 大声）
+// 音量 4 档（0 静音 / 1 小声 / 2 中等 / 3 大声）
 //  用户原话："你这调音量的也不算数、没有调整音量的按钮，目前只有一个静音或不静音选项，
 //  需要改成可以选择的"。所以这里把档位做成菜单里一排可选按钮，喵叫/呼噜/播报统一走它。
 // ============================================================
@@ -1317,14 +1312,14 @@ static const wchar_t* VolLevelName(int lv) {
 //  资源看护：CPU / GPU / 内存 / C盘 / NPU 采样
 // ============================================================
 static void Redraw(HWND hwnd);             // 前向声明（定义在 DrawBubble 之后）
-static bool SpeakSay(const std::wstring& text, bool force = false);   // build29.9+：人声播报（模块在注册表区之后）
+static bool SpeakSay(const std::wstring& text, bool force = false);   // 人声播报（模块在注册表区之后）
 static bool TtsEnsure();                                             // 同上：首次调用时枚举本机音色
 // 语音小窗要在模块定义之前就用到这几个全局，因此提前声明（定义在注册表区之后）
 static int  g_ttsVoiceIdx = 0;
 static std::vector<std::wstring> g_ttsVoiceNames;
 static std::vector<IDispatch*>   g_ttsVoiceTokens;
 static void RenderGlassSheet(HWND hwnd);   // 前向声明（定义在 HomeControls 之后）
-static void CreateHomeSheet();             // build21：投喂动画结束后自动把大面板放回来
+static void CreateHomeSheet();             // 投喂动画结束后自动把大面板放回来
 static void RenderGlassSheet(HWND hwnd);   // 前向声明（定义在面板绘制区）
 static ULONGLONG FtToI64(const FILETIME& f) {
     return ((ULONGLONG)f.dwHighDateTime << 32) | (ULONGLONG)f.dwLowDateTime;
@@ -1403,7 +1398,7 @@ static void LoadAdapterNames() {
         memset(&d, 0, sizeof(d));
         HRESULT hr2 = ((HRESULT(WINAPI*)(void*,AdapterDesc*))((void***)ad)[0][8])(ad, &d);
         if (hr2 == S_OK) {
-            // 2026-11-10：微软的 WARP 软件渲染器（Microsoft Basic Render Driver / Basic Display）
+            // 微软的 WARP 软件渲染器（Microsoft Basic Render Driver / Basic Display）
             // 不是真显卡，也没有 PDH 计数器，原来会占一行"其他 · Basic Render…"永远 0%，先剔掉。
             std::wstring rawDesc = d.Description;
             bool soft = (d.VendorId == 0x1414)
@@ -1458,11 +1453,11 @@ static unsigned long long ParseLuidKey(const std::wstring& s) {
 // 展开通配符 → 为当前每个引擎实例重建计数器（进程启停会导致实例变化，每30秒重建一次）
 static void RebuildGpuCounters() {
     if (!g_gpuReady) return;
-    auto wipe = [&]() {   // build23n：只有实例集合真的变了才真正重建，避免每 5 分钟一次的 Remove+Add 尖峰
+    auto wipe = [&]() {   // 只有实例集合真的变了才真正重建，避免每 5 分钟一次的 Remove+Add 尖峰
         for (size_t i = 0; i < g_gpuCounters.size(); i++) fnPdhRemoveCounter(g_gpuCounters[i]);
         g_gpuCounters.clear(); g_gpuCounterLuid.clear();
     };
-    // build23j：先走 PdhEnumObjectItemsW 枚举实例（本机唯一可用路径）。
+    // 先走 PdhEnumObjectItemsW 枚举实例（本机唯一可用路径）。
     // 原 PdhExpandWildCardPathW("\GPU Engine(*)\Utilization Percentage") 在本机恒定返回 0 条，
     // 计数器集合永远是空的 → 面板 GPU 行恒 0%（系统实测 8%~24%）。
     DWORD instSz = 0, ctrSz = 0;
@@ -1472,7 +1467,7 @@ static void RebuildGpuCounters() {
             std::vector<wchar_t> ibuf(instSz + 2, 0), cbuf(ctrSz ? ctrSz + 2 : 2, 0);
             DWORD s1 = ctrSz, s2 = instSz;
             if (fnPdhEnumItems(NULL, NULL, L"GPU Engine", cbuf.data(), &s1, ibuf.data(), &s2, 0, 0) == 0) {
-                std::vector<std::wstring> insts;   // build23n：先收集实例快照再决定要不要重建
+                std::vector<std::wstring> insts;   // 先收集实例快照再决定要不要重建
                 for (size_t i = 0; i + 1 < ibuf.size() && ibuf[i]; ) {
                     std::wstring ins(&ibuf[i]);
                     i += ins.size() + 1;
@@ -1521,10 +1516,10 @@ static void RebuildGpuCounters() {
 static void SampleGpu() {
     if (!g_gpuReady) { InitGpuPdh(); if (!g_gpuReady) return; }
     static int tick = 0;
-    // build23r：采样间隔约 10 秒，原来 %30 等于 5 分钟才核对一次实例集合，新启动的吃 GPU 程序迟迟不被计入；
+    // 采样间隔约 10 秒，原来 %30 等于 5 分钟才核对一次实例集合，新启动的吃 GPU 程序迟迟不被计入；
     // 改成每 6 次（约 1 分钟）核对。build23n 之后集合不变只是枚举+比较，不重建，成本很低。
     if (++tick % 6 == 1) RebuildGpuCounters();
-    if (g_gpuJustRebuilt) { g_gpuJustRebuilt = false; return; }   // build23n：重建帧沿用上一轮数值，避免面板 GPU 行周期性闪 0%
+    if (g_gpuJustRebuilt) { g_gpuJustRebuilt = false; return; }   // 重建帧沿用上一轮数值，避免面板 GPU 行周期性闪 0%
     if (g_gpuCounters.empty() || g_gpuRows.empty()) return;
     if (fnPdhCollect(g_pdhQuery) != 0) return;
     for (auto& r : g_gpuRows) r.pct = 0;
@@ -1561,7 +1556,7 @@ static void SampleCDisk() {
 }
 // WMI 读 ACPI 热区温度：MSAcpi_ThermalZoneTemperature.CurrentTemperature（0.1 开尔文）
 // ---------------------------------------------------------------------------
-// build18 稳定性修复：
+// 稳定性修复：
 // 1) 原实现把 CoCreateInstance 写了两遍（第一行 hr、第二行又 hr），第一次拿到的
 //    IWbemLocator 从未 Release —— 每次采样泄漏一个 COM 对象 + 一条 RPC 连接，
 //    每 15 秒一次，跑两小时就是几百条，最终会让 COM/RPC 内部的同步对象失真
@@ -1608,7 +1603,7 @@ static int QueryTempOnce(IWbemLocator*& loc, IWbemServices*& svc) {
 }
 
 static DWORD WINAPI TempThreadProc(LPVOID) {
-    // build18：CoInitializeEx 的返回值必须判断。失败（如 RPC_E_CHANGED_MODE）时引用计数并没有
+    // CoInitializeEx 的返回值必须判断。失败（如 RPC_E_CHANGED_MODE）时引用计数并没有
     // 增加，再无条件 CoUninitialize 就会把计数打错、提前卸载 COM —— 之后 WMI/RPC 调用会崩在
     // 系统同步原语里，正是 ntdll RtlWaitOnAddress 那类崩点。拿不到 COM 就整条线程不跑。
     HRESULT hrIn = CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -1677,11 +1672,11 @@ static void CheckCdiskWarn() {
 }
 static void SampleAll() {
     SampleCpu(); SampleGpu(); SampleMem(); SampleCDisk(); SampleNet();
-    // build18：温度不再在这里调用。WMI 采样已搬到 TempThreadProc 独立线程，
+    // 温度不再在这里调用。WMI 采样已搬到 TempThreadProc 独立线程，
     // UI 线程只负责读取 g_cpuTempC，任何情况下都不会被 COM/RPC 阻塞。
 }
 // 检测 NPU 设备（SetupAPI 枚举，名称含 NPU/Neural/VPU/AI 加速）
-// build21：SetupAPI 要遍历全部在册设备并逐个读属性，在设备多的机器上单次可达数秒——
+// SetupAPI 要遍历全部在册设备并逐个读属性，在设备多的机器上单次可达数秒——
 // 它原来跑在消息循环之前，正是「启动头几十秒点托盘/热键没反应」的嫌疑主因之一。
 // 改为纯函数 + 后台线程：线程只构造结果字符串，经 PostMessage 交回 UI 线程写 g_npuName。
 static std::wstring DetectNpuName() {
@@ -1744,14 +1739,14 @@ static std::wstring HttpGet(const wchar_t* url) {
     std::wstring out;
     HINTERNET hNet = InternetOpenW(L"大橘桌宠/1.0", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);   // 直连，绕开系统代理干扰
     if (!hNet) return out;
-    DWORD tmo = 8000;   // build19：接口限流/网络差时，别让后台线程无限挂着
+    DWORD tmo = 8000;   // 接口限流/网络差时，别让后台线程无限挂着
     InternetSetOptionW(hNet, INTERNET_OPTION_CONNECT_TIMEOUT, &tmo, sizeof(tmo));
     InternetSetOptionW(hNet, INTERNET_OPTION_RECEIVE_TIMEOUT, &tmo, sizeof(tmo));
     HINTERNET hUrl = InternetOpenUrlW(hNet, url, NULL, 0, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0);
     if (hUrl) {
         InternetSetOptionW(hUrl, INTERNET_OPTION_RECEIVE_TIMEOUT, &tmo, sizeof(tmo));
         char buf[1024]; DWORD rd = 0; std::string acc;
-        // build23q：原来无限累积，接口异常或被劫持返回超大内容时会把内存吃满；2MB 足够装下天气/JSON 响应
+        // 原来无限累积，接口异常或被劫持返回超大内容时会把内存吃满；2MB 足够装下天气/JSON 响应
         while (InternetReadFile(hUrl, buf, 1024, &rd) && rd > 0) {
             acc.append(buf, rd);
             if (acc.size() > 2u * 1024u * 1024u) break;
@@ -1762,7 +1757,7 @@ static std::wstring HttpGet(const wchar_t* url) {
     InternetCloseHandle(hNet);
     return out;
 }
-// build19：首次请求常因限流/超时拿到空串（wttr.in 尤其明显），失败自动退避重试，别让用户手动点刷新
+// 首次请求常因限流/超时拿到空串（wttr.in 尤其明显），失败自动退避重试，别让用户手动点刷新
 static std::wstring HttpGetRetry(const wchar_t* url, int attempts = 3, int baseMs = 2000) {
     for (int i = 0; i < attempts; i++) {
         std::wstring r = HttpGet(url);
@@ -1822,7 +1817,7 @@ static DWORD WINAPI TranslateThreadProc(LPVOID lp) {
     std::wstring url = L"https://api.mymemory.translated.net/get?q=" + UrlEncodeW(text) + L"&langpair=zh-CN|en-GB";
     std::wstring raw = HttpGet(url.c_str());
     std::wstring trans = ExtractJsonStr(raw, L"translatedText");
-    // build18：原来是 SendMessageW —— 后台线程同步驱动 UI 线程，UI 侧会在处理里重入绘制，
+    // 原来是 SendMessageW —— 后台线程同步驱动 UI 线程，UI 侧会在处理里重入绘制，
     // 而调用线程一直卡在等它返回；窗口正在销毁时更容易互相吊死。改为 PostMessage，
     // 结果指针的所有权交给 UI 线程，投递失败就自己释放，不与 UI 争。
     if (!trans.empty() && g_hwnd) {
@@ -1891,7 +1886,7 @@ static void SendWthPack(std::wstring* summary, WthPack* pk) {
     if (g_hwnd) { if (!PostMessageW(g_hwnd, WM_APP_WTHPACK, 0, (LPARAM)pk)) delete pk; }
     else delete pk;
 }
-// 2026-11-10：面板与小条统一到同一个数据源。
+// 面板与小条统一到同一个数据源。
 // 原来面板走 wttr.in、小条走 open-meteo，同一时刻两边能差 3℃（面板 +12°C、小条 9°），
 // 用户无从判断哪个是真值。现在两边共用下面这一个请求，温度/湿度/紫外线/描述完全一致。
 #define WX_URL L"https://api.open-meteo.com/v1/forecast?latitude=36.06&longitude=103.83" \
@@ -1957,7 +1952,7 @@ static const wchar_t* MoonPhaseToday() {
     int idx = (int)std::floor(age / syn * 8.0 + 0.5) % 8;
     return ph[idx];
 }
-// 2026-11-10：面板不再自己发请求。原来面板一条线程、小条一条线程，两个请求各自插值，
+// 面板不再自己发请求。原来面板一条线程、小条一条线程，两个请求各自插值，
 // 同一时刻能差 1～3℃（面板 +7°C 湿度 26%、小条 8° 湿度 28%），用户没法判断哪个是真值。
 // 现在只保留小条那一条请求，由它把面板要的全部字段一起带回来（见 BarPack / WeatherBarThreadProc）。
 static void StartWeatherBar();      // 前置声明（实现在下方小条一节）
@@ -2007,20 +2002,20 @@ static std::wstring WmoCodeDesc(int code) {
     }
 }
 static DWORD WINAPI WeatherBarThreadProc(LPVOID) {
-    std::wstring raw = HttpGetRetry(WX_URL, 3, 2000);   // 2026-11-10：与小条/面板共用同一请求，两边数值必然一致
+    std::wstring raw = HttpGetRetry(WX_URL, 3, 2000);   // 与小条/面板共用同一请求，两边数值必然一致
     BarPack* pk = new BarPack();
     pk->temp = L"--"; pk->hum = L"--"; pk->uv = L"--"; pk->desc = L"多云";
     if (!raw.empty()) {
         // 只在 "current" 对象内解析，避免命中 current_units 的字符串值
         size_t cur = raw.find(L"\"current\":");
         std::wstring c = (cur != std::wstring::npos) ? raw.substr(cur) : raw;
-        // build23k：哨兵从 -1 改为 -999（-1 是合法气温，缺字段时曾被当成 "-1°" 显示出来）
+        // 哨兵从 -1 改为 -999（-1 是合法气温，缺字段时曾被当成 "-1°" 显示出来）
         size_t p = c.find(L"\"temperature_2m\"");  double t = (p != std::wstring::npos) ? ParseJsonNum(c, c.find(L':', p) + 1) : -999;
         p = c.find(L"\"relative_humidity_2m\"");   double h = (p != std::wstring::npos) ? ParseJsonNum(c, c.find(L':', p) + 1) : -1;
         p = c.find(L"\"uv_index\"");               double u = (p != std::wstring::npos) ? ParseJsonNum(c, c.find(L':', p) + 1) : -1;
         p = c.find(L"\"weather_code\"");           double wc = (p != std::wstring::npos) ? ParseJsonNum(c, c.find(L':', p) + 1) : -1;
         wchar_t b[32];
-        // build23k：负零归零。%.0f 把 -0.4 打成 "-0"，用户在天气面板/小条上直接看到 "-0°C"
+        // 负零归零。%.0f 把 -0.4 打成 "-0"，用户在天气面板/小条上直接看到 "-0°C"
         auto z0 = [](double v, double eps) { return (v > -eps && v < eps) ? 0.0 : v; };
         t = z0(t, 0.5); h = z0(h, 0.5); u = z0(u, 0.05);
         if (t >= -100) { swprintf(b, 32, L"%.0f°", t); pk->temp = b; } else pk->temp = L"--";
@@ -2029,7 +2024,7 @@ static DWORD WINAPI WeatherBarThreadProc(LPVOID) {
         pk->desc = (wc >= 0) ? WmoCodeDesc((int)wc) : L"多云";
         // ---- 面板卡片字段：全部从这一次响应里取，面板不再单独发请求 ----
         double f = 0, pc = 0, sp = 0, ws = 0, wd = 0;
-        // build23l：0 不带正号（否则显示 "+0°C"）
+        // 0 不带正号（否则显示 "+0°C"）
         if (t >= -100) { swprintf(b, 32, t == 0.0 ? L"0°C" : L"%+.0f°C", t); pk->panelTemp = b; } else pk->panelTemp = L"--";
         if (JNum(c, L"apparent_temperature", f)) { f = z0(f, 0.5); swprintf(b, 32, f == 0.0 ? L"0°C" : L"%+.0f°C", f); pk->feels = b; } else pk->feels = L"";
         if (JNum(c, L"wind_speed_10m", ws)) {
@@ -2118,11 +2113,11 @@ static DWORD WINAPI WeatherBarThreadProc(LPVOID) {
     return 0;
 }
 static void StartWeatherBar() {
-    // 2026-11-10：每次发起请求就重置 30 分钟计时。原来只有"超时后再拉"那条分支才写 g_barLast，
+    // 每次发起请求就重置 30 分钟计时。原来只有"超时后再拉"那条分支才写 g_barLast，
     // 而启动/点击刷新不走它 —— 开机 uptime 早超过 30 分钟，于是第一次定时器 tick 又立刻拉一遍，
     // 两个线程同时改同一组全局字符串，白跑一次请求还可能打架。
     //
-    // 2026-11-10 二次加固：整个程序只允许一条天气请求在飞。面板刷新、整点播报、30 分钟定时器、
+    // 二次加固：整个程序只允许一条天气请求在飞。面板刷新、整点播报、30 分钟定时器、
     // 失败重试四个入口都会调到这里，之前没有在飞标记，连点刷新会同时起多条线程打同一个接口，
     // 谁后回包谁覆盖，面板和小条又会出现「同一时刻两个数」。现在用 g_barFetching 挡住。
     if (InterlockedCompareExchange(&g_barFetching, 1, 0) != 0) return;
@@ -2183,7 +2178,7 @@ static void PaintWeatherBar(HWND hwnd) {
             if (v > mx) mx = v;
         }
         if (mn == INT_MAX) { mn = 0; mx = 1; }
-        // 2026-11-10：右下角「高 x° 低 x°」原来读的是下面补边后的 mn/mx ——
+        // 右下角「高 x° 低 x°」原来读的是下面补边后的 mn/mx ——
         // 温差小的时候（补到 6 度跨度）会把真实极值夸大，比如实际 6~8 显示成「高 10 低 4」。
         // 补边只该影响纵轴刻度，文字必须报真实值，所以先存一份真值。
         int realMn = mn, realMx = mx;
@@ -2195,7 +2190,7 @@ static void PaintWeatherBar(HWND hwnd) {
             REAL r = (REAL)(v - mn) / (REAL)(mx - mn);
             return ye - r * (ye - ys);
         };
-        // build18：昼夜底色段 —— 6:00~18:00 暖色，其余冷色，铺在折线下面当背景
+        // 昼夜底色段 —— 6:00~18:00 暖色，其余冷色，铺在折线下面当背景
         for (int i = 0; i + 1 < cnt; i++) {
             int hh = g_barHours[start + i];
             if (hh == INT_MIN) continue;
@@ -2252,7 +2247,7 @@ static void PaintWeatherBar(HWND hwnd) {
             }
         }
         // 时间刻度：现在 / +12 / +24
-        // 2026-11-10：原来画 0/6/12/18 四个刻度，最右侧那个和右下角"高 x° 低 x°"压在一起
+        // 原来画 0/6/12/18 四个刻度，最右侧那个和右下角"高 x° 低 x°"压在一起
         // （380px 宽的小条上两者只差几个像素），减到三个刻度，右侧留给温度提示。
         SolidBrush tick(Color(150, 160, 168, 180));
         for (int k = 0; k <= 2; k++) {
@@ -2271,7 +2266,7 @@ static void PaintWeatherBar(HWND hwnd) {
         g.DrawString(L"温度曲线加载中…", -1, &f3, PointF((REAL)PX, (REAL)(PY + 12)), &ts);
         g.DrawString(L"刷新", -1, &f3, PointF((REAL)(w - 34), (REAL)(h - 15)), &ts);
     }
-    // build29.9：右上角关闭钮（用户反馈天气小条这条常驻的关不掉）
+    // 右上角关闭钮（用户反馈天气小条这条常驻的关不掉）
 
 
     HBITMAP hbmp = NULL;
@@ -2298,7 +2293,7 @@ static LRESULT CALLBACK WeatherBarProc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) 
 static void CreateWeatherBar() {
     if (g_weatherBar && IsWindow(g_weatherBar)) return;
     RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
-    int w = 380, h = 112;      // build18：加 24 小时温度折线，条子加宽加高
+    int w = 380, h = 112;      // 加 24 小时温度折线，条子加宽加高
     HWND wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         L"DajuWeatherBarWnd", L"天气小条", WS_POPUP,
         wa.right - w - 8, wa.bottom - h - 8, w, h, NULL, NULL, g_hInst, NULL);
@@ -2317,20 +2312,20 @@ static void AppendUtf8File(const std::wstring& path, const std::wstring& s);
 static std::wstring ReadUtf8File(const std::wstring& path);
 
 // ============================================================
-//  v7.0 build18：数据目录基准改为 exe 所在目录
+// v7.0 数据目录基准改为 exe 所在目录
 //  以前所有数据路径写死 C:\DesktopPet\data，换电脑或改名目录后
 //  便签 / 剪贴板 / 番茄钟 / 待办 全部读不到也写不进，这里统一改为
 //  <exe目录>\data\，并在首次启动时把旧位置的数据自动搬过来
 // ============================================================
 static std::wstring g_baseDir;    // exe 所在目录（含尾部反斜杠）
 static std::wstring g_dataDir;    // <exe目录>\data 子目录
-// build18：崩溃处理器专用的裸缓冲。异常上下文里堆可能已经被踩坏，那里再构造
+// 崩溃处理器专用的裸缓冲。异常上下文里堆可能已经被踩坏，那里再构造
 // std::wstring 等于在废墟上搭房子，所以路径在正常启动阶段就算好存在静态数组里。
 static wchar_t g_crashDir[MAX_PATH] = {0};
-static volatile DWORD g_procStartTick = 0;   // build18：进程启动 tick，崩溃日志里算真实存活时长
+static volatile DWORD g_procStartTick = 0;   // 进程启动 tick，崩溃日志里算真实存活时长
 static bool g_crashRecallShown = false;
-static bool g_safeMode = false;      // build18：崩点自愈——安全模式
-static bool g_safeManual = false;    // build18：安全模式是不是用户在家面板手动开的
+static bool g_safeMode = false;      // 崩点自愈——安全模式
+static bool g_safeManual = false;    // 安全模式是不是用户在家面板手动开的
 static std::wstring g_crashRecall;
 static int  g_crashHits = 0;
 static DWORDLONG g_appStartTick = 0;
@@ -2343,10 +2338,10 @@ static const std::wstring& SelfExe() {
     return p;
 }
 static std::wstring DP(const std::wstring& name) { return g_dataDir + name; }
-static std::wstring SkinRoot() { return g_dataDir + L"skins\\"; }   // build29.4：皮肤目录（g_dataDir 到位后才定义）
+static std::wstring SkinRoot() { return g_dataDir + L"skins\\"; }   // 皮肤目录（g_dataDir 到位后才定义）
 static std::wstring AP(const std::wstring& name) { return g_baseDir + name; }
 
-// ---------- build19：自身资源曲线采样 ----------
+// ---------- 自身资源曲线采样 ----------
 // 常驻内存从 34MB 涨到 49MB，只看单次读数判断不了是稳态还是缓慢上涨。
 // 每 5 分钟往 data\mem.log 追加一行（工作集 / GDI 对象 / USER 对象 / 句柄数），
 // 文件超过 256KB 就清空重来，避免无限增长。
@@ -2381,7 +2376,7 @@ static void AppendMemLog() {
         CloseHandle(h);
     }
 }
-// build19：启动先落一行基线（仅当文件不存在时），用来确认曲线通道本身是通的，
+// 启动先落一行基线（仅当文件不存在时），用来确认曲线通道本身是通的，
 // 而不是等挂机 5 分钟再看有没有文件，白等。
 static void AppendMemLogIfMissing() {
     std::wstring path = DP(L"mem.log");
@@ -2419,7 +2414,7 @@ static void InitBasePath() {
     CreateDirectoryW(g_crashDir, NULL);
     MigrateLegacyData();
 }
-// ---------- build21：启动阶段时间轴（data\boot.log） ----------
+// ---------- 启动阶段时间轴（data\boot.log） ----------
 // 起因：用户报「启动头 20~40 秒点托盘/热键没反应」。要修就得先知道时间花在哪一段，
 // 所以每个启动步骤打一条「距进程启动多少毫秒」，循环起来之后再补一条 ls_pump，
 // 另在首次收到托盘消息/热键时各补一条，专门证明这段黑洞是否被堵上。
@@ -2441,7 +2436,7 @@ static void BootMark(const wchar_t* tag) {
     if (hs != INVALID_HANDLE_VALUE) { GetFileSizeEx(hs, &sz); CloseHandle(hs); }
     if (sz.QuadPart > 64 * 1024) DeleteFileW(p.c_str());
 }
-// ---------- build18：每日首启把 data 快照到 data\backup\YYYYMMDD\，只留最近 3 份 ----------
+// ---------- 每日首启把 data 快照到 data\backup\YYYYMMDD\，只留最近 3 份 ----------
 // 目的不是防崩溃，而是防"意外断电/异常退避导致数据文件被写坏"——有历史快照就能回退。
 static void DailyBackup() {
     TracePhase(PH_BACKUP);
@@ -2486,7 +2481,7 @@ static void DailyBackup() {
         dirs.erase(dirs.begin());
     }
 }
-// ---------- build25：真备份 / 导出 ----------
+// ---------- 真备份 / 导出 ----------
 static void LogEvent(const std::wstring& what);   // 定义在托盘区，导出结果要记日志
 // 原来的 DailyBackup 只是把 data\ 复制到 data\backup\：同一块盘、同一台机器，
 // 只能防"误删"，防不了硬盘坏、系统重装。这里补一条真备份：把 data\ 打成 zip，
@@ -2614,7 +2609,7 @@ static void ExportBackup() {
     }
     if (items.empty()) { ShowBubble(L"data 里没有可备份的文件喵", 160); return; }
     SYSTEMTIME st; GetLocalTime(&st);
-    // build26：包内加一份说明（版本号就在这里），导入侧靠它校验，缺了就不认这个包
+    // 包内加一份说明（版本号就在这里），导入侧靠它校验，缺了就不认这个包
     {
         char mani[512];
         snprintf(mani, 512,
@@ -2635,7 +2630,7 @@ static void ExportBackup() {
     ShowBubbleImportant(msg + zipPath, 320, L"大橘备份");
 }
 
-// ---------- build26：数据导入（缺口表 ③） ----------
+// ---------- 数据导入（缺口表 ③） ----------
 // 导出侧同一套 store zip；导入侧要求包内带 _manifest.txt（版本号就靠它校验）。
 static unsigned ZipRd16(const std::vector<unsigned char>& b, size_t p) {
     return (p + 1 < b.size()) ? (unsigned)(b[p] | (b[p + 1] << 8)) : 0u;
@@ -2876,7 +2871,7 @@ static bool ImportCore(const std::wstring& zipPath, bool interactive) {
     LogEvent(L"import ok · " + std::to_wstring(written) + L" files · skip-log " + std::to_wstring(skippedLog) +
              L" · from " + (ver.empty() ? L"?" : ver) + L" · snapshot " + snapDir);
     PruneImportSnapshots(3);      // 只留最近 3 份导入快照，其余清掉（否则 data 目录越导越大）
-    // 2026-11-13（真 bug）：原来导入只覆盖文件，进程里 g_todoItems / g_clipItems / g_annivItems
+    // 原来导入只覆盖文件，进程里 g_todoItems / g_clipItems / g_annivItems
     // 还是旧数据。提示让用户「重启后生效」，但只要在重启前动一下（勾个待办、加个收藏），
     // 保存动作就会用旧内存把刚导入的文件盖回去 —— 导入等于白做。这里导入完立刻重载。
     LoadTodo();
@@ -2901,8 +2896,8 @@ static bool ImportCore(const std::wstring& zipPath, bool interactive) {
     return true;
 }
 
-// ---------- build18：启动时清理崩溃转储，只留最近 5 份 ----------
-// build18：同时纳入 .dmp（每份 dump 几 MB，不清理会越堆越大）
+// ---------- 启动时清理崩溃转储，只留最近 5 份 ----------
+// 同时纳入 .dmp（每份 dump 几 MB，不清理会越堆越大）
 static void PruneCrashDumps() {
     std::wstring cdir = g_dataDir + L"crash\\";
     CreateDirectoryW(cdir.c_str(), NULL);
@@ -2918,9 +2913,9 @@ static void PruneCrashDumps() {
     }
     while (files.size() > 5) { DeleteFileW((cdir + files.front()).c_str()); files.erase(files.begin()); }
 }
-// ---------- build18：AI 入口开关（默认隐藏；AI 相关源码全部保留，换新机器时把注册表
+// ---------- AI 入口开关（默认隐藏；AI 相关源码全部保留，换新机器时把注册表
 //  HKCU\Software\DajuPet\AI 的 Entry 置 1 即可恢复菜单项，无需改代码） ----------
-// ---------- build25.5：AI 入口解封（原来默认隐藏，注册表 Entry 缺省为 0）
+// ---------- AI 入口解封（原来默认隐藏，注册表 Entry 缺省为 0）
 //  现在缺省为「开」：不写 Entry 或写 1 都显示；只有明确写 0 才隐藏 ----------
 static bool IsAIEntryEnabled() {
     HKEY k; DWORD v = 1, sz = sizeof(v);
@@ -2976,7 +2971,7 @@ static void LoadStickyPos() {
         RegCloseKey(k);
     }
 }
-// build18：便签字号持久化（Ctrl+滚轮 12~24px）
+// 便签字号持久化（Ctrl+滚轮 12~24px）
 static void SaveStickyFont() {
     HKEY k;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, NULL, 0, KEY_WRITE, NULL, &k, NULL) == ERROR_SUCCESS) {
@@ -3073,7 +3068,7 @@ static LRESULT CALLBACK StickyProc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONDOWN: {
             POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
             if (pt.x >= 226 && pt.x <= 256 && pt.y >= 2 && pt.y <= 26) {
-                // build23：便签右上角 ✕ 只关窗、不改开关，导致「桌面便签」还勾着但窗口已经没了，
+                // 便签右上角 ✕ 只关窗、不改开关，导致「桌面便签」还勾着但窗口已经没了，
                 // 再想打开只能去大橘的家把开关关掉再打开。这里关窗时同步把开关与注册表一起关掉。
                 SaveStickyText(); SaveStickyHistory();
                 g_stickyOn = false; SetSticky(false);
@@ -3082,7 +3077,7 @@ static LRESULT CALLBACK StickyProc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
             SetFocus(hwnd);
             return 0;
         }
-        case WM_MOUSEWHEEL: {   // build18：Ctrl+滚轮调节便签字号 12~24px，实时持久化
+        case WM_MOUSEWHEEL: {   // Ctrl+滚轮调节便签字号 12~24px，实时持久化
             if (GetKeyState(VK_CONTROL) & 0x8000) {
                 int delta = GET_WHEEL_DELTA_WPARAM(wp);
                 g_stickyFontPx += (delta > 0 ? 1 : -1);
@@ -3100,7 +3095,7 @@ static LRESULT CALLBACK StickyProc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
             if (wp == VK_BACK) { if (!g_stickyText.empty()) { g_stickyText.pop_back(); InvalidateRect(hwnd,NULL,TRUE); } return 0; }
             if (wp == VK_RETURN) { g_stickyText += L'\n'; InvalidateRect(hwnd,NULL,TRUE); return 0; }
             if (wp == VK_ESCAPE) { SaveStickyText(); SetFocus(NULL); return 0; }
-            // 2026-11-13：原来 Esc 只 SetFocus(NULL)，指望失焦消息来落盘。实测热键打开的便签
+            // 原来 Esc 只 SetFocus(NULL)，指望失焦消息来落盘。实测热键打开的便签
             // 按 Esc 后 sticky.txt 依旧为空（内容全丢），所以这里直接先存一次再交还焦点。
             break;
         }
@@ -3126,12 +3121,12 @@ static LRESULT CALLBACK StickyProc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
             EndPaint(hwnd, &ps); return 0;
         }
         case WM_MOVE: {
-            // build23p：拖动过程中只更新内存值。原来每移动一像素就 RegSetValueEx 一次，纯属浪费。
+            // 拖动过程中只更新内存值。原来每移动一像素就 RegSetValueEx 一次，纯属浪费。
             RECT rc; GetWindowRect(hwnd, &rc); g_stickyX = rc.left; g_stickyY = rc.top;
             return 0;
         }
         case WM_EXITSIZEMOVE: {
-            // build23p：松手时钳进工作区再落盘，屏外坐标不会被记住
+            // 松手时钳进工作区再落盘，屏外坐标不会被记住
             RECT rc, wa; GetWindowRect(hwnd, &rc); SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
             int w = rc.right - rc.left, h = rc.bottom - rc.top;
             int nx = rc.left, ny = rc.top;
@@ -3154,7 +3149,7 @@ static void CreateSticky() {
     int w = 260, h = 220;
     int x = g_stickyX, y = g_stickyY;
     if (x < 0 || y < 0) { x = wa.right - w - 12; y = wa.bottom - h - 260; }
-    // build23p：记忆位置钳制进工作区。换分辨率后便签会停在屏外，用户只会以为便签丢了。
+    // 记忆位置钳制进工作区。换分辨率后便签会停在屏外，用户只会以为便签丢了。
     if (x + w > wa.right - 4) x = wa.right - w - 12;
     if (y + h > wa.bottom - 4) y = wa.bottom - h - 8;
     if (x < wa.left + 4) x = wa.left + 8;
@@ -3166,7 +3161,7 @@ static void CreateSticky() {
     g_stickyText = ReadUtf8File(DP(L"sticky.txt"));
     LoadStickyFont();
     ShowWindow(wnd, SW_SHOW); SetForegroundWindow(wnd);
-    // 2026-11-13（真 bug）：只 SetForegroundWindow 不给焦点时，便签虽然在前台，但键盘焦点
+    // 只 SetForegroundWindow 不给焦点时，便签虽然在前台，但键盘焦点
     // 不在它身上 —— 热键打开后直接打字，字符一个都进不来（实测 sticky.txt 始终为空）。
     SetFocus(wnd);
     g_stickyFocus = true;
@@ -3193,7 +3188,7 @@ static void PomoAddMinutes(int m) {
     PomoTodayReset();
     if (m > 0) { g_pomoTodayMin += m; SavePomoCfg(); }
 }
-// build26：番茄钟改用绝对时间（秒）计时。原来用 GetTickCount64，合盖休眠期间它基本不前进，
+// 番茄钟改用绝对时间（秒）计时。原来用 GetTickCount64，合盖休眠期间它基本不前进，
 // 于是「合盖一小时再打开」番茄还显示在继续、实际早该结束（缺口表 ① 休眠那条）。
 static long long PomoNowSec() { return (long long)time(NULL); }
 static std::wstring TomatoText() {
@@ -3239,7 +3234,7 @@ static void CheckTomato() {
     if (g_pomoActive && PomoNowSec() >= (long long)g_pomoEnd) {
         g_pomoActive = false;
         PomoAddMinutes(g_pomoMinutes);           // 自然结束按整档计入今日累计
-        // build25：绑定了待办就自动打勾（只改完成位，不重拼整行，时间与周期不能丢）
+        // 绑定了待办就自动打勾（只改完成位，不重拼整行，时间与周期不能丢）
         bool doneBound = false;
         if (!g_pomoBind.empty()) {
             for (auto& l : g_todoItems) {
@@ -3249,7 +3244,7 @@ static void CheckTomato() {
             if (doneBound) { SaveTodo(); TodoMiniRefresh(); }
         }
         ShowBubbleImportant(doneBound ? L"番茄钟结束，绑定待办已打勾" : L"番茄钟结束，休息一下吧！", 250, L"番茄钟");
-        // build25：番茄结束用「舒缓两声」的喵叫节奏，与闹钟三连、久坐两声快节奏区分
+        // 番茄结束用「舒缓两声」的喵叫节奏，与闹钟三连、久坐两声快节奏区分
         PlayMeowPattern(MEOW_POMO);
         SpeakSay(doneBound ? L"番茄钟结束，绑定的待办已经打勾了" : L"番茄钟结束啦，起来活动一下吧");
         if (g_hwnd) { g_mode = Mode::HAPPY; g_happyT = 40; Redraw(g_hwnd); }
@@ -3389,7 +3384,7 @@ static std::wstring TodoBody(const std::wstring& l) {
     if (l.size() >= 2 && (l[0] == L'0' || l[0] == L'1') && l[1] == L'|') return l.substr(2);
     return l;                                  // 旧格式行（无前缀）原样视为未完成
 }
-// 2026-11-10：只改第一位「完成」标记，绝不能 L"1|" + TodoBody() 重拼 ——
+// 只改第一位「完成」标记，绝不能 L"1|" + TodoBody() 重拼 ——
 // 那会把 "完成|yyyyMMddHHmm|周期|正文" 里的时间和周期整段丢掉，
 // 勾一下之后这条待办就没了提醒时间、也不再有周期。待办浮窗和面板里都有这个坑。
 static void TodoSetDone(std::wstring& l, bool done) {
@@ -3397,7 +3392,7 @@ static void TodoSetDone(std::wstring& l, bool done) {
     if (l.size() >= 2 && (l[0] == L'0' || l[0] == L'1') && l[1] == L'|') l[0] = flag;
     else l = std::wstring(1, flag) + L"|" + l;   // 旧格式行先补前缀
 }
-// ---------- build25：今日小结 ----------
+// ---------- 今日小结 ----------
 // 待办完成数 / 专注时长 / 喝水·久坐次数 / 剪贴板条数 → 气泡 + 存一条便签
 static int RegGetStrInt(const wchar_t* name, int def);      // 定义在注册表辅助区，这里前置
 static void RegSetStrInt(const wchar_t* name, int v);
@@ -3473,7 +3468,7 @@ static void CheckTodo() {
     long long now = (long long)st.wYear * 100000000LL + st.wMonth * 1000000LL +
                     st.wDay * 10000LL + st.wHour * 100LL + st.wMinute;
     bool changed = false;
-    std::vector<std::wstring> dues;   // 2026-11-13：本轮到期的待办先收拢，最后只响一次、弹一条汇总
+    std::vector<std::wstring> dues;   // 本轮到期的待办先收拢，最后只响一次、弹一条汇总
     std::vector<std::wstring> keep;
     for (auto& line : g_todoItems) {
         if (TodoDone(line)) { keep.push_back(line); continue; }   // 已完成：不再提醒，但要留在列表里（原实现会把它从列表里抹掉）
@@ -3545,7 +3540,7 @@ static void CheckTodo() {
         keep.push_back(nl);
     }
 
-    // 2026-11-13：到期提醒汇总成一条（缺口①「补一条汇总气泡」的待办侧）。多条只喵一次。
+    // 到期提醒汇总成一条（缺口①「补一条汇总气泡」的待办侧）。多条只喵一次。
     if (!dues.empty()) {
         PlayMeow(true);
         std::wstring bmsg;
@@ -3557,7 +3552,7 @@ static void CheckTodo() {
         }
         // 内容过长由 LayoutBubbleBox 按行数上限补省略号，不再定长截断
         ShowBubbleImportant(bmsg, 250, L"大橘待办");
-        // build29.9+：到点也念一遍（受人声播报总开关与夜间免打扰约束，force=false）
+        // 到点也念一遍（受人声播报总开关与夜间免打扰约束，force=false）
         {
             std::wstring say = (dues.size() == 1) ? (L"待办时间到了：" + dues[0])
                                                   : (std::to_wstring((long long)dues.size()) + L"条待办时间到了，第一件：" + dues[0]);
@@ -3571,12 +3566,12 @@ static void CheckTodo() {
         g_todoItems = keep;
         SaveTodo();
         if (g_todoWnd && IsWindow(g_todoWnd)) RenderGlassSheet(g_todoWnd);
-        TodoMiniRefresh();   // build18：到期删除/重排后同步浮窗
+        TodoMiniRefresh();   // 到期删除/重排后同步浮窗
     }
 }
 
 // ============================================================
-//  build18：待办迷你浮窗（380×92 常驻小卡，与天气小条同宽，只显示最近两条，点一下打勾）
+// 待办迷你浮窗（380×92 常驻小卡，与天气小条同宽，只显示最近两条，点一下打勾）
 //  左侧标题行可拖动，条目行点击即完成，右键开待办面板
 // ============================================================
 static HWND g_todoMiniWnd = NULL;
@@ -3590,7 +3585,7 @@ static void CreateTodoSheet();
 // 新增：把「添加提醒」按钮里那段逻辑抽出来，回车提交也要用它（否则 Enter 只退出编辑、内容白打）
 static void TodoAddFromInput();
 static void PaintTodoMini(HWND hwnd);
-static void RemindRefreshNow();      // build29.9：待办/闹钟一变就同步刷新提醒框（定义见下方）
+static void RemindRefreshNow();      // 待办/闹钟一变就同步刷新提醒框（定义见下方）
 
 static bool IsTodoMini() {
     HKEY k; DWORD v = 1, sz = sizeof(DWORD);
@@ -3732,7 +3727,7 @@ static LRESULT CALLBACK TodoMiniProc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
             if (g_todoMiniDrag) {
                 g_todoMiniDrag = false; ReleaseCapture();
                 RECT r; GetWindowRect(hwnd, &r);
-                // build23p：拖动松手时先钳进工作区，别把屏外坐标写进注册表（写进去下次启动就得靠加载时兜底）
+                // 拖动松手时先钳进工作区，别把屏外坐标写进注册表（写进去下次启动就得靠加载时兜底）
                 RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
                 int w = r.right - r.left, h = r.bottom - r.top;
                 int nx = r.left, ny = r.top;
@@ -3751,7 +3746,7 @@ static LRESULT CALLBACK TodoMiniProc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
             if (slot >= 0) {
                 int idx = g_todoMiniIdx[slot];
                 if (idx >= 0 && idx < (int)g_todoItems.size()) {
-                    TodoSetDone(g_todoItems[idx], true);   // 2026-11-10：只改完成标记，保住时间和周期
+                    TodoSetDone(g_todoItems[idx], true);   // 只改完成标记，保住时间和周期
                     SaveTodo();
                     TodoMiniRefresh();
                     if (g_todoWnd && IsWindow(g_todoWnd)) RenderGlassSheet(g_todoWnd);
@@ -3773,13 +3768,13 @@ static bool CreateTodoMini() {
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW); wc.lpszClassName = L"DajuTodoMiniWnd";
     RegisterClassExW(&wc);
     RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
-    const int w = 380, h = 92;      // build18：与天气小条同宽（380），右边界对齐成一条
+    const int w = 380, h = 92;      // 与天气小条同宽（380），右边界对齐成一条
     int x = (g_todoMiniX >= 0) ? g_todoMiniX : (wa.right - w - 8);
-    // build29.9：待办浮窗整体下移到底部（有天气小条就贴在它上面），把上方让给新的「提醒」浮框
+    // 待办浮窗整体下移到底部（有天气小条就贴在它上面），把上方让给新的「提醒」浮框
     int y = (g_todoMiniY >= 0) ? g_todoMiniY
             : (g_weatherBarOn ? (wa.bottom - 112 - 8 - h - 8) : (wa.bottom - h - 8));
     if (x + w > wa.right - 4) x = wa.right - w - 8;   // 记忆位置越界（加宽后）回拉到右对齐
-    // build23p：y 也要钳制。原来只查右边越界，换分辨率或从别的机器带记忆值过来时浮窗会跑到工作区外，
+    // y 也要钳制。原来只查右边越界，换分辨率或从别的机器带记忆值过来时浮窗会跑到工作区外，
     // 用户看不到浮窗，只会以为「待办浮窗没了」。
     if (y + h > wa.bottom - 4) y = wa.bottom - h - 8;
     if (y < wa.top + 4) y = wa.top + 8;
@@ -3787,7 +3782,7 @@ static bool CreateTodoMini() {
         L"DajuTodoMiniWnd", L"待办浮窗", WS_POPUP, x, y, w, h, NULL, NULL, g_hInst, NULL);
     if (!wnd) return false;
     g_todoMiniWnd = wnd;
-    LoadTodo();          // build18：浮窗启动时自己读一次 todo.dat
+    LoadTodo();          // 浮窗启动时自己读一次 todo.dat
     TodoMiniRefresh();
     ShowWindow(wnd, SW_SHOWNOACTIVATE);
     PaintTodoMini(wnd);
@@ -3799,7 +3794,7 @@ static void DestroyTodoMini() {
 }
 
 // ============================================================
-//  build29.9：右下角「提醒」浮框 —— 只显示一条，取闹钟 / 待办里最早到来的那个，带剩余时间
+// 右下角「提醒」浮框 —— 只显示一条，取闹钟 / 待办里最早到来的那个，带剩余时间
 //  用户口径：内容是「最近的闹钟/待办倒计时」，不是喝水/久坐那种滚动文字
 // ============================================================
 static HWND g_remindWnd = NULL;
@@ -3887,7 +3882,7 @@ static void RemindCompute() {
     else if (diffMin < 1440) swprintf(lb, 48, L"剩 %lld 小时 %lld 分", (long long)(diffMin / 60), (long long)(diffMin % 60));
     else swprintf(lb, 48, L"剩 %lld 天 %lld 小时", (long long)(diffMin / 1440), (long long)((diffMin % 1440) / 60));
     g_remindKind = kind; g_remindHead = head; g_remindBody = body; g_remindLeft = lb;
-    // build29.9+：内容换了一条就念一遍（同一内容每 30 秒重算不重复念；启动首次不念，避免一开就说话）
+    // 内容换了一条就念一遍（同一内容每 30 秒重算不重复念；启动首次不念，避免一开就说话）
     static std::wstring s_spoken;
     static bool s_spokenInit = false;
     std::wstring sig = head + L"|" + body;
@@ -3920,7 +3915,7 @@ static void PaintRemind(HWND hwnd) {
     Font f3(L"Microsoft YaHei UI", 10, FontStyleRegular, UnitPixel);
 
     g.DrawString(L"提醒", -1, &ft, PointF(14, 6), &warn);
-    // build29.9：右上角关闭钮（用户反馈"提醒框关不掉"）
+    // 右上角关闭钮（用户反馈"提醒框关不掉"）
     if (!g_remindHead.empty()) {
         StringFormat sf; sf.SetAlignment(StringAlignmentFar);
         RectF hr(0, 7, (REAL)(w - 14), 20);
@@ -4074,19 +4069,19 @@ static void SaveAnniv() {
     WriteUtf8File(DP(L"dates.dat"), s);
 }
 // ---------- 剪贴板历史数据 ----------
-// build25：收藏用 \x01 前缀标记（正文里不会出现这个控制字符）；旧数据无前缀一律按普通记录
+// 收藏用 \x01 前缀标记（正文里不会出现这个控制字符）；旧数据无前缀一律按普通记录
 static bool g_clipPaused = false;      // 手动暂停记录（面板上的「暂停记录」切换，落注册表）
-static long long g_clipPauseUntil = 0; // build26：「暂停 30 分钟」的到期时刻（绝对秒，0=非限时暂停）
+static long long g_clipPauseUntil = 0; // 「暂停 30 分钟」的到期时刻（绝对秒，0=非限时暂停）
 static void LogEvent(const std::wstring& what);   // 定义在托盘区，这里前置（敏感/排除项要记日志）
 static void ClipSetPaused(bool v) { g_clipPaused = v; RegSetStrInt(L"ClipPaused", v ? 1 : 0); }
 // 敏感内容识别：宁可漏存也不要把密码/密钥留在明文文件里。
 // 只对短文本（<=200 字）判定，避免把整段代码/日志误判成敏感。
-// build29.7：旧的 build25 判定已并入 ClipLooksSensitive，这里不再保留第二套规则
+// 旧的 build25 判定已并入 ClipLooksSensitive，这里不再保留第二套规则
 static bool ClipFav(const std::wstring& s) { return !s.empty() && s[0] == L'\x01'; }
 static std::wstring ClipBody(const std::wstring& s) { return ClipFav(s) ? s.substr(1) : s; }
 static wchar_t ClipLc(wchar_t c) { return (c >= L'A' && c <= L'Z') ? (wchar_t)(c + 32) : c; }
 
-// ---------- build26：剪贴板隐私防线（缺口表 ②） ----------
+// ---------- 剪贴板隐私防线（缺口表 ②） ----------
 static int ClipDayKey() { SYSTEMTIME st; GetLocalTime(&st); return st.wYear * 10000 + st.wMonth * 100 + st.wDay; }
 static long long ClipDayNum(int ymd) {           // yyyymmdd → 天数序号，用来算隔了几天
     if (ymd <= 0) return 0;
@@ -4148,7 +4143,7 @@ static void ClipNoteSkip(const std::wstring& why) {   // 拦一次记一次，�
     LogEvent(L"clip: skip (" + why + L")");
     if (g_clipWnd && IsWindow(g_clipWnd)) RenderGlassSheet(g_clipWnd);
 }
-// build26：「暂停 30 分钟」到期自动恢复。主定时器 30ms 一次，这里只在跨过到期点时动一次。
+// 「暂停 30 分钟」到期自动恢复。主定时器 30ms 一次，这里只在跨过到期点时动一次。
 static void ClipPauseTick() {
     if (g_clipPauseUntil <= 0) return;
     if ((long long)time(NULL) < g_clipPauseUntil) return;
@@ -4181,7 +4176,7 @@ static int ClipVisAt(int k) {                  // 第 k 个可见项 → 真实�
         }
     return -1;
 }
-// ---------- build29.7：剪贴板历史隐私加固 ----------
+// ---------- 剪贴板历史隐私加固 ----------
 // 两个问题一起修：
 //   ① clip.dat 原来是明文 UTF-8，用户复制的密码/验证码/卡号全在里面，被任何程序读到就是明文泄露；
 //   ② 这类凭证本来就不该进历史。
@@ -4247,7 +4242,7 @@ static void WriteBlobFile(const std::wstring& path, const std::string& data) {
 // 说明：验证码/口令往往带「验证码」「动态码」「OTP」等字样，这类整条拦掉；
 // 纯数字只有 15 位以上（卡号/证件号）和 18 位末位 X（身份证）才拦，
 // 手机号、订单号、取件码、金额照常进历史 —— 数字长度不能当证据，乱拦会毁掉剪贴板最常用的场景。
-// build29.8：整条就是一个 .com / .cn 网址的，不进剪贴板历史（用户口径）
+// 整条就是一个 .com / .cn 网址的，不进剪贴板历史（用户口径）
 // 只判「整条只有一个 token」，句子里夹带链接照常记录，避免把正常文本一起丢掉。
 static bool ClipIsComCnUrl(const std::wstring& t) {
     std::wstring s;
@@ -4334,10 +4329,10 @@ static bool ClipLooksSensitive(const std::wstring& t) {
     return false;
 }
 
-static void SaveClip();   // build26：LoadClip 里的按天清理要落盘
+static void SaveClip();   // LoadClip 里的按天清理要落盘
 static void LoadClip() {
     g_clipCount = 0;
-    // build29.7：clip.dat 现在是 DPAPI 密文；旧明文文件照常读，并标记稍后重写迁移
+    // clip.dat 现在是 DPAPI 密文；旧明文文件照常读，并标记稍后重写迁移
     std::wstring s;
     bool legacyPlain = false;
     {
@@ -4363,8 +4358,8 @@ static void LoadClip() {
         if (!line.empty()) g_clip[g_clipCount++] = line;
         p = e + 1;
     }
-    g_clipPaused = RegGetStrInt(L"ClipPaused", 0) != 0;   // build25：恢复上次的暂停记录状态
-    // build26：读旁路日期文件，行数与历史条数对得上才启用「按天过期」；对不上（旧数据）一律按今天算，不删任何东西
+    g_clipPaused = RegGetStrInt(L"ClipPaused", 0) != 0;   // 恢复上次的暂停记录状态
+    // 读旁路日期文件，行数与历史条数对得上才启用「按天过期」；对不上（旧数据）一律按今天算，不删任何东西
     int today = ClipDayKey();
     int dc = 0;
     std::wstring ds = ReadUtf8File(DP(L"clip_day.dat"));
@@ -4398,8 +4393,8 @@ static void LoadClip() {
         }
     }
     if (purged) { SaveClip(); LogEvent(L"clip: purge (keep " + std::to_wstring(CLIP_KEEP_DAYS) + L" days)"); }
-    LoadClipImg();   // build29.4：图片索引与文字分开存，各读各的，互不迁移
-    if (legacyPlain) { SaveClip(); LogEvent(L"clip: plain file migrated to dpapi"); }   // build29.7
+    LoadClipImg();   // 图片索引与文字分开存，各读各的，互不迁移
+    if (legacyPlain) { SaveClip(); LogEvent(L"clip: plain file migrated to dpapi"); }
 }
 static void SaveClip() {
     CreateDirectoryW(g_dataDir.c_str(), NULL);
@@ -4411,19 +4406,19 @@ static void SaveClip() {
         else d += std::to_wstring(today);
         d += L'\n';
     }
-    // build29.7：正文改成 DPAPI 密文落盘（密文前加 "DJENC1\n" 标识，便于区分旧明文文件）
+    // 正文改成 DPAPI 密文落盘（密文前加 "DJENC1\n" 标识，便于区分旧明文文件）
     std::string plain = ClipUtf8FromWide(s);
     std::string enc = ClipDpapiProtect(plain);
     if (!enc.empty()) WriteBlobFile(DP(L"clip.dat"), std::string(kClipEncMagic, kClipEncMagicLen) + enc);
     else WriteUtf8File(DP(L"clip.dat"), s);   // 兜底：DPAPI 不可用时不至于把历史写丢
-    WriteUtf8File(DP(L"clip_day.dat"), d);        // build26：日期与历史一一对应，按天过期靠它
+    WriteUtf8File(DP(L"clip_day.dat"), d);        // 日期与历史一一对应，按天过期靠它
 }
 static void AddClip(const std::wstring& txt) {
     std::wstring t = txt;
     while (!t.empty() && (t.back() == L'\r' || t.back() == L'\n')) t.pop_back();
     for (size_t i = 0; i < t.size(); i++) if (t[i] == L'\n') t[i] = L' ';
     if (t.empty()) return;
-    if (ClipLooksSensitive(t)) { LogEvent(L"clip: sensitive item skipped"); return; }   // build29.7：凭证类内容不入历史
+    if (ClipLooksSensitive(t)) { LogEvent(L"clip: sensitive item skipped"); return; }   // 凭证类内容不入历史
     if (t.size() > CLIP_LINE_MAX) t = t.substr(0, CLIP_LINE_MAX);   // 单条超长截断
     for (int i = 0; i < g_clipCount; i++) if (ClipBody(g_clip[i]) == t) return;   // 去重（按正文比，收藏/非收藏同一条只留一份）
     // 修正（2026-11-10）：列表满 CLIP_MAX 条时，原写法 for (i = count-1; i >= 0 && i < CLIP_MAX-1; i--)
@@ -4434,7 +4429,7 @@ static void AddClip(const std::wstring& txt) {
     g_clip[0] = t;
     g_clipDay[0] = std::to_wstring(ClipDayKey());
     if (g_clipCount < CLIP_MAX) g_clipCount++;
-    g_clipPage = 0;   // build23：新记录插在最前，翻页位置回到第 1 页
+    g_clipPage = 0;   // 新记录插在最前，翻页位置回到第 1 页
     SaveClip();
 }
 
@@ -4877,7 +4872,7 @@ static void ClipSetImgOn(bool on) {
     RegSetStrInt(L"ClipImgOn", on ? 1 : 0);
 }
 static bool CopyClipText(const std::wstring& t) {   // 把指定历史写回系统剪贴板（不新增历史）
-    // build22：剪贴板常被别的程序短暂占用，OpenClipboard 失败时重试几次，避免“点了没反应”
+    // 剪贴板常被别的程序短暂占用，OpenClipboard 失败时重试几次，避免“点了没反应”
     for (int tryN = 0; tryN < 5; tryN++) {
         if (OpenClipboard(NULL)) {
             EmptyClipboard();
@@ -4898,7 +4893,7 @@ static bool CopyClipText(const std::wstring& t) {   // 把指定历史写回系�
     }
     return false;
 }
-// build29.9+ 第三轮：从剪贴板取文本（邮箱输入框的 Ctrl+V 用）
+// 从剪贴板取文本（邮箱输入框的 Ctrl+V 用）
 static std::wstring ClipGetText() {
     std::wstring t;
     for (int tryN = 0; tryN < 5; tryN++) {
@@ -4915,7 +4910,7 @@ static std::wstring ClipGetText() {
     }
     return t;
 }
-// build25：复制 + 把焦点还给打开面板前的窗口并投一次 Ctrl+V
+// 复制 + 把焦点还给打开面板前的窗口并投一次 Ctrl+V
 static void ClipPasteToPrev(const std::wstring& text) {
     if (!CopyClipText(text)) { ShowBubble(L"剪贴板被占用，粘贴失败", 90); return; }
     HWND tgt = g_clipPrevWnd;
@@ -4928,7 +4923,7 @@ static void ClipPasteToPrev(const std::wstring& text) {
     keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0);
     ShowBubble(L"已粘贴到上一个窗口", 90);
 }
-// build22：把一条历史压成一根小条上的单行显示文本（换行/制表压成空格，超长省略）
+// 把一条历史压成一根小条上的单行显示文本（换行/制表压成空格，超长省略）
 static std::wstring ClipRowLabel(int i) {
     if (i < 0 || i >= g_clipCount) return L"";
     std::wstring t = ClipBody(g_clip[i]);
@@ -4938,28 +4933,28 @@ static std::wstring ClipRowLabel(int i) {
     t = (b == std::wstring::npos) ? std::wstring(L"(空白内容)") : t.substr(b, e - b + 1);
     if (t.size() > 38) t = t.substr(0, 38) + L"…";
     std::wstring tag;
-    if (ClipFav(g_clip[i])) tag = L"★ ";        // build25：收藏标记（并置顶显示）
+    if (ClipFav(g_clip[i])) tag = L"★ ";        // 收藏标记（并置顶显示）
     if (i == g_clipCopiedRow && (GetTickCount() - g_clipCopiedTick) < 2500) tag += L"✓ 已复制 · ";
     return tag + t;
 }
-static DWORD g_clipSeqSeen = 0;   // build29.7：剪贴板序列号，防消息被合并时漏记
-static int   g_clipRetry = 0;     // build29.8：读失败时置位，定时器会再补一次
-static int   g_clipRetryN = 0;    // build29.8：连续重试次数上限，避免剪贴板长期为空时死循环
+static DWORD g_clipSeqSeen = 0;   // 剪贴板序列号，防消息被合并时漏记
+static int   g_clipRetry = 0;     // 读失败时置位，定时器会再补一次
+static int   g_clipRetryN = 0;    // 连续重试次数上限，避免剪贴板长期为空时死循环
 static void PollClipboard() {   // 读取剪贴板并加入历史（供 WM_CLIPBOARDUPDATE 调用）
     TracePhase(PH_CLIP);
-    // build29.8：只有真正处理完，才把序列号记为已消费；读失败/读到空则挂起重试，
+    // 只有真正处理完，才把序列号记为已消费；读失败/读到空则挂起重试，
     // 否则 OpenClipboard 抢不到或碰上 EmptyClipboard→SetClipboardData 的中间态就会静默漏记。
     auto consume = []() { g_clipSeqSeen = GetClipboardSequenceNumber(); g_clipRetry = 0; g_clipRetryN = 0; };
     auto retry = []() {
         if (++g_clipRetryN > 60) { g_clipSeqSeen = GetClipboardSequenceNumber(); g_clipRetryN = 0; g_clipRetry = 0; }
         else g_clipRetry = 1;
     };
-    if (g_clipPaused) { consume(); return; }                             // build25：用户手动暂停
+    if (g_clipPaused) { consume(); return; }                             // 用户手动暂停
     if (g_clipSelfUntil && GetTickCount() < g_clipSelfUntil) { consume(); return; }   // 面板自己刚写进去的，别再记一遍
-    // build26：先看来源进程。密码管理器/远程桌面贴进来的东西，连格式标记都不用等，直接不记。
+    // 先看来源进程。密码管理器/远程桌面贴进来的东西，连格式标记都不用等，直接不记。
     std::wstring owner = ClipOwnerProc();
     if (ClipProcBlacklisted(owner)) { consume(); ClipNoteSkip(L"proc=" + owner); return; }
-    // build25：尊重密码管理器等程序自己贴的「别记录我」标记：
+    // 尊重密码管理器等程序自己贴的「别记录我」标记：
     //   ExcludeClipboardContentFromMonitorProcessing  → 完全不入库
     //   CanIncludeInClipboardHistory = 0             → 同样不入库
     if (IsClipboardFormatAvailable(RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"))) {
@@ -4967,7 +4962,7 @@ static void PollClipboard() {   // 读取剪贴板并加入历史（供 WM_CLIPB
         ClipNoteSkip(L"exclude-format");
         return;
     }
-    // build29.4：格式判定顺序按任务说明 2.3 落地
+    // 格式判定顺序按任务说明 2.3 落地
     //   黑名单/排除标记（上面已过） → CF_DIB 且图片开关开 → 图片分支（同批文本丢弃）
     //   → CF_DIB 但开关关 → 退回文本分支 → 都没有 → 不入库
     bool hasDib = IsClipboardFormatAvailable(CF_DIB) != FALSE;
@@ -5023,7 +5018,7 @@ static void PollClipboard() {   // 读取剪贴板并加入历史（供 WM_CLIPB
     }
     CloseClipboard();
     if (txt.empty()) { retry(); return; }   // 空文本中间态不算处理完，交给定时器再读
-    if (ClipLooksSensitive(txt)) {   // build29.7：统一走一套判定，命中就提示一句、不入历史
+    if (ClipLooksSensitive(txt)) {   // 统一走一套判定，命中就提示一句、不入历史
         consume();
         ClipNoteSkip(L"sensitive");
         ShowBubble(L"这条像密码或密钥，我没往历史里存喵", 120);
@@ -5103,7 +5098,7 @@ static void EnterPurr(int holdMs = PURR_HOLD_MS, const wchar_t* why = L"连摸�
 static void PetStroke(int r) {
     ULONGLONG now = GetTickCount64();
     if (g_purrOn) { g_purrUntil = now + PURR_HOLD_MS; return; }   // 呼噜中继续摸只续时，不重复表现
-    // build29.3（3.4）：80 点解锁「呼噜撒娇」——摸一下背就直接整段呼噜
+    // 80 点解锁「呼噜撒娇」——摸一下背就直接整段呼噜
     if (r == 1 && AffUnlockCount() >= 4) { EnterPurr(PURR_HOLD_MS, L"好感度 80 解锁摸背"); if (g_hwnd) Redraw(g_hwnd); return; }
     if (g_petLastStroke && now - g_petLastStroke > (ULONGLONG)PET_COMBO_MS) g_petCount = 0;
     g_petLastStroke = now;
@@ -5197,7 +5192,7 @@ static void AddRoundedRect(GraphicsPath& p, float x, float y, float w, float h, 
     p.AddArc(x, y + h - d, d, d, 90, 90);
     p.CloseFigure();
 }
-// build19：气泡排版一律走"实测字形宽度"，不再用字数×字号估算。
+// 气泡排版一律走"实测字形宽度"，不再用字数×字号估算。
 // 估算值（汉字算 1、半角算 0.55）对 Microsoft YaHei Bold 偏窄，长句折行后单行实际更宽，
 // 表现为文字顶出气泡边框。这里用 Graphics::MeasureString 量真实包围盒，框宽永远是量出来的。
 // 单段文字的实测宽度（不做任何折行）
@@ -5225,7 +5220,7 @@ static void WrapBubbleText(Graphics& g, Font& f, const std::wstring& s, float ma
                          ch == L'；' || ch == L'：' || ch == L'）' || ch == L'」' || ch == L'』' ||
                          ch == L',' || ch == L'.' || ch == L'!' || ch == L'?');
             if (!head) {
-                // 2026-11-10：原来是纯按字宽硬断，「番茄钟结束，休息一下吧！」被断成
+                // 原来是纯按字宽硬断，「番茄钟结束，休息一下吧！」被断成
                 // 「番茄钟结束，休息一 / 下吧！」，把「一下」拆到两行，读着像断句断了。
                 // 现在先在当前行里回看最近的标点：句读处断行比硬切字自然得多；
                 // 只有那个标点落在行尾一半以前（断出来第一行太短）才退回硬断。
@@ -5238,7 +5233,7 @@ static void WrapBubbleText(Graphics& g, Font& f, const std::wstring& s, float ma
                         break;
                     }
                 }
-                // build23：数字/英文连续段不劈开（「好感度 50」原来被断成「好感度 5 / 0」）。
+                // 数字/英文连续段不劈开（「好感度 50」原来被断成「好感度 5 / 0」）。
                 // 若正好切在字母数字中间，把这一整段移到下一行；只有整段占了大半行才迁就硬断。
                 bool chAlnum = (ch < 128 && iswalnum((wint_t)ch)) != 0;
                 size_t runCut = std::wstring::npos;
@@ -5283,7 +5278,7 @@ static void LayoutBubbleBox(Graphics& g, const wchar_t* txt, float size,
     const float minFs = size * 0.062f;
     std::wstring text(txt ? txt : L"");
 
-    // build22：高度硬上限。原来只靠"字号逐步缩小"来压高度，字号触底后行数就不再收敛，
+    // 高度硬上限。原来只靠"字号逐步缩小"来压高度，字号触底后行数就不再收敛，
     // 长文气泡会高过整只猫、尾巴被画到窗口外、末行被窗口下沿切掉。这里直接把"最多几行"
     // 算出来，超出的行丢掉并在末行补省略号，保证气泡永远不高过 maxH。
     auto clampLines = [&](std::vector<std::wstring>& lines, Font& font, float innerW, float lineH) {
@@ -5318,7 +5313,7 @@ static void LayoutBubbleBox(Graphics& g, const wchar_t* txt, float size,
         if (totalH <= maxH || fsOut <= minFs) {
             if (fsOut < minFs) fsOut = minFs;
             linesOut = lines;
-            bwOut = maxLineW + padXOut * 2.0f + fsOut * 0.60f;   // build23：余量从 0.30 提到 0.60，避免 GDI+ 实测与绘制的小偏差把行尾字切掉
+            bwOut = maxLineW + padXOut * 2.0f + fsOut * 0.60f;   // 余量从 0.30 提到 0.60，避免 GDI+ 实测与绘制的小偏差把行尾字切掉
             if (bwOut > maxW) bwOut = maxW;
             if (bwOut < minW) bwOut = minW;
             bhOut = totalH + padYOut * 2.0f;
@@ -5359,11 +5354,11 @@ static void DrawBubble(Graphics& g, int size) {
     float lineH = 0.0f;
     std::vector<std::wstring> lines;
     if (g_feedHintT > 0) { txt = L"先开启投喂回收站"; LayoutBubbleBox(g, txt, (float)size, size * 0.11f, 0.96f, 0.55f, fsize, bw, bh, padX, padY, lines, lineH); }
-    else if (g_feedT > 0) {   // build23：吃饭气泡也走自断行定框，原来 38 号字塞进 125 宽的框里必然折出边框
+    else if (g_feedT > 0) {   // 吃饭气泡也走自断行定框，原来 38 号字塞进 125 宽的框里必然折出边框
         txt = L"好吃～喵！";
         LayoutBubbleBox(g, txt, (float)size, size * 0.17f, 0.96f, 0.55f, fsize, bw, bh, padX, padY, lines, lineH);
     }
-    else if (g_bubbleT > 0) {   // build19：通用提醒气泡——先按真实字宽断行，再按行数定框
+    else if (g_bubbleT > 0) {   // 通用提醒气泡——先按真实字宽断行，再按行数定框
         txt = g_bubbleText.c_str();
         LayoutBubbleBox(g, txt, (float)size, size * 0.085f, 0.96f, 0.42f, fsize, bw, bh, padX, padY, lines, lineH);
     }
@@ -5387,15 +5382,15 @@ static void DrawBubble(Graphics& g, int size) {
     StringFormat sf;
     sf.SetAlignment(StringAlignmentCenter);
     sf.SetLineAlignment(StringAlignmentCenter);
-    // build23：断行已由 WrapBubbleText 做完，这里必须禁掉 DrawString 自己的折行，
+    // 断行已由 WrapBubbleText 做完，这里必须禁掉 DrawString 自己的折行，
     // 否则它会按自己的口径把行尾最后一个字挤到第二行，再被文本区裁剪掉（「好吃～喵！」丢「！」）
     sf.SetFormatFlags(StringFormatFlagsNoWrap);
     if (padX > 0.0f && !lines.empty()) {
         // 逐行绘制：每行宽度都已实测且不超过框内宽，绝不会再折出框外
         float inner = bw - padX * 2.0f;
         float y = by + padY;
-        // build22：再给文本区加一道裁剪，即使测量与绘制有偏差也画不到框外
-        // build23：裁剪边界放宽到圆角内的整片区域（左右各留 padX*0.5），
+        // 再给文本区加一道裁剪，即使测量与绘制有偏差也画不到框外
+        // 裁剪边界放宽到圆角内的整片区域（左右各留 padX*0.5），
         //          否则 GDI+ 实测比绘制窄几像素时，行尾的字会被整块切掉（「好吃～喵！ 」丢「！」）
         float clipX = bx + padX * 0.5f;
         float clipW = bw - padX;
@@ -5407,7 +5402,7 @@ static void DrawBubble(Graphics& g, int size) {
         }
         g.ResetClip();
     } else {
-        // build23：兜底分支（喵~ 这类极短文案）同样夹一道裁剪，杜绝任何一次测量偏差画到框外
+        // 兜底分支（喵~ 这类极短文案）同样夹一道裁剪，杜绝任何一次测量偏差画到框外
         g.SetClip(RectF(bx, by, bw, bh));
         RectF rc(bx, by + (bh - fsize*1.4f)/2, bw, bh);
         g.DrawString(txt, -1, &font, rc, &sf, &textC);
@@ -5418,7 +5413,7 @@ static void DrawBubble(Graphics& g, int size) {
 // ---------- 重绘 ----------
 // 预缩放帧缓存：同一张源帧 + 同一尺寸 + 同一朝向，缩放结果只算一次。
 // 走路时每 3 帧才换一次图，命中率极高；每帧只剩一次 1:1 位图拷贝。
-static Bitmap* s_scaleCache = NULL;      // build29.4：提到文件作用域，换皮肤时能整体作废
+static Bitmap* s_scaleCache = NULL;      // 提到文件作用域，换皮肤时能整体作废
 static ULONG_PTR s_scaleKey = 0;
 static int s_scaleSize = 0;
 static bool s_scaleMirror = false;
@@ -5443,7 +5438,7 @@ static Bitmap* ScaledFrame(Bitmap* src, int size, bool mirror) {
     return cache;
 }
 
-// build28.5：标签条左侧图标改用大橘浏览器专用图标（猫头 + 地球），惰性加载一次
+// 标签条左侧图标改用大橘浏览器专用图标（猫头 + 地球），惰性加载一次
 static Bitmap* BrowserIconBmp() {
     if (g_brIcon) return g_brIcon;
     HICON hi = LoadIconW(g_hInst, MAKEINTRESOURCE(IDI_BROWSERICON));
@@ -5477,7 +5472,7 @@ static void Redraw(HWND hwnd) {    TracePhase(PH_REDRAW);
             if (g_sitAnim < 4) mirror = (g_dir < 0);
         } else { src = g_happy; }
 
-        // build29.3（3.2 / 3.3）：拖拽悬挂 / 挂边 / 惯性下落 / 抚摸反应都只覆盖画面，不改 g_mode
+        // （3.2 / 3.3）：拖拽悬挂 / 挂边 / 惯性下落 / 抚摸反应都只覆盖画面，不改 g_mode
         ULONGLONG petNow = GetTickCount64();
         int jx = 0;
         if (g_dragging && g_dragMoved && g_pet2)      { src = g_pet2; mirror = false; }
@@ -5492,7 +5487,7 @@ static void Redraw(HWND hwnd) {    TracePhase(PH_REDRAW);
 
         // 关键性能点：源帧 512×512，实际只显示 ~200px。缩放结果由 ScaledFrame 缓存，
         // 每帧只剩一次 1:1 位图拷贝；只有投喂（要气泡 + 轻微起伏）才走实时缩放那条路。
-        // ---- build29.9：动画重做（走路循环 / 待机呼吸眨眼 / 动作切换过渡）----
+        // ---- 动画重做（走路循环 / 待机呼吸眨眼 / 动作切换过渡）----
         ULONGLONG animNow = GetTickCount64();
         static int s_lastMode = -1;
         static ULONGLONG s_modeTick = 0;
@@ -5508,7 +5503,7 @@ static void Redraw(HWND hwnd) {    TracePhase(PH_REDRAW);
             ULONGLONG el = animNow - s_modeTick;
             if (el < 220) fadeA = (int)(40 + (215 * el) / 220);
         }
-        // ---- build29.9+：朝向跟随鼠标（待机时按鼠标在左/右侧翻面 + 轻微倾身）----
+        // ---- 朝向跟随鼠标（待机时按鼠标在左/右侧翻面 + 轻微倾身）----
         int leanX = 0, leanY = 0;
         static bool s_faceLeft = false;
         static ULONGLONG s_faceFlipTick = 0;
@@ -5552,7 +5547,7 @@ static void Redraw(HWND hwnd) {    TracePhase(PH_REDRAW);
             double h = (double)size * (1.0 - 0.62 * sq);
             RectF dest((float)((size - w) / 2.0) + leanX, (float)(size - h) + leanY, (float)w, (float)h);
             g.DrawImage(src, dest, 0, 0, (float)src->GetWidth(), (float)src->GetHeight(), UnitPixel);
-        } else if (realScale) {                                        // build29.9：眨眼压扁，底边贴地
+        } else if (realScale) {                                        // 眨眼压扁，底边贴地
             if (mirror) { g.TranslateTransform((float)size, 0.0f); g.ScaleTransform(-1.0f, 1.0f); }
             RectF dest((float)leanX, (float)(size - effH + bob + leanY), (float)size, effH);
             g.DrawImage(src, dest, 0, 0, (float)src->GetWidth(), (float)src->GetHeight(), UnitPixel);
@@ -5560,7 +5555,7 @@ static void Redraw(HWND hwnd) {    TracePhase(PH_REDRAW);
         } else {
             Bitmap* sc = ScaledFrame(src, size, mirror);                // 镜像与缩放都在缓存里，绘制按 1:1 走
             Rect dst(jx + rockX + leanX, bob + leanY, size, size);
-            if (fadeA < 254) {                                         // build29.9：动作切换淡入
+            if (fadeA < 254) {                                         // 动作切换淡入
                 ImageAttributes ia;
                 ColorMatrix cm = {};            // 修复：RGB 对角线必须置 1，只设 alpha 会把整只猫乘成黑色
                 cm.m[0][0] = 1.0f;
@@ -5573,9 +5568,9 @@ static void Redraw(HWND hwnd) {    TracePhase(PH_REDRAW);
                 g.DrawImage(sc, dst, 0, 0, size, size, UnitPixel);
             }
         }
-        if (g_mode == Mode::HAPPY || g_bubbleT > 0) DrawBubble(g, size);   // build18：普通提醒气泡也不再被心情态挡掉
+        if (g_mode == Mode::HAPPY || g_bubbleT > 0) DrawBubble(g, size);   // 普通提醒气泡也不再被心情态挡掉
     }
-    // build23h：可见性自检。长跑到 4~5 小时出现过"窗口在动、但每帧全透明"（猫隐形且鼠标穿透），
+    // 可见性自检。长跑到 4~5 小时出现过"窗口在动、但每帧全透明"（猫隐形且鼠标穿透），
     // 说明画面被画空了而不是编排停了。这里每隔若干帧抽样 alpha，连续多帧全 0 就重建画布自愈，
     // 并把 size/mode/maxAlpha 打进 boot.log 便于事后定位。
     static int hbTick = 0, hbZeroRun = 0;
@@ -5614,7 +5609,7 @@ static void Redraw(HWND hwnd) {    TracePhase(PH_REDRAW);
             }
         }
     }
-    // build23m：主窗被面板 SW_HIDE 后，若收尾分支没跑到，猫会一直隐形（用户视角就是"桌宠凭空消失"）。
+    // 主窗被面板 SW_HIDE 后，若收尾分支没跑到，猫会一直隐形（用户视角就是"桌宠凭空消失"）。
     // 这里每 256 帧（约 4 秒）检查一次可见性，隐藏态就投一条消息回消息循环，由 WndProc 判面板是否已清空再决定恢复。
     static int visTick = 0;
     if (++visTick % 256 == 0 && !IsWindowVisible(hwnd)) PostMessageW(hwnd, WM_APP_VISHEAL, 0, 0);
@@ -5641,7 +5636,7 @@ static void TickRandom(HWND hwnd) {
         if (g_feedT > 0) --g_feedT;
         if (--g_happyT <= 0) {
             g_mode = g_userStopped ? Mode::IDLE : Mode::WALK;
-            if (g_homeReopenAfterFeed) { g_homeReopenAfterFeed = false; CreateHomeSheet(); }   // build21：吃完自动回到面板
+            if (g_homeReopenAfterFeed) { g_homeReopenAfterFeed = false; CreateHomeSheet(); }   // 吃完自动回到面板
         }
         return;
     }
@@ -5684,7 +5679,7 @@ static void OnTick(HWND hwnd) {
         if ((rand() % 100) < 25) {
             const wchar_t* msgs[] = { L"想你了喵", L"今天也要开心喵", L"摸摸头喵～", L"喝水时间到喵" };
             const wchar_t* msg = msgs[rand() % 4];
-            // build29.3（3.4）：好感度解锁的台词混进来（20/60/100 三档）
+            // 好感度解锁的台词混进来（20/60/100 三档）
             int u = AffUnlockCount();
             const wchar_t* extra[3]; int en = 0;
             if (u >= 1) extra[en++] = L"你有好好吃饭吗喵";
@@ -5731,7 +5726,7 @@ static void OnTick(HWND hwnd) {
         Redraw(hwnd);
         return;
     }
-    // build29.3（3.2）：呼噜态计时与循环播放；抚摸/呼噜期间冻结走动与待机计时，
+    // 呼噜态计时与循环播放；抚摸/呼噜期间冻结走动与待机计时，
     // 但后面的资源采样、任务栏吸附、工作区钳制照常跑（只停"编排"，不停"看护"）。
     ULONGLONG petNow2 = GetTickCount64();
     if (g_purrOn) {
@@ -5810,21 +5805,21 @@ static void OnTick(HWND hwnd) {
         ShowBubble(g_crashRecall, 600); g_crashRecallShown = true;   // 等问候/天气气泡让位后再播崩点自愈提示
     }
     if (g_crashHits > 0 && !g_crashHitsCleared && GetTickCount64() - g_appStartTick > 300000) {
-        g_crashHitsCleared = true; g_crashHits = 0; CrashSetInt(L"Hits", 0);   // build18：本次活了 5 分钟，清计数
+        g_crashHitsCleared = true; g_crashHits = 0; CrashSetInt(L"Hits", 0);   // 本次活了 5 分钟，清计数
     }
     if (++g_resTick >= 330) {
         const int kSampleSec = 10;            // 本块每 10 秒跑一次，下面所有计数都按"秒"增减，语义不变
         g_resTick = 0;
         SampleAll();
         CheckCdiskWarn();
-        // build19：自身资源曲线已移到 TIMER_MEM（30 秒独立定时器），不再借这段 10 秒采样块
+        // 自身资源曲线已移到 TIMER_MEM（30 秒独立定时器），不再借这段 10 秒采样块
         // CPU 高温告警（冷却 2 分钟）
         if (g_cpuTempC >= 85 && g_warnCpuT <= 0) {
             g_warnCpuT = 120;
             ShowBubble(L"太热了喵！CPU 温度 85°C+，快清清灰", 200); PlayMeow(true);
         } else if (g_warnCpuT > 0) g_warnCpuT -= kSampleSec;
         // 内存占用告警（冷却 2 分钟）：build19 带上真实数字，别再只喊"关几个程序吧"
-        // build19：面板里可关掉这条气泡（g_memWarnOn），降速保护不受影响
+        // 面板里可关掉这条气泡（g_memWarnOn），降速保护不受影响
         if (g_memPct >= 90 && g_warnMemT <= 0 && g_memWarnOn) {
             g_warnMemT = 120;
             MEMORYSTATUSEX mst; mst.dwLength = sizeof(mst);
@@ -5847,7 +5842,7 @@ static void OnTick(HWND hwnd) {
             }
         }
         if (g_battWarnT > 0) g_battWarnT -= kSampleSec;
-        // build25：先算「人不在」判定——空闲满 10 分钟就当人不在，久坐/喝水先攒着不喊
+        // 先算「人不在」判定——空闲满 10 分钟就当人不在，久坐/喝水先攒着不喊
         g_idleMinute = UserIdleMinutes();
         if ((g_idleMinute >= 10) != g_away) {
             g_away = (g_idleMinute >= 10);
@@ -5867,13 +5862,13 @@ static void OnTick(HWND hwnd) {
             }
         }
         // 久坐提醒：开启时每 50 分钟提醒一次起身活动
-        // build25：休眠/锁屏期间不计时（g_sessionLocked），避免醒来第一次 tick 就误提醒
+        // 休眠/锁屏期间不计时（g_sessionLocked），避免醒来第一次 tick 就误提醒
         if (g_sitRemind && !g_sessionLocked) {
             if ((g_sitRemindT += kSampleSec) >= 3000) {
                 g_sitRemindT = 0;
                 if (g_away) g_missedSit = true;          // 人不在：先攒着，回来补，不喵不计数
                 else {
-                    TodayStatReset(); g_todaySitCnt++; SaveSummaryStat();   // build25：计入今日小结
+                    TodayStatReset(); g_todaySitCnt++; SaveSummaryStat();   // 计入今日小结
                     ShowBubbleImportant(L"坐太久啦，起来活动一下喵", 220, L"大橘提醒"); PlayMeowPattern(MEOW_SIT);
                 }
             }
@@ -5884,14 +5879,14 @@ static void OnTick(HWND hwnd) {
                 g_waterRemindT = 0;
                 if (g_away) g_missedWater = true;
                 else {
-                    TodayStatReset(); g_todayWaterCnt++; SaveSummaryStat();  // build25：计入今日小结
+                    TodayStatReset(); g_todayWaterCnt++; SaveSummaryStat();  // 计入今日小结
                     ShowBubbleImportant(L"该喝水啦喵～", 220, L"大橘提醒"); PlayMeowPattern(MEOW_WATER);
                 }
             }
         }
         CheckAnniv();                // 生日/纪念日：每日检查今天/明天
         if (g_resWnd && IsWindow(g_resWnd)) RenderGlassSheet(g_resWnd);
-        // build19：气泡天气取失败后 60 秒自动再试一次（只靠手动刷新/整点播报太被动）
+        // 气泡天气取失败后 60 秒自动再试一次（只靠手动刷新/整点播报太被动）
         if (g_wthFailAt && GetTickCount64() - g_wthFailAt > 60000) { g_wthFailAt = 0; StartWeatherFetch(); }
         // 天气刷新：小条开着每 30 分钟自动拉一次；小条关掉但面板还开着时也要刷，
         // 否则面板会一直停在打开那一刻的数据（原来这里只看小条，WeatherBar=0 时面板永不自动更新）。
@@ -5903,7 +5898,7 @@ static void OnTick(HWND hwnd) {
         }
     }
     CheckTomato();                 // 番茄钟结束检查
-    ClipPauseTick();               // build26：「暂停 30 分钟」到期自动恢复
+    ClipPauseTick();               // 「暂停 30 分钟」到期自动恢复
     CheckHourlyWeather(hwnd);      // 每小时整点天气播报
     // 空闲降帧：猫坐着不动、没气泡、没尺寸过渡时，隔一帧再画（30ms→60ms）。
     // 走路/吃饭/缩放时仍是 30ms，肉眼无差别，静止守桌时的 CPU 直接砍掉一半。
@@ -5929,7 +5924,7 @@ static void CheckAlarm(HWND hwnd) {
     // 去重键 = (日期, 时分)：原来把两者拼成一个 int，20261110*10000+1946 已经超过 int 上限会溢出；
     // 拆成两个 int 存，既不会溢出，也能区分「同一天改了闹钟时刻」。
     int hhmm = g_alarm.hour * 100 + g_alarm.minute;
-    // build25：错过补提醒见 CheckAlarmCatchUp()（只在启动延后段调一次，
+    // 错过补提醒见 CheckAlarmCatchUp()（只在启动延后段调一次，
     // 放这里会被 30ms 主定时器反复调，用户新设一个过去时刻的闹钟会立刻被误判成"补响"）
     if (st.wHour != g_alarm.hour || st.wMinute != g_alarm.minute) return;
     bool already = (g_alarm.lastDate == date && g_alarm.lastKey == hhmm);
@@ -5943,11 +5938,11 @@ static void CheckAlarm(HWND hwnd) {
     if (fire && already) fire = false;
     if (fire) {
         g_alarm.lastKey = hhmm; g_alarm.lastDate = date;
-        // build25：mode 0 面板文案是「今日（仅今天响一次）」，但原来响完只写去重键、enabled 一直是 true，
+        // mode 0 面板文案是「今日（仅今天响一次）」，但原来响完只写去重键、enabled 一直是 true，
         // 第二天同一时刻 already 变假又响一次 —— 一次性闹钟实际成了每天响。响完就自己关掉。
         if (g_alarm.mode == 0) g_alarm.enabled = false;
         SaveAlarmState();
-        // build25：闹钟同时给自绘气泡 + 系统托盘通知，桌宠被遮挡/隐藏时也不会漏
+        // 闹钟同时给自绘气泡 + 系统托盘通知，桌宠被遮挡/隐藏时也不会漏
         wchar_t ab[128];
         swprintf(ab, 128, L"闹钟时间到啦喵！现在是 %02d:%02d 该办正事了", g_alarm.hour, g_alarm.minute);
         ShowBubbleImportant(ab, 260, L"大橘闹钟");
@@ -5958,7 +5953,7 @@ static void CheckAlarm(HWND hwnd) {
     }
 }
 
-// ---------- build25：闹钟错过补提醒 ----------
+// ---------- 闹钟错过补提醒 ----------
 // 只在启动延后段调用一次。开机时闹钟时刻早已过去，CheckAlarm 的「此刻==设定时刻」永远不成立，
 // 那次闹钟等于永久丢掉。这里补一次并标明「补」，同时写去重键，避免之后重复。
 static void CheckAlarmCatchUp() {
@@ -5983,7 +5978,7 @@ static void CheckAlarmCatchUp() {
 }
 
 // ---------- 命中测试（桌宠本体） ----------
-// build19：触屏/笔输入判定。触摸、笔经系统"提升"成鼠标消息时，GetMessageExtraInfo()
+// 触屏/笔输入判定。触摸、笔经系统"提升"成鼠标消息时，GetMessageExtraInfo()
 // 会带上 MI_WP_SIGNATURE（0xFF515700）。手指面积大、点不中细边缘，命中判定要放宽。
 static bool IsTouchInput() {
     ULONG_PTR ei = GetMessageExtraInfo();
@@ -6005,7 +6000,7 @@ static LRESULT OnHitTest(HWND hwnd, LPARAM lp) {
         src = SitFrame(g_sitAnim);
         flip = (g_sitAnim < 4 && g_dir < 0);
     } else { src = g_happy; }
-    // build29.3：命中区跟着"实际画出来的那一帧"走，悬挂/挂边/抚摸覆盖时才点得中。
+    // 命中区跟着"实际画出来的那一帧"走，悬挂/挂边/抚摸覆盖时才点得中。
     ULONGLONG nowT = GetTickCount64();
     if ((g_dragging && g_dragMoved) || g_hangOn || g_physOn) {
         if (g_pet2) { src = g_pet2; flip = false; }
@@ -6020,7 +6015,7 @@ static LRESULT OnHitTest(HWND hwnd, LPARAM lp) {
     if (flip) sx = CANVAS - 1 - sx;
     Color c;
     if (src->GetPixel(sx, sy, &c) != Ok) return HTTRANSPARENT;
-    // build19：鼠标要求 alpha>=40 的实心像素，触摸放宽到 20，避免手指点在边缘"点了没反应"
+    // 鼠标要求 alpha>=40 的实心像素，触摸放宽到 20，避免手指点在边缘"点了没反应"
     if (c.GetAlpha() < (IsTouchInput() ? 20 : 40)) return HTTRANSPARENT;
     return HTCLIENT;
 }
@@ -6043,12 +6038,12 @@ static void SetSheetKind(HWND h, SheetKind k) { SetWindowLongPtrW(h, GWLP_USERDA
 static SheetKind GetSheetKind(HWND h) { return (SheetKind)GetWindowLongPtrW(h, GWLP_USERDATA); }
 
 // 各面板控件清单（返回引用，绘制/命中共用）
-// build19：“大橘的家”改成占满工作区的大面板（不含任务栏），功能按类别分卡片摆放。
+// “大橘的家”改成占满工作区的大面板（不含任务栏），功能按类别分卡片摆放。
 // 布局随面板尺寸重算，尺寸变了自动重建。
 static int g_homeW = 0, g_homeH = 0;
-static bool g_homeMax = true;      // build20：true=占满工作区的大面板，false=460×600 小菜单（回到原位置）
-static float g_homeScale = 1.0f;   // build21：大面板整体缩放（小屏 / 高 DPI 时按工作区高度自适应）
-static float g_uiScale = 1.0f;     // build21：绘制时实际使用的缩放（只在 HOME 大面板生效，其余面板恒为 1）
+static bool g_homeMax = true;      // true=占满工作区的大面板，false=460×600 小菜单（回到原位置）
+static float g_homeScale = 1.0f;   // 大面板整体缩放（小屏 / 高 DPI 时按工作区高度自适应）
+static float g_uiScale = 1.0f;     // 绘制时实际使用的缩放（只在 HOME 大面板生效，其余面板恒为 1）
 
 static const std::vector<GlassCtrl>& HomeControls() {
     static std::vector<GlassCtrl> v;
@@ -6082,14 +6077,14 @@ static const std::vector<GlassCtrl>& HomeControls() {
         v.push_back({GC::CHECK, IDC_HOME_STICKY,     {240,296,430,324}, L"桌面便签", NULL});
         v.push_back({GC::CHECK, IDC_HOME_HOTKEY,     {240,334,430,362}, L"全局热键", NULL});
         v.push_back({GC::CHECK, IDC_HOME_TODOMINI, {20,372,120,400}, L"待办浮窗", NULL});
-        // build29.9：新增「提醒框」开关（右下角提醒小条），和待办浮窗挤在同一行
+        // 新增「提醒框」开关（右下角提醒小条），和待办浮窗挤在同一行
         v.push_back({GC::CHECK, IDC_HOME_REMIND,   {126,372,236,400}, L"提醒框", NULL});
         v.push_back({GC::CHECK, IDC_HOME_SAFEMODE, {242,372,430,400}, L"安全模式", NULL});
         v.push_back({GC::LABEL, 0, {20,414,120,438}, L"气泡停留", NULL});
         v.push_back({GC::RADIO, IDC_HOME_BUBBLE_SHORT, {140,412,218,438}, L"短", NULL});
         v.push_back({GC::RADIO, IDC_HOME_BUBBLE_NORM,  {222,412,340,438}, L"标准（推荐）", NULL});
         v.push_back({GC::RADIO, IDC_HOME_BUBBLE_LONG,  {346,412,440,438}, L"长", NULL});
-        // build29.5：喵叫音量 → 整体音量（喵叫 + 呼噜 + 播报一起生效）
+        // 喵叫音量 → 整体音量（喵叫 + 呼噜 + 播报一起生效）
         v.push_back({GC::LABEL, 0, {20,448,120,472}, L"音量", NULL});
         v.push_back({GC::RADIO, IDC_HOME_MEOW_LO,  {130,446,190,472}, L"小", NULL});
         v.push_back({GC::RADIO, IDC_HOME_MEOW_MID, {196,446,256,472}, L"中", NULL});
@@ -6098,7 +6093,7 @@ static const std::vector<GlassCtrl>& HomeControls() {
         v.push_back({GC::CHECK, IDC_HOME_QUIET, {20,482,210,510}, L"夜间免打扰", NULL});
         v.push_back({GC::LABEL, 0, {240,484,448,508}, L"安静时段 23:00–07:00", NULL});
         v.push_back({GC::BUTTON, IDC_HOME_CLEANDISK, {20,516,220,546}, L"清理C盘", NULL});
-        // build29.9+ 第六轮：「网页跳转」放这里（邮件里的网址 / AI 打开的网址走哪儿）
+        // 「网页跳转」放这里（邮件里的网址 / AI 打开的网址走哪儿）
         v.push_back({GC::BUTTON, IDM_WEBMODE, {228,516,440,546}, L"", NULL});
         v.push_back({GC::LABEL, 0, {150,554,330,580}, kAppVerStr, NULL});
         return v;
@@ -6107,7 +6102,7 @@ static const std::vector<GlassCtrl>& HomeControls() {
     // ---------- 大面板（贴满工作区，功能按类别分卡片） ----------
     int W = (g_homeW > 400) ? g_homeW : 900;
     int H = (g_homeH > 400) ? g_homeH : 700;
-    // build21：小屏 / 高缩放自适应。六张卡两行排布，每卡最多 5 行，
+    // 小屏 / 高缩放自适应。六张卡两行排布，每卡最多 5 行，
     // 未缩放时至少要 2×(56 + 5×30 + 12) ≈ 476 的可用高度；不够就按比例整体缩，
     // 字号、行距、卡片内边距一起缩，行不会再被压到卡片下沿之外。
     float sc = 1.0f;
@@ -6195,7 +6190,7 @@ static const std::vector<GlassCtrl>& HomeControls() {
         pushCard(cr, L"提醒与看护");
         v.push_back({GC::CHECK, IDC_HOME_SITREMIND, rowRect(cr, 0, 5), L"久坐提醒", NULL});
         v.push_back({GC::CHECK, IDC_HOME_WATER,     rowRect(cr, 1, 5), L"喝水提醒", NULL});
-        // build29.9：待办浮窗 与 提醒框 并排（提醒框是这次新加的浮窗，也要能关）
+        // 待办浮窗 与 提醒框 并排（提醒框是这次新加的浮窗，也要能关）
         RECT tr2 = rowRect(cr, 2, 5);
         int halfW = (tr2.right - tr2.left - 12) / 2;
         RECT trL = tr2; trL.right = trL.left + halfW;
@@ -6220,7 +6215,7 @@ static const std::vector<GlassCtrl>& HomeControls() {
     {
         RECT cr = cardRect(1, 1);
         pushCard(cr, L"气泡与声音");
-        // build20：两行整体收紧往左排（最大 150 一档），"标准"标明推荐
+        // 两行整体收紧往左排（最大 150 一档），"标准"标明推荐
         int seg = (cardW - (int)(44 * sc)) / 3;
         if (seg > (int)(150 * sc)) seg = (int)(150 * sc);
         RECT r0 = rowRect(cr, 0, 4), r1 = rowRect(cr, 1, 4);
@@ -6243,7 +6238,7 @@ static const std::vector<GlassCtrl>& HomeControls() {
         RECT btn = rowRect(cr, 2, 4);
         btn.right = btn.left + 190;
         v.push_back({GC::BUTTON, IDC_HOME_CLEANDISK, btn, L"清理C盘", NULL});
-        RECT btn2 = rowRect(cr, 3, 4);                // build29.9+ 第六轮：网页跳转挪到大橘的家里
+        RECT btn2 = rowRect(cr, 3, 4);                // 网页跳转挪到大橘的家里
         btn2.right = btn2.left + 250;
         v.push_back({GC::BUTTON, IDM_WEBMODE, btn2, L"", NULL});
     }
@@ -6252,7 +6247,7 @@ static const std::vector<GlassCtrl>& HomeControls() {
     v.push_back({GC::LABEL, 0, {padX, H - 42, padX + 320, H - 12}, kAppVerStr, NULL});
     return v;
 }
-// ---------- build21：大面板键盘层 ----------
+// ---------- 大面板键盘层 ----------
 // 大面板原来只能用鼠标点。这里补上 Tab 走焦点、回车/空格激活、数字键跳卡片。
 // 焦点用控件 ID 记，控件顺序变了也不会指错。Esc 关闭本来就有（见 SheetWndProc）。
 static int g_kbdId = 0;
@@ -6372,7 +6367,7 @@ static const std::vector<GlassCtrl>& TodoControls() {
         v.push_back({GC::TEXT,  IDC_TODO_LIST, {20,284,360,392}, L"", NULL});       // 动态列表
         v.push_back({GC::BUTTON, IDC_TODO_DEL,   {20,404,140,434}, L"删除选中", NULL});
         v.push_back({GC::BUTTON, IDC_TODO_CLOSE, {300,404,380,434}, L"关闭", NULL});
-        // 2026-11-10：列表超过一页时补上翻页按钮（中间 150~290 是空位）
+        // 列表超过一页时补上翻页按钮（中间 150~290 是空位）
         v.push_back({GC::BUTTON, IDC_TODO_PREV,  {150,404,214,434}, L"上页", NULL});
         v.push_back({GC::BUTTON, IDC_TODO_NEXT,  {224,404,288,434}, L"下页", NULL});
     }
@@ -6388,7 +6383,7 @@ static const std::vector<GlassCtrl>& TodoControls() {
     return v;
 }
 
-// build25：番茄钟面板控件（每帧重建，待办行与状态行随数据变化）
+// 番茄钟面板控件（每帧重建，待办行与状态行随数据变化）
 static std::wstring PomoTodoTitle(const std::wstring& body) {
     size_t p1 = body.find(L'|');
     if (p1 == std::wstring::npos) return body;
@@ -6457,7 +6452,7 @@ static const std::vector<GlassCtrl>& AnnivControls() {
         v.push_back({GC::TEXT,  IDC_ANNIV_LIST, {20,200,360,368}, L"", NULL});
         v.push_back({GC::BUTTON, IDC_ANNIV_DEL, {20,380,140,410}, L"删除选中", NULL});
         v.push_back({GC::BUTTON, IDC_ANNIV_CLOSE, {300,380,380,410}, L"关闭", NULL});
-        // 2026-11-10：列表一页只放 8 条，超过就翻页
+        // 列表一页只放 8 条，超过就翻页
         v.push_back({GC::BUTTON, IDC_ANNIV_PREV, {150,380,214,410}, L"上页", NULL});
         v.push_back({GC::BUTTON, IDC_ANNIV_NEXT, {224,380,288,410}, L"下页", NULL});
     }
@@ -6471,12 +6466,12 @@ static const std::vector<GlassCtrl>& AnnivControls() {
     return v;
 }
 
-// 剪贴板历史面板控件清单（build22：每条记录一根小条按钮，点它即把该条写回系统剪贴板）
-// build23：历史最多 CLIP_MAX 条、一页只放得下 8 根，补上一页/下一页，第 9 条以后不再是死数据
+// 剪贴板历史面板控件清单（每条记录一根小条按钮，点它即把该条写回系统剪贴板）
+// 历史最多 CLIP_MAX 条、一页只放得下 8 根，补上一页/下一页，第 9 条以后不再是死数据
 static std::wstring ClipRowLabel(int i);   // 前向声明
 static int ClipPageSize() { return IDC_CLIP_ROWMAX; }
 static int ClipPageCount() {
-    int total = (g_clipTab == 1) ? ClipImgVisCount() : ClipVisCount();   // build29.4：页数按当前页签算
+    int total = (g_clipTab == 1) ? ClipImgVisCount() : ClipVisCount();   // 页数按当前页签算
     int pages = (total + IDC_CLIP_ROWMAX - 1) / IDC_CLIP_ROWMAX;
     return pages < 1 ? 1 : pages;
 }
@@ -6496,22 +6491,22 @@ static const std::vector<GlassCtrl>& ClipControls() {
         int vis = ClipVisCount();
         if (!g_clipSearch.empty()) sub = L"找到 " + std::to_wstring(vis) + L" 条";
         else sub = L"共 " + std::to_wstring(g_clipCount) + L" 条 · 收藏置顶";
-        if (g_clipSkipCnt > 0) sub += L" · 跳过 " + std::to_wstring(g_clipSkipCnt) + L" 条敏感";   // build26
+        if (g_clipSkipCnt > 0) sub += L" · 跳过 " + std::to_wstring(g_clipSkipCnt) + L" 条敏感";
         if (g_clipCount == 0) sub = L"还没有记录 · 复制文字后自动记一条";
     } else {
         sub = L"共 " + std::to_wstring((int)g_clipImg.size()) + L" 张";
-        if (g_clipImgSkip > 0) sub += L" · 跳过 " + std::to_wstring(g_clipImgSkip);         // build29.4
+        if (g_clipImgSkip > 0) sub += L" · 跳过 " + std::to_wstring(g_clipImgSkip);
         if (g_clipImg.empty()) sub = L"还没有图片 · 截图或复制图片后自动记一张";
     }
     if (pages > 1) sub += L" · " + std::to_wstring(g_clipPage + 1) + L"/" + std::to_wstring(pages) + L" 页";
     v.push_back({GC::LABEL, 0, {20,44,286,64}, sub, NULL});
-    // build29.4：文字 / 图片两个页签（数据分文件存，零迁移）
+    // 文字 / 图片两个页签（数据分文件存，零迁移）
     v.push_back({GC::BUTTON, IDC_CLIP_TAB_TEXT, {20,68,150,96}, L"文字 " + std::to_wstring(g_clipCount), NULL});
     v.push_back({GC::BUTTON, IDC_CLIP_TAB_IMG,  {156,68,286,96}, L"图片 " + std::to_wstring((int)g_clipImg.size()), NULL});
     v.push_back({GC::BUTTON, IDC_CLIP_IMGON,    {292,44,380,66}, g_clipImgOn ? L"记图片：开" : L"记图片：关", NULL});
     bool favSel = false;
     if (g_clipTab == 0) {
-        // build25：搜索框 + 收藏按钮（图片页不搜索，位置留给收藏）
+        // 搜索框 + 收藏按钮（图片页不搜索，位置留给收藏）
         v.push_back({GC::EDIT, IDC_CLIP_SEARCH, {20,100,300,126}, L"", NULL});
         favSel = (g_clipLastSel >= 0 && g_clipLastSel < g_clipCount && ClipFav(g_clip[g_clipLastSel]));
     } else {
@@ -6534,7 +6529,7 @@ static const std::vector<GlassCtrl>& ClipControls() {
     // 底栏：粘贴回上一个窗口 / 暂停记录 / 关闭；清空 / 翻页
     v.push_back({GC::BUTTON, IDC_CLIP_PASTE, {20,392,200,422}, g_clipTab == 1 ? L"复制并粘贴回上一个窗口" : L"粘贴回上一个窗口", NULL});
     v.push_back({GC::BUTTON, IDC_CLIP_PAUSE, {206,392,294,422}, g_clipPaused ? L"恢复记录" : L"暂停记录", NULL});
-    v.push_back({GC::BUTTON, IDC_CLIP_PAUSE30, {290,430,380,460}, L"暂停 30 分钟", NULL});   // build26
+    v.push_back({GC::BUTTON, IDC_CLIP_PAUSE30, {290,430,380,460}, L"暂停 30 分钟", NULL});
     v.push_back({GC::BUTTON, IDC_CLIP_CLOSE, {300,392,380,422}, L"关闭", NULL});
     v.push_back({GC::BUTTON, IDC_CLIP_CLEAR, {20,430,140,460}, L"清空历史", NULL});
     if (pages > 1) {
@@ -6543,7 +6538,7 @@ static const std::vector<GlassCtrl>& ClipControls() {
     }
     return v;
 }
-// build29.4：图片行的 26×26 缩略图。放在控件循环之后自绘，避免把 GlassCtrl 结构再加字段。
+// 图片行的 26×26 缩略图。放在控件循环之后自绘，避免把 GlassCtrl 结构再加字段。
 static void DrawClipThumbs(Graphics& g, int w, int h) {
     if (g_clipTab != 1) return;
     (void)w; (void)h;
@@ -6588,7 +6583,7 @@ static const std::vector<GlassCtrl>& ResourceControls() {
     return v;
 }
 
-// build18 专注模式：档位变量与相关函数实体定义在窗口过程之前，
+// 专注模式：档位变量与相关函数实体定义在窗口过程之前，
 // 菜单渲染（RenderGlassSheet）和命令分发（SheetWndProc）要先用到，这里前置。
 static int g_focusMode = 0;              // 0=自动 1=始终开启 2=始终关闭
 static bool g_focusManualOff = false;    // 用户右键手动恢复过：本次运行内不再自动收缩（档位保持不变）
@@ -6600,11 +6595,11 @@ static void CheckFocusMode(HWND hwnd);
 static void EnterFocus(HWND hwnd);
 static void LeaveFocus(HWND hwnd);
 
-// build25：大橘口袋控件清单定义在窗口过程之后，渲染分发要先用到，这里前置
+// 大橘口袋控件清单定义在窗口过程之后，渲染分发要先用到，这里前置
 static const std::vector<GlassCtrl>& PocketControls();
 
 // 右键一级菜单（毛玻璃面板）控件清单
-// ---------- build29.4：大橘皮肤面板（460×400） ----------
+// ---------- 大橘皮肤面板（460×400） ----------
 // 第 0 行固定是「内建大橘」，后面按 data\skins 下实际存在的目录顺序排；文字在绘制时动态拼（带「当前」标记）
 static const std::vector<GlassCtrl>& SkinControls() {
     static std::vector<GlassCtrl> v;
@@ -6627,7 +6622,7 @@ static std::wstring SkinRowText(int idx) {
     return disp;
 }
 
-// ---------- build29.5：音量小窗（点菜单「音量」弹出，4 档任选） ----------
+// ---------- 音量小窗（点菜单「音量」弹出，4 档任选） ----------
 static const std::vector<GlassCtrl>& VolControls() {
     static std::vector<GlassCtrl> v;
     if (v.empty()) {
@@ -6647,7 +6642,7 @@ static std::wstring VolRowText(int idx) {
     return t;
 }
 
-// ---------- build29.9+：人声播报小窗（菜单「人声播报」打开） ----------
+// ---------- 人声播报小窗（菜单「人声播报」打开） ----------
 static const std::vector<GlassCtrl>& VoiceControls() {
     static std::vector<GlassCtrl> v;
     if (v.empty()) {
@@ -6678,10 +6673,10 @@ static std::wstring VoiceRowText(int idx) {
     return t;
 }
 
-// ---------- build29.9+：大橘邮箱小窗（菜单「大橘邮箱」打开） ----------
+// ---------- 大橘邮箱小窗（菜单「大橘邮箱」打开） ----------
 static std::wstring g_mailAddr, g_mailPass, g_mailHost;
 static int  g_mailPort = 993;
-static std::wstring g_mailSmtpHost = L"smtp.qq.com";   // build29.9+ 第二轮：发信用
+static std::wstring g_mailSmtpHost = L"smtp.qq.com";   // 发信用
 static int  g_mailSmtpPort = 465;
 static std::wstring g_mailSmtpPortTxt = L"465";
 static std::wstring g_mailPresetName;                  // 当前选的服务商预设名
@@ -6692,7 +6687,7 @@ static std::wstring g_mailLast   = L"（还没有新邮件）";
 static std::wstring g_mailPortTxt;        // 端口编辑缓冲
 static std::wstring MailFieldText(int id);
 
-// ---------- build29.9+ 第四轮：邮件列表窗 + 读整封 ----------
+// ---------- 邮件列表窗 + 读整封 ----------
 // 口径：列表窗只负责「最近 8 封」的浏览，点一封开二级窗口看全文。
 // 正文一律按纯文本显示（HTML 邮件转文本），不引入任何渲染器。
 struct MailItem { std::wstring uid, from, subj, date, body; bool bodyLoaded; bool spam; };
@@ -6707,10 +6702,10 @@ static HWND g_mailListWnd = NULL, g_mailViewWnd = NULL;
 static bool g_mailFetching = false;
 static bool g_mailSpamHide = true;     // 列表窗默认把判为广告的邮件收起来（第五轮：广告拦截）
 static bool g_mailSpamOn   = true;     // 广告拦截总开关
-// build29.9+ 第六轮：大橘邮箱只有一个主窗（三个页签：看邮箱 / 发邮件 / 设置），点菜单直接开它
+// 大橘邮箱只有一个主窗（三个页签：看邮箱 / 发邮件 / 设置），点菜单直接开它
 static int g_mailTab = 0;              // 0=看邮箱 1=发邮件 2=设置
 static std::wstring g_mcTo, g_mcSubj, g_mcBody, g_mcStatus;   // 发邮件页的三个输入 + 状态行
-// build29.9+ 第五轮：两个邮件窗口都是可缩放的真窗口，控件表按当前客户区重排
+// 两个邮件窗口都是可缩放的真窗口，控件表按当前客户区重排
 static int g_mvW = 640, g_mvH = 560, g_mvRows = 16;   // 读信窗
 static int g_mlW = 560, g_mlH = 420, g_mlRows = 8;    // 列表窗
 // 拖边缘缩放时的临时状态（两个邮件窗口共用一套）
@@ -6752,7 +6747,7 @@ static std::wstring MailListTitleText() {
     if (lab.size() > 2 && lab.compare(0, 2, L"● ") == 0) lab = lab.substr(2);
     return L"大橘邮箱 · 最近邮件（" + lab + L"）";
 }
-// build29.9+ 第六轮：大橘邮箱主窗（一个窗三个页签：看邮箱 / 发邮件 / 设置），全部控件按窗口尺寸重排
+// 大橘邮箱主窗（一个窗三个页签：看邮箱 / 发邮件 / 设置），全部控件按窗口尺寸重排
 static const std::vector<GlassCtrl>& MailListControls() {
     static std::vector<GlassCtrl> v;
     v.clear();
@@ -6950,7 +6945,7 @@ static std::wstring MailFieldText(int id) {
     if (id == IDC_MAIL_ACCREST) return MailAccBackupLabel();
     return L"";
 }
-// build29.9+ 第二轮：服务商预设。中文厂商（QQ/163/126）走 465 加密发信，
+// 服务商预设。中文厂商（QQ/163/126）走 465 加密发信，
 // Outlook / Gmail 只有 587 STARTTLS 或 465 SSL 两条路，这里统一用各自最稳的一档。
 static void ApplyMailPreset(int id) {
     struct P { int id; const wchar_t* name; const wchar_t* imap; int iport; const wchar_t* smtp; int sport; };
@@ -7020,7 +7015,7 @@ static bool MailAddrHostCheck(HWND owner) {
     }
     return true;
 }
-// ---------- build29.9+：一句话速记窗（Ctrl+Alt+Q） ----------
+// ---------- 一句话速记窗（Ctrl+Alt+Q） ----------
 // 目的：反复"点菜单→打开便签→打字→保存"太慢，这里只留一个输入格，回车即存进便签。
 static std::wstring g_quickText;
 static HWND g_quickWnd = NULL;
@@ -7073,7 +7068,7 @@ static void QuickSaveAsTodo() {
     ShowBubble(L"存成待办了，30 分钟后提醒你", 110);
 }
 
-// build29.9+ 第三轮：选过服务商后，邮箱地址只要打前缀、回车就把 @域名 补上
+// 选过服务商后，邮箱地址只要打前缀、回车就把 @域名 补上
 static const wchar_t* MailSuffix() {
     if (g_mailPresetName == L"QQ邮箱")  return L"qq.com";
     if (g_mailPresetName == L"163邮箱") return L"163.com";
@@ -7090,7 +7085,7 @@ static std::wstring* MailEditPtr(int id) {
     if (id == IDC_MAIL_SMTP) return &g_mailSmtpHost;
     if (id == IDC_MAIL_PORT) return &g_mailPortTxt;
     if (id == IDC_MAIL_SMTP_PORT) return &g_mailSmtpPortTxt;
-    if (id == IDC_MC_TO) return &g_mcTo;              // build29.9+ 第六轮：发邮件三格也能 Ctrl+C/V
+    if (id == IDC_MC_TO) return &g_mcTo;              // 发邮件三格也能 Ctrl+C/V
     if (id == IDC_MC_SUBJ) return &g_mcSubj;
     if (id == IDC_MC_BODY) return &g_mcBody;
     return NULL;
@@ -7116,8 +7111,8 @@ static const std::vector<GlassCtrl>& MenuControls() {
         // 左列第 7 格 = 原「AI 对话」的位置（AI 隐藏后一直空着），现在放「好感度」
         // 以后 AI 弄回来时别再抢这一格：在它下面新加一格，菜单高度 330 → 370，底部退出按钮随之下移
         v.push_back({GC::BUTTON, IDM_AFFECTION, {20,260,220,290}, L"", NULL});   // 文字动态：好感度 N
-        v.push_back({GC::BUTTON, IDM_SUMMARY,   {20,296,220,326}, L"今日小结", NULL});   // build25
-        v.push_back({GC::BUTTON, IDM_EXPORT,    {20,332,220,362}, L"导出备份", NULL});   // build25：真备份（zip 到另一块盘/文档）
+        v.push_back({GC::BUTTON, IDM_SUMMARY,   {20,296,220,326}, L"今日小结", NULL});
+        v.push_back({GC::BUTTON, IDM_EXPORT,    {20,332,220,362}, L"导出备份", NULL});   // 真备份（zip 到另一块盘/文档）
         v.push_back({GC::BUTTON, IDM_NOTEBOOK,  {240,44,440,74}, L"大橘笔记本", NULL});
         v.push_back({GC::BUTTON, IDM_RESOURCE,  {240,80,440,110}, L"资源看护", NULL});
         v.push_back({GC::BUTTON, IDM_WEATHER,   {240,116,440,146}, L"天气预报", NULL});
@@ -7125,30 +7120,30 @@ static const std::vector<GlassCtrl>& MenuControls() {
         v.push_back({GC::BUTTON, IDM_TODO,      {240,188,440,218}, L"待办提醒", NULL});
         v.push_back({GC::BUTTON, IDM_CLIPBOARD, {240,224,440,254}, L"剪贴板", NULL});
         v.push_back({GC::BUTTON, IDM_FOCUS,     {240,260,440,290}, L"", NULL});       // 动态：专注模式档位
-        v.push_back({GC::BUTTON, IDM_POCKET,    {240,296,440,326}, L"大橘口袋", NULL});   // build25
-        v.push_back({GC::BUTTON, IDM_OVERVIEW,  {240,332,440,362}, L"今日总览", NULL});   // build26：一屏看今天要做什么
-        // build25.5：大橘浏览器。右列补一格，下面「导入/退出」整体下移 36px，窗口高度 460→496
+        v.push_back({GC::BUTTON, IDM_POCKET,    {240,296,440,326}, L"大橘口袋", NULL});
+        v.push_back({GC::BUTTON, IDM_OVERVIEW,  {240,332,440,362}, L"今日总览", NULL});   // 一屏看今天要做什么
+        // 大橘浏览器。右列补一格，下面「导入/退出」整体下移 36px，窗口高度 460→496
         v.push_back({GC::BUTTON, IDM_BROWSER,   {240,368,440,398}, L"大橘浏览器", NULL});
-        // build25.5：AI 对话解封。左列 368 这一格原本空着，正好放回来（不挤占好感度那格）
+        // AI 对话解封。左列 368 这一格原本空着，正好放回来（不挤占好感度那格）
         v.push_back({GC::BUTTON, IDM_AI,        {20,368,220,398}, L"AI 对话", NULL});
-        // build29.4：新增一行（404..434）——左「静音」开关、右「皮肤」。导入/退出整体下移 36px，高度 496→532
-        // build29.5：404 这一行左格「音量」（点开弹出小窗选档位），右格「皮肤」。
+        // 新增一行（404..434）——左「静音」开关、右「皮肤」。导入/退出整体下移 36px，高度 496→532
+        // 404 这一行左格「音量」（点开弹出小窗选档位），右格「皮肤」。
         // 用户要求"点一下就会出现一个小窗口，有几个档位可以选"，所以这里只放一个入口。
         v.push_back({GC::BUTTON, IDM_VOLUME, {20,404,220,434}, L"", NULL});   // 动态：音量：中等
         v.push_back({GC::BUTTON, IDM_SKIN,   {240,404,440,434}, L"大橘皮肤", NULL});
-        v.push_back({GC::BUTTON, IDM_IMPORT, {20,440,440,470}, L"导入数据（换机恢复）", NULL});   // build26
-        // build29.9+：新增一行「人声播报」开关 + 音色设置入口；退出整体下移，高度 532 → 568
+        v.push_back({GC::BUTTON, IDM_IMPORT, {20,440,440,470}, L"导入数据（换机恢复）", NULL});
+        // 新增一行「人声播报」开关 + 音色设置入口；退出整体下移，高度 532 → 568
         v.push_back({GC::BUTTON, IDM_VOICE,  {20,476,440,506}, L"", NULL});    // 动态：人声播报：开
-        // build29.9+：再一行「大橘邮箱」；退出继续下移，高度 568 → 604
+        // 再一行「大橘邮箱」；退出继续下移，高度 568 → 604
         v.push_back({GC::BUTTON, IDM_MAIL,   {20,512,440,542}, L"", NULL});    // 动态：大橘邮箱：未读 N
-        // build29.9+ 第六轮：「网页跳转」挪进「大橘的家」，菜单里这格收回，退出上移，高度 640 → 604
+        // 「网页跳转」挪进「大橘的家」，菜单里这格收回，退出上移，高度 640 → 604
         v.push_back({GC::BUTTON, IDM_EXIT,   {20,548,440,582}, L"退出", NULL});   // 跨两列底部
         v.push_back({GC::BUTTON, IDC_MENU_CLOSE, {416,15,442,41}, L"", NULL});   // 右上角圆形关闭钮
     }
     return v;
 }
 
-// ---------- build26：今日总览（缺口表 ⑤） ----------
+// ---------- 今日总览（缺口表 ⑤） ----------
 // 闹钟、待办、纪念日、番茄原先散在四个面板，开口径是"今天要做什么"，这里拼成一屏。
 static std::wstring TodoDue(const std::wstring& l) {   // 行格式：完成位|yyyyMMddHHmm|周期|内容
     size_t a = l.find(L'|');
@@ -7286,7 +7281,7 @@ static const std::vector<GlassCtrl>& FocusControls() {
     return v;
 }
 
-// build26.7：AI 通道选择小面板（340×248）——点「大橘 AI」先在这里选云端还是本地
+// AI 通道选择小面板（340×248）——点「大橘 AI」先在这里选云端还是本地
 static const std::vector<GlassCtrl>& AiModeControls() {
     static std::vector<GlassCtrl> v;
     if (v.empty()) {
@@ -7325,9 +7320,9 @@ static const std::vector<GlassCtrl>& AIControls() {
         chat.push_back({GC::EDIT,  IDC_AI_INPUT, {128,426,360,452}, L"", NULL});
         chat.push_back({GC::BUTTON, IDC_AI_SEND, {368,426,440,452}, L"发送", NULL});
         chat.push_back({GC::BUTTON, IDC_AI_CLEAR,{20,458,120,488}, L"清空", NULL});
-        chat.push_back({GC::BUTTON, IDC_AI_SWITCH,{128,458,268,488}, L"换接口", NULL});   // build26.6：云端/本地随时切
+        chat.push_back({GC::BUTTON, IDC_AI_SWITCH,{128,458,268,488}, L"换接口", NULL});   // 云端/本地随时切
         chat.push_back({GC::BUTTON, IDC_AI_CLOSE,{368,458,440,488}, L"关闭", NULL});
-        chat[0].text = L"大橘 AI · " + std::wstring(BrowserAiActiveLabel());   // build26.6：标题显示当前接口
+        chat[0].text = L"大橘 AI · " + std::wstring(BrowserAiActiveLabel());   // 标题显示当前接口
     }
     return g_aiState == 1 ? chat : cfg;
 }
@@ -7415,7 +7410,7 @@ static void AddFeedCount() {
 }
 static void FeedGained() {   // 投喂成功后：好感+1，随机台词/晋升庆祝
     ULONGLONG now = GetTickCount64();
-    // build19：冷却期内不再加分。原来连点"投喂食物"能无限刷好感，一分钟刷到"离不开你"。
+    // 冷却期内不再加分。原来连点"投喂食物"能无限刷好感，一分钟刷到"离不开你"。
     if (g_lastFeedTick && now - g_lastFeedTick < FEED_COOL_MS) {
         wchar_t cb[96];
         int left = (int)((FEED_COOL_MS - (now - g_lastFeedTick)) / 1000ULL) + 1;
@@ -7428,20 +7423,20 @@ static void FeedGained() {   // 投喂成功后：好感+1，随机台词/晋升
     AddFeedCount();
     int after = before + 1;
     wchar_t bb[160];
-    if (AffectionTier(after) > AffectionTier(before)) {          // build19：档位晋升，只庆祝这一次
+    if (AffectionTier(after) > AffectionTier(before)) {          // 档位晋升，只庆祝这一次
         swprintf(bb, 160, L"好感度 %d 啦！现在「%ls」喵～", after, AffectionLevel(after));
         ShowBubble(bb, 200); PlayMeow(true);
-    } else if ((rand() % 100) < 22) {                            // build19：随机台词，不再只有一句
+    } else if ((rand() % 100) < 22) {                            // 随机台词，不再只有一句
         static const wchar_t* kLines[] = {
             L"好吃喵～", L"谢谢喵！", L"好香啊喵～", L"还有吗喵？", L"再来一口喵！"
         };
         int li = rand() % (int)(sizeof(kLines) / sizeof(kLines[0]));
-        // build29.3（3.4）：120 点解锁鼓励台词
+        // 120 点解锁鼓励台词
         if (AffUnlockCount() >= 6) swprintf(bb, 160, L"你对我最好啦喵～ 好感度 %d", after);
         else                       swprintf(bb, 160, L"%ls 好感度 %d", kLines[li], after);
         ShowBubble(bb, 140);
     }
-    AffectionUnlockCheck(after);                                 // build29.3（3.4）：跨档提示放最后，压过上面的随机台词气泡
+    AffectionUnlockCheck(after);                                 // 跨档提示放最后，压过上面的随机台词气泡
 }
 
 // ---------- 好感度查看（数值就是累计投喂次数，注册表 FeedCount） ----------
@@ -7453,7 +7448,7 @@ static const wchar_t* AffectionLevel(int n) {
     if (n < 120)  return L"特别黏人";
     return L"离不开你";
 }
-// build19：档位序号，和 AffectionLevel 的阈值严格一一对应（两处改动必须同步）
+// 档位序号，和 AffectionLevel 的阈值严格一一对应（两处改动必须同步）
 static int AffectionTier(int n) {
     if (n <= 0)   return 0;
     if (n < 10)   return 1;
@@ -7464,7 +7459,7 @@ static int AffectionTier(int n) {
 }
 static std::wstring AffectionText() {
     int n = GetFeedCount();
-    AffectionUnlockCheck(n);                         // build29.3（3.4）：只在读好感度时按阈值查表
+    AffectionUnlockCheck(n);                         // 只在读好感度时按阈值查表
     wchar_t b[64];
     swprintf(b, 64, L"好感度 %d", n);
     return std::wstring(b);
@@ -7480,7 +7475,7 @@ static void ShowAffection() {
 }
 
 // ============================================================
-//  build29.3（3.4）好感度解锁
+//  好感度解锁
 //  每 20 点一档，解锁一项"看得见"的内容（台词 / 动作）。规则：
 //   · 不做新的存档：解锁档位只由 FeedCount 现算，清空数据自然回退；
 //   · 不改投喂 30 秒冷却，不动菜单「好感度」格的数值与文案；
@@ -7519,7 +7514,7 @@ static void AffectionUnlockCheck(int n) {
 }
 
 // ---------- 全局静音 ----------
-// build29.5：静音不再是一个独立开关，而是音量 4 档里的第 0 档（0=静音）。
+// 静音不再是一个独立开关，而是音量 4 档里的第 0 档（0=静音）。
 // 这样「大橘的家」里的静音勾选框和菜单里的 4 档按钮永远是同一份状态，不会打架。
 static bool IsSilent() { return g_volLevel == 0; }
 static void SetSilent(bool on) { ApplyVolLevel(on ? 0 : (g_volLevel == 0 ? 2 : g_volLevel), false); }
@@ -7594,7 +7589,7 @@ static void SetWeatherBar(bool on) {
     }
 }
 
-// build29.9：提醒浮框开关（0 = 关掉不显示，关不掉的问题就出在这里没开关）
+// 提醒浮框开关（0 = 关掉不显示，关不掉的问题就出在这里没开关）
 static bool IsRemind() {
     HKEY k;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, KEY_READ, &k) == ERROR_SUCCESS) {
@@ -7615,7 +7610,7 @@ static void SetRemind(bool on) {
 }
 
 // ============================================================
-//  build29.9+：人声播报（本地 SAPI5，零联网）
+// 人声播报（本地 SAPI5，零联网）
 //  用户口径：可自定义——音色可换、可试听、音调/语速可调，开关放在大橘菜单里。
 //  诚实口径：音色来自系统已安装的语音（真人声库），不是"猫腔"；猫味仍由内置喵叫素材承担。
 // ============================================================
@@ -7822,7 +7817,7 @@ static bool SpeakSay(const std::wstring& text, bool force) {
 }
 
 // ============================================================
-//  build29.9+：大橘邮箱（IMAP 收信提醒）
+// 大橘邮箱（IMAP 收信提醒）
 //  口径：不新增任何第三方依赖。TLS 与 IMAP 都交给 Windows 自带的 curl.exe
 //        （它的 libcurl 用 Schannel 做 TLS，系统自带，体积/依赖都不变）。
 //  授权码用 DPAPI 加密后存注册表，只有本机当前用户能解；不落明文、不进日志。
@@ -7943,7 +7938,7 @@ static std::wstring MailUnprotect(const std::wstring& hexW) {
     LocalFree(out.pbData);
     return w;
 }
-// build29.9+ 第八轮：自带的 IMAP 客户端（SChannel TLS + 手工发 ID 命令）。
+// 自带的 IMAP 客户端（SChannel TLS + 手工发 ID 命令）。
 // 网易在 SELECT 前强制要 ID，curl 发不出来（退出码 67），所以收信改走这里。
 // 实现在 src\mail_imap.cpp。
 bool ImapFetchRecent(const std::wstring& host, int port, const std::wstring& user, const std::wstring& pass,
@@ -8022,7 +8017,7 @@ static std::wstring MailFromName(const std::wstring& f) {   // "张三 <x@y>" �
     if (s.empty()) return f;
     return s;
 }
-// ---------- build29.9+ 第五轮：多邮箱账户（最多 3 个，各自独立配置与缓存） ----------
+// ---------- 多邮箱账户（最多 3 个，各自独立配置与缓存） ----------
 // 账户 0 沿用原来的 MailAddr / MailPass…（保证老配置不丢），账户 1、2 的键加后缀 "1"/"2"；
 // 缓存目录同理：账户 0 = data\，账户 1 = data\mail1\，账户 2 = data\mail2\。
 static const wchar_t* MailAccSuffix(int acc) { return acc == 1 ? L"1" : (acc == 2 ? L"2" : L""); }
@@ -8214,7 +8209,7 @@ static void MailTick() {   // 挂在主定时器上，靠时间戳节流，不�
 }
 
 // ============================================================
-//  build29.9+ 第四轮：邮件列表的拉取、解析与本地缓存
+// 邮件列表的拉取、解析与本地缓存
 //  路线不变（系统 curl.exe 走 imaps），不引入第三方库。
 //  一次刷新取「最近 8 封」：先 SEARCH 拿 UID，再逐封拉整封；
 //  正文在本地折行缓存，点开直接看，不用再连服务器。
@@ -8641,7 +8636,7 @@ static void MailListRefresh(bool manual) {
     if (manual) ShowBubble(L"邮件拉好了，点一封看全文", 130);
     if (g_mailListWnd) RenderGlassSheet(g_mailListWnd);
 }
-// ---------- build29.9+ 第六轮：发邮件（SMTP 走 curl，和收信共用同一套账号/授权码） ----------
+// ---------- 发邮件（SMTP 走 curl，和收信共用同一套账号/授权码） ----------
 static std::string MailB64Enc(const std::string& in) {
     static const char* tb = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out; int val = 0, bits = -6;
@@ -8751,7 +8746,7 @@ static void MailRewrap(int widthPx) {
     g_mailScr = keep > maxScr ? maxScr : keep;
     if (g_mailScr < 0) g_mailScr = 0;
 }
-// ---------- build29.9+ 第五轮：广告邮件自动拦截 ----------
+// ---------- 广告邮件自动拦截 ----------
 // 本地规则先跑（发件人特征 + 主题关键词 + 正文退订/推销密度），命中就在列表标 [广告] 并默认收起；
 // 真正的“智能判定”要靠接 API（SpamApiUrl / SpamApiKey 已留键位，按钮里给入口）。
 static bool MailSpamJudge(const std::wstring& from, const std::wstring& subj, const std::wstring& body) {
@@ -8802,7 +8797,7 @@ static void MailBodyLoad(int idx) {
     MailExtractLinks(it.body, g_mailLinks);
 }
 
-// ---------- build29.9+ 第四轮：网页跳转设置 ----------
+// ---------- 网页跳转设置 ----------
 // 0 = 大橘内部浏览器（默认）  1 = 系统默认浏览器
 // 口径：Daju 自己要去某个网址时先读这个开关，统一入口 OpenWebUrl 出去。
 static int g_webMode = -1;    // -1=还没读
@@ -8822,7 +8817,7 @@ static void OpenWebUrl(const std::wstring& url) {
     if (!ok) ShellExecuteW(NULL, L"open", url.c_str(), NULL, NULL, SW_SHOWNORMAL);
 }
 
-// build29.9+：朗读扩展 —— 每天第一次「开口」时读一句当天情况（启动 90 秒后才念，避开启动期抢资源）
+// 朗读扩展 —— 每天第一次「开口」时读一句当天情况（启动 90 秒后才念，避开启动期抢资源）
 static void BriefTick() {
     if (!g_ttsOn) return;
     if (InQuietHours()) return;
@@ -8890,7 +8885,7 @@ static void RegSetStrInt(const wchar_t* name, int v) {
         RegCloseKey(k);
     }
 }
-// build25：番茄钟配置落盘（档位 / 今日累计 / 绑定待办）。绑定存待办正文，列表变化不会指错。
+// 番茄钟配置落盘（档位 / 今日累计 / 绑定待办）。绑定存待办正文，列表变化不会指错。
 static void SavePomoCfg() {
     RegSetStrInt(L"PomoMinutes",  g_pomoMinutes);
     RegSetStrInt(L"PomoTodayDate", g_pomoTodayDate);
@@ -8930,7 +8925,7 @@ static void SaveAlarmState() {
     RegSetStrInt(L"AlarmLastDate", g_alarm.lastDate);
     RegSetStrInt(L"AlarmLastKey",  g_alarm.lastKey);
     RegSetStrInt(L"AlarmMaskV2",   1);
-    RemindRefreshNow();          // build29.9：闹钟改了，提醒浮框立刻重算
+    RemindRefreshNow();          // 闹钟改了，提醒浮框立刻重算
 }
 // 停用闹钟：面板按钮和 --alarm-off 走同一段逻辑（面板按钮只能鼠标点，命令行入口便于自检）
 static void AlarmDisable() {
@@ -9223,7 +9218,7 @@ static void RegisterShellMenu() {
     }
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
 }
-// ---------- build19：托盘左键行为（默认唤回本体，可选直接弹大橘菜单） ----------
+// ---------- 托盘左键行为（默认唤回本体，可选直接弹大橘菜单） ----------
 static bool IsTrayMenuOn() {
     HKEY k; DWORD v = 0, sz = sizeof(v);
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, KEY_READ, &k) == ERROR_SUCCESS) {
@@ -9240,7 +9235,7 @@ static void SetTrayMenuOn(bool on) {
         RegCloseKey(k);
     }
 }
-// ---------- build19：喵叫音量（40 / 70 / 100）+ 内存告警气泡开关 ----------
+// ---------- 喵叫音量（40 / 70 / 100）+ 内存告警气泡开关 ----------
 static int GetMeowVolReg() {
     HKEY k; DWORD v = 100, sz = sizeof(v);
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, KEY_READ, &k) == ERROR_SUCCESS) {
@@ -9274,7 +9269,7 @@ static void SetMemWarnOn(bool on) {
         RegCloseKey(k);
     }
 }
-// ---------- build19：夜间免打扰（安静时段内不自动喵叫） ----------
+// ---------- 夜间免打扰（安静时段内不自动喵叫） ----------
 static bool IsQuietOn() {
     HKEY k; DWORD v = 0, sz = sizeof(v);
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, KEY_READ, &k) == ERROR_SUCCESS) {
@@ -9291,7 +9286,7 @@ static void SetQuietOn(bool on) {
         RegCloseKey(k);
     }
 }
-// ---------- build20：“大橘的家”上次开的是大面板还是小菜单（下次打开沿用） ----------
+// ---------- “大橘的家”上次开的是大面板还是小菜单（下次打开沿用） ----------
 static bool IsHomeMaxOn() {
     HKEY k; DWORD v = 1, sz = sizeof(v);
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, KEY_READ, &k) == ERROR_SUCCESS) {
@@ -9308,7 +9303,7 @@ static void SetHomeMaxOn(bool on) {
         RegCloseKey(k);
     }
 }
-// ---------- build19：气泡停留时长（60 / 100 / 150 三档倍率） ----------
+// ---------- 气泡停留时长（60 / 100 / 150 三档倍率） ----------
 static int GetBubbleScaleReg() {
     HKEY k; DWORD v = 100, sz = sizeof(v);
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, KEY_READ, &k) == ERROR_SUCCESS) {
@@ -9339,7 +9334,7 @@ static bool ControlChecked(int id) {
     if (id == IDC_HOME_TODOMINI) return IsTodoMini();
     if (id == IDC_HOME_REMIND) return IsRemind();
     if (id == IDC_HOME_SAFEMODE) return CrashGetInt(L"Manual", 0) == 1;
-    // build29.9+：语音小窗
+    // 语音小窗
     if (id == IDC_VOICE_TOGGLE) return g_ttsOn;
     if (id == IDC_VOICE_PITCH_LO)  return g_ttsPitch <= 0;
     if (id == IDC_VOICE_PITCH_MID) return g_ttsPitch > 0 && g_ttsPitch <= 5;
@@ -9354,7 +9349,7 @@ static bool ControlChecked(int id) {
     if (id == IDC_HOME_MEOW_LO)  return g_volLevel == 1;
     if (id == IDC_HOME_MEOW_MID) return g_volLevel == 2;
     if (id == IDC_HOME_MEOW_HI)  return g_volLevel == 3;
-    // build29.5：静音勾选框 = 音量档 0
+    // 静音勾选框 = 音量档 0
     if (id == IDM_VOL0) return g_volLevel == 0;
     if (id == IDM_VOL1) return g_volLevel == 1;
     if (id == IDM_VOL2) return g_volLevel == 2;
@@ -9379,7 +9374,7 @@ static bool ControlChecked(int id) {
     if (id == IDM_FOCUS_AUTO) return g_focusMode == 0;
     if (id == IDM_FOCUS_ON)   return g_focusMode == 1;
     if (id == IDM_FOCUS_OFF)  return g_focusMode == 2;
-    // build25：番茄钟三档
+    // 番茄钟三档
     if (id == IDC_POMO_25) return g_pomoMinutes == 25;
     if (id == IDC_POMO_45) return g_pomoMinutes == 45;
     if (id == IDC_POMO_60) return g_pomoMinutes == 60;
@@ -9446,7 +9441,7 @@ static std::wstring ControlText(int id) {
     }
     if (id == IDC_TODO_LIST) {
         // 待办列表文本：每行 "MM-dd HH:mm 内容"，已完成行前缀 ✔，选中行前缀 ▶
-        // 2026-11-10：原来最多只画 7 行、多的写成"…还有 N 条"，那些待办既选不中也删不掉。
+        // 原来最多只画 7 行、多的写成"…还有 N 条"，那些待办既选不中也删不掉。
         // 改成按页显示，每页 7 行，配合面板底部的上页/下页。
         static std::wstring cache;
         cache.clear();
@@ -9505,12 +9500,12 @@ static std::wstring ControlText(int id) {
     }
     if (id == IDC_AI_REPLY) {
         if (!g_aiReply.empty()) return g_aiReply;
-        // build26.7：空态文案按通道分支。云端从来没有「本地服务」这回事，
+        // 空态文案按通道分支。云端从来没有「本地服务」这回事，
         // 旧文案会把选好云端的人引去启动 Ollama，直接把「云端用不成」的错觉做实。
         if (AiModeIsCloud()) {
             if (g_aiCfg.apiKey.empty())
                 return L"云端接口已经选好，但还没填 API Key。\n点下方「换接口」→ 在那张接口卡片上点「申请 Key」，\n跳到对应平台创建，复制回来粘进 Key 框、点「保存这一份」，\n再回来发送即可。";
-            // build26.9：余额为 0 时「发送」是灰的，正文不能再写「直接输入问题发送」
+            // 余额为 0 时「发送」是灰的，正文不能再写「直接输入问题发送」
             if (AiSendDisabled()) {
                 std::wstring why = g_aiBalMsg.empty()
                     ? L"账户余额不足，去 platform.deepseek.com 充值后再发。"
@@ -9607,7 +9602,7 @@ static void LoadTomatoState() {
     if (swscanf(s.c_str(), L"%d|%lld", &on, &absSec) != 2) return;
     if (on == 1 && absSec > 1700000000LL) {        // 新格式：绝对时间戳（2023 年后才可能出现）
         long long rem = absSec - (long long)time(NULL);
-        if (rem > 0 && rem <= 7200) {             // build25：上界 3600→7200，否则 45/60 分钟档重启后恢复不了
+        if (rem > 0 && rem <= 7200) {             // 上界 3600→7200，否则 45/60 分钟档重启后恢复不了
             g_pomoActive = true;
             g_pomoEnd = (ULONGLONG)(PomoNowSec() + rem);
             // 反推本轮的起点，重启后取消也能正确计入已专注分钟
@@ -9627,7 +9622,7 @@ static void LoadTomatoState() {
         ShowBubble(L"上次的番茄钟已结束", 200);
     }
 }
-// 2026-11-10 修复：日期键必须按“行首”匹配。原来是裸子串 find("1|")，会命中 "11|" / "21|" 的行，
+// 修复：日期键必须按“行首”匹配。原来是裸子串 find("1|")，会命中 "11|" / "21|" 的行，
 // 结果 1 号读到 11 号的备注，保存时还会把 11/21/31 号的备注整行删掉、并把文件写坏（实测已复现）。
 static bool CalLineStartsWith(const std::wstring& line, const std::wstring& key) {
     if (line.size() < key.size()) return false;
@@ -9662,7 +9657,7 @@ static void SetCalDayNote(int y, int m, int d, const std::wstring& note) {
     if (!note.empty()) out += key + note + L"\n";
     WriteUtf8File(CalNotePath(y, m), out);
 }
-// 2026-11-10：笔记本原来存在 exe 根目录（AP），而其余所有持久化数据都在 data\ 下。
+// 笔记本原来存在 exe 根目录（AP），而其余所有持久化数据都在 data\ 下。
 // 结果是从旧机器搬来的 data\notebook.txt 根本读不到，写成新文件也散落在 exe 旁边。
 // 统一到 data\notebook.txt，并兼容读一次老位置（读到非空就迁到新位置）。
 static std::wstring NoteBookPath() { return g_dataDir + L"notebook.txt"; }
@@ -9709,10 +9704,10 @@ static void DrawNoteText(Graphics& g) {
 
 // 便签历史面板控件（大橘菜单 → 便签 → 查看历史）
 static std::vector<RECT> g_stickyHistDelBtns;   // 每行删除按钮区域（绘制时更新，供命中）
-static std::vector<int>  g_stickyHistRowIdx;    // 2026-11-10：当前屏幕每行对应的绝对下标（翻页后行号≠下标）
+static std::vector<int>  g_stickyHistRowIdx;    // 当前屏幕每行对应的绝对下标（翻页后行号≠下标）
 static int g_shPage = 0;                        // 便签历史当前页（0 基）
 static const int SH_PAGE_ROWS = 20;             // 便签历史一屏 20 条（面板高 460，行高 18）
-// 2026-11-10 新增：历史多了以后一屏放不下，原来后面几条既不显示也不能单独删，只有"清空全部"一条路。
+// 新增：历史多了以后一屏放不下，原来后面几条既不显示也不能单独删，只有"清空全部"一条路。
 // 这里按行切开复用，供绘制/翻页/删除统一取用。
 static std::vector<std::wstring> LoadStickyHistLines() {
     std::wstring hist = ReadUtf8File(DP(L"sticky_history.txt"));
@@ -9755,7 +9750,7 @@ static const std::vector<GlassCtrl>& StickyHistoryControls() {
     return v;
 }
 // 便签历史面板内容：逐条显示 sticky_history.txt（关闭便签时自动保存历史）
-// 2026-11-10：改成按页显示（每页 20 条），历史再多也能翻到、也能逐条删。
+// 改成按页显示（每页 20 条），历史再多也能翻到、也能逐条删。
 static void DrawStickyHistory(Graphics& g, int W, int H) {
     Font f(L"Microsoft YaHei UI", 12.0f, FontStyleRegular, UnitPixel);
     SolidBrush tb(Color(255,60,45,10));
@@ -9897,7 +9892,7 @@ static Bitmap* CaptureBlur(int x, int y, int w, int h) {
     BitmapData bd; Rect rr(0, 0, w, h);
     if (full->LockBits(&rr, ImageLockModeWrite, PixelFormat32bppARGB, &bd) == Ok) {
         memcpy(bd.Scan0, bits, (size_t)w * h * 4);
-        // build19-fix：GDI 抓屏写出来的 DIB 只填了 RGB，alpha 字节恒为 0。
+        // GDI 抓屏写出来的 DIB 只填了 RGB，alpha 字节恒为 0。
         // 原样拷进 ARGB 位图会让整张背景全透明，面板看起来"透底发黑发灰"。
         // 这里强制 alpha=255，让毛玻璃底真正不透明。
         unsigned int* px = (unsigned int*)bd.Scan0;
@@ -9932,7 +9927,7 @@ static void DrawGlassCtrl(Graphics& g, const GlassCtrl& c) {
         fMN.SetAlignment(StringAlignmentNear); fMN.SetLineAlignment(StringAlignmentNear);
         init = true;
     }
-    // build21：大面板在小屏 / 高缩放下按 g_uiScale 整体缩字号；其他面板 g_uiScale 恒为 1，排版与原来一致。
+    // 大面板在小屏 / 高缩放下按 g_uiScale 整体缩字号；其他面板 g_uiScale 恒为 1，排版与原来一致。
     float us = g_uiScale; if (us < 0.70f) us = 0.70f; if (us > 1.0f) us = 1.0f;
     Font f(L"Microsoft YaHei UI", 14.0f * us, FontStyleRegular, UnitPixel);
     int lx = c.r.left, ly = c.r.top, lw = c.r.right - c.r.left, lh = c.r.bottom - c.r.top;
@@ -10025,7 +10020,7 @@ static void DrawGlassCtrl(Graphics& g, const GlassCtrl& c) {
         break;
     }
     case GC::BUTTON: {
-        // build26.9：云端欠费时「发送」画成灰底灰字，一眼看出现在按不动
+        // 云端欠费时「发送」画成灰底灰字，一眼看出现在按不动
         bool off = (c.id == IDC_AI_SEND && AiSendDisabled());
         GraphicsPath p;
         AddRoundedRect(p, (float)lx, (float)ly, (float)lw, (float)lh, 6.0f);
@@ -10251,8 +10246,8 @@ static void RenderGlassSheet(HWND hwnd) {
         SolidBrush clearBrush(Color(0, 0, 0, 0));
         g.FillPath(&clearBrush, &punch);
         // 亮白高光渐变（iOS 玻璃感）：上亮下稍淡，沿圆角填充
-        // build19-fix：底色已改为不透明，这里把白层调到 240→200，保证深色桌面下文字依然清晰（不再发灰）
-        // build29.9+ 第七轮：邮箱主窗/读信窗/「大橘的家」按用户要求改成完全不透底（alpha 255），
+        // 底色已改为不透明，这里把白层调到 240→200，保证深色桌面下文字依然清晰（不再发灰）
+        // 邮箱主窗/读信窗/「大橘的家」按用户要求改成完全不透底（alpha 255），
         // 其它面板仍保留原来的半透明玻璃观感。
         bool opaqueSheet = (kind == SheetKind::MAILLIST || kind == SheetKind::MAILVIEW || kind == SheetKind::HOME);
         LinearGradientBrush lg(Rect(0,0,w,h),
@@ -10278,7 +10273,7 @@ static void RenderGlassSheet(HWND hwnd) {
         else if (kind == SheetKind::VOICE) list = &VoiceControls();
         else if (kind == SheetKind::MAIL) list = &MailControls();
         else if (kind == SheetKind::QUICKNOTE) list = &QuickControls();
-        else if (kind == SheetKind::MAILLIST) list = &MailListControls();   // build29.9+ 第四轮
+        else if (kind == SheetKind::MAILLIST) list = &MailListControls();
         else if (kind == SheetKind::MAILVIEW) list = &MailViewControls();
         else if (kind == SheetKind::AI) list = &AIControls();
         else if (kind == SheetKind::AIMODE) list = &AiModeControls();
@@ -10286,7 +10281,7 @@ static void RenderGlassSheet(HWND hwnd) {
         else if (kind == SheetKind::TOMATO) list = &PomoControls();
         else if (kind == SheetKind::POCKET) list = &PocketControls();
         else if (kind == SheetKind::OVERVIEW) list = &OverviewControls();
-        // build21：只有 HOME 大面板才缩放字号；其余面板 g_uiScale 复位为 1，排版与原版一致
+        // 只有 HOME 大面板才缩放字号；其余面板 g_uiScale 复位为 1，排版与原版一致
         g_uiScale = (kind == SheetKind::HOME && g_homeMax) ? g_homeScale : 1.0f;
         if (list) for (const auto& c : *list) {
             if (kind == SheetKind::NOTEBOOK && c.id == IDC_NOTE_TEXT) continue;
@@ -10298,7 +10293,7 @@ static void RenderGlassSheet(HWND hwnd) {
                 GlassCtrl t = c; t.text = VolRowText(c.id - IDC_VOL_ROW0); DrawGlassCtrl(g, t);
                 continue;
             }
-            // build29.9+：语音小窗的开关与音色行文字（逐条 continue，避免被空文字重画成白板）
+            // 语音小窗的开关与音色行文字（逐条 continue，避免被空文字重画成白板）
             if (kind == SheetKind::VOICE && c.id == IDC_VOICE_TOGGLE) {
                 GlassCtrl t = c; t.text = g_ttsOn ? L"人声播报：开（点一下关掉）" : L"人声播报：关（点一下打开）";
                 DrawGlassCtrl(g, t); continue;
@@ -10307,7 +10302,7 @@ static void RenderGlassSheet(HWND hwnd) {
                 GlassCtrl t = c; t.text = VoiceRowText(c.id - IDC_VOICE_ROW0); DrawGlassCtrl(g, t);
                 continue;
             }
-            // build29.9+：邮箱小窗的动态文字（输入框/开关/状态/摘要）
+            // 邮箱小窗的动态文字（输入框/开关/状态/摘要）
             if (kind == SheetKind::MAIL && (c.id == IDC_MAIL_ADDR || c.id == IDC_MAIL_PASS || c.id == IDC_MAIL_HOST
                                             || c.id == IDC_MAIL_PORT || c.id == IDC_MAIL_TOGGLE
                                             || c.id == IDC_MAIL_SMTP || c.id == IDC_MAIL_SMTP_PORT
@@ -10320,7 +10315,7 @@ static void RenderGlassSheet(HWND hwnd) {
                 GlassCtrl t = c; t.text = g_quickText.empty() ? L"（在这里打一句话，回车就存进便签）" : g_quickText;
                 DrawGlassCtrl(g, t); continue;
             }
-            // build29.9+ 第四轮：邮件列表行与状态、读信窗标题/发件人/正文
+            // 邮件列表行与状态、读信窗标题/发件人/正文
             if (kind == SheetKind::MAILLIST && c.id >= IDC_ML_ROW0 && c.id < IDC_ML_ROW0 + IDC_ML_ROWMAX2) {
                 int ri = c.id - IDC_ML_ROW0;
                 if (ri >= MailVisibleCount() && ri > 0) continue;        // 没有邮件的那几行不画空格子
@@ -10371,7 +10366,7 @@ static void RenderGlassSheet(HWND hwnd) {
             if (kind == SheetKind::MAILLIST && c.id == IDC_ML_STATUS) {
                 GlassCtrl t = c; t.text = g_mailListMsg; DrawGlassCtrl(g, t); continue;
             }
-            // build29.9+ 第五轮：邮箱面板的账户条与广告拦截开关
+            // 邮箱面板的账户条与广告拦截开关
             if (kind == SheetKind::MAIL && c.id >= IDC_MAIL_ACC0 && c.id <= IDC_MAIL_ACC2) {
                 GlassCtrl t = c; t.text = MailAccLabel(c.id - IDC_MAIL_ACC0); DrawGlassCtrl(g, t); continue;
             }
@@ -10399,7 +10394,7 @@ static void RenderGlassSheet(HWND hwnd) {
                 GlassCtrl t = c; t.text = L"大橘邮箱（看信 · 写信 · 设置）"; DrawGlassCtrl(g, t); continue;
             }
             if (kind == SheetKind::HOME && c.id == IDM_WEBMODE) { GlassCtrl t = c; t.text = WebModeText(); DrawGlassCtrl(g, t); continue; }
-            // build29.8：菜单里“文字动态”的几格必须就地 continue。
+            // 菜单里“文字动态”的几格必须就地 continue。
             // 原来这里写成独立 if + 另一条 if/else 链，第一遍画上文字后，第二遍又用空文字重画，
             // 结果「停止走动 / 好感度 / 专注档位 / 番茄钟」全部显示成空白按钮。
             if (kind == SheetKind::MENU && c.id == IDM_TOGGLE_WALK) { GlassCtrl t = c; t.text = g_userStopped ? L"开始走动" : L"停止走动"; DrawGlassCtrl(g, t); continue; }
@@ -10412,7 +10407,7 @@ static void RenderGlassSheet(HWND hwnd) {
             if (kind == SheetKind::MENU && c.id == IDM_SKIN) { GlassCtrl t = c; t.text = g_skinName.empty() ? L"大橘皮肤（内建）" : L"皮肤：" + SkinDisplayName(g_skinName); DrawGlassCtrl(g, t); continue; }
             if (kind == SheetKind::MENU && c.id == IDC_MENU_CLOSE) { DrawMenuClose(g, c.r); continue; }
             DrawGlassCtrl(g, c);
-            // build21：键盘焦点框（大面板专用）
+            // 键盘焦点框（大面板专用）
             if (kind == SheetKind::HOME && g_kbdId && c.id == g_kbdId && KbdFocusable(c)) {
                 GraphicsPath fp;
                 AddRoundedRect(fp, (float)c.r.left - 4, (float)c.r.top - 3,
@@ -10424,7 +10419,7 @@ static void RenderGlassSheet(HWND hwnd) {
         if (kind == SheetKind::CALENDAR) DrawCalendarGrid(g);
         if (kind == SheetKind::NOTEBOOK) DrawNoteText(g);
         if (kind == SheetKind::STICKYHIST) DrawStickyHistory(g, w, h);
-        if (kind == SheetKind::CLIPBOARD) DrawClipThumbs(g, w, h);   // build29.4：图片页行尾缩略图
+        if (kind == SheetKind::CLIPBOARD) DrawClipThumbs(g, w, h);   // 图片页行尾缩略图
         if (kind == SheetKind::RESOURCE) DrawResourceSheet(g, w, h);
         if (kind == SheetKind::WEATHER) DrawWeatherSheet(g, w, h);
         if (kind == SheetKind::AI) DrawAISheet(g, w, h);
@@ -10462,7 +10457,7 @@ static int HitGlass(HWND hwnd, POINT pt) {
     else if (kind == SheetKind::VOICE) list = &VoiceControls();
     else if (kind == SheetKind::MAIL) list = &MailControls();
     else if (kind == SheetKind::QUICKNOTE) list = &QuickControls();
-    else if (kind == SheetKind::MAILLIST) list = &MailListControls();   // build29.9+ 第四轮
+    else if (kind == SheetKind::MAILLIST) list = &MailListControls();
     else if (kind == SheetKind::MAILVIEW) list = &MailViewControls();
     else if (kind == SheetKind::BROWSER) {
         RECT wr2; GetClientRect(hwnd, &wr2);
@@ -10524,7 +10519,7 @@ static int HitGlass(HWND hwnd, POINT pt) {
     return 0;
 }
 
-// build28.6-hotfix：面板窗口统一按「设计物理尺寸」下发并居中。
+// 面板窗口统一按「设计物理尺寸」下发并居中。
 // 实测结论（两次对照：PowerShell 侧 SetWindowPos 与进程内 SetWindowPos 落点不同）：
 //   本进程是 per-monitor aware，进程内 SetWindowPos 收到的是物理像素、1:1 落地；
 //   而 CreateWindowExW 建出来的 WS_POPUP 面板却是 1.25 倍（设计 460×496 实际 575×620），
@@ -10551,12 +10546,12 @@ static HWND CreateGlassSheet(LPCWSTR title, int W, int H, SheetKind kind) {
     RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
     int cx = wa.left + (wa.right - wa.left - W) / 2;
     int cy = wa.top + (wa.bottom - wa.top - H) / 2;
-    // build25.5：去掉 WS_EX_APPWINDOW。它和 WS_EX_TOOLWINDOW 并存时任务栏优先按 APPWINDOW 处理，
+    // 去掉 WS_EX_APPWINDOW。它和 WS_EX_TOOLWINDOW 并存时任务栏优先按 APPWINDOW 处理，
     // 于是每开一次面板，任务栏就多一个「小房子」按钮，右键还显示 Daju.exe。
     HWND wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         L"DajuSheetWnd", title, WS_POPUP, cx, cy, W, H, NULL, NULL, g_hInst, NULL);
     if (!wnd) return NULL;
-    // build28.6-hotfix：按设计物理尺寸把窗口摆在物理 W×H（内部折算成逻辑值再下发）。
+    // 按设计物理尺寸把窗口摆在物理 W×H（内部折算成逻辑值再下发）。
     // 原先传设计值会让窗口落地成 1.25 倍，内容只占左上角，屏幕右/下露出空白。
     SheetFitDesign(wnd, W, H, 0);
     SetSheetKind(wnd, kind);
@@ -10583,7 +10578,7 @@ static void CreateCalendarSheet() {
     g_calYear = st.wYear; g_calMonth = st.wMonth;
     if (g_calYear < 1999) g_calYear = 1999;
     if (g_calYear > 2030) g_calYear = 2030;
-    // build23o：高度 470→488。底栏「纪念日/关闭」矩形下沿 462 离面板边只有 8px，圆角描边易被裁。
+    // 高度 470→488。底栏「纪念日/关闭」矩形下沿 462 离面板边只有 8px，圆角描边易被裁。
     g_calWnd = CreateGlassSheet(L"日历", 400, 488, SheetKind::CALENDAR);
 }
 
@@ -10604,7 +10599,7 @@ static void CreateStickyHistorySheet() {
 // ---------- 系统托盘（常驻图标 + 右键弹菜单 + 彻底退出）----------
 static NOTIFYICONDATAW g_nid = {};
 
-// build25：时机事件与通知结果统一记一行到 data\event.log。
+// 时机事件与通知结果统一记一行到 data\event.log。
 // 休眠/唤醒、锁屏/解锁、托盘通知这类"看不见"的能力，只能靠日志验收。
 static void LogEvent(const std::wstring& what) {
     SYSTEMTIME st; GetLocalTime(&st);
@@ -10616,13 +10611,13 @@ static void LogEvent(const std::wstring& what) {
     if (cur.size() > 64 * 1024) cur = cur.substr(cur.size() - 32 * 1024);
     WriteUtf8File(DP(L"event.log"), cur + line);
 }
-// build19：托盘图标固定 GUID。崩溃/强杀时来不及 NIM_DELETE，换窗口句柄再挂会多出一个；
+// 托盘图标固定 GUID。崩溃/强杀时来不及 NIM_DELETE，换窗口句柄再挂会多出一个；
 // 用固定 GUID 后 Windows 只维护同一条目，重启多少次都只有一个。
 static const GUID kTrayGuid = { 0x7C3A91D2, 0x4B18, 0x4F6A, { 0x8E, 0x2D, 0x51, 0xC4, 0x9A, 0x06, 0x7B, 0x33 } };
 static bool g_trayAdded = false;
-static bool g_trayUseGuid = true;    // build24：带 GUID 加不上时退回普通注册，这里记住当前用的是哪种
+static bool g_trayUseGuid = true;    // 带 GUID 加不上时退回普通注册，这里记住当前用的是哪种
 static UINT g_wmTaskbarCreated = 0;
-// build25 修：这里原来是写死的 1，和动画定时器 TIMER_ID(1) 撞了同一个 ID。
+// 修：这里原来是写死的 1，和动画定时器 TIMER_ID(1) 撞了同一个 ID。
 // 后果：托盘图标添加失败时 SetTimer(hwnd,1,8000) 把 30ms 动画定时器顶成 8 秒一次，
 // 加成功后再 KillTimer(hwnd,1) 直接把动画定时器整个杀掉 —— 桌宠能拖动但完全不动。
 // 现在改用独立的 TIMER_TRAY，只影响自己的重试节奏。
@@ -10631,7 +10626,7 @@ static void TrayRemove() {
     if (g_trayAdded) { Shell_NotifyIconW(NIM_DELETE, &g_nid); g_trayAdded = false; }
 }
 
-// ---------- build26：热键统一入口 ----------
+// ---------- 热键统一入口 ----------
 // 原来只有 Ctrl+Alt+D（菜单）与 Ctrl+Alt+Space（停/走）。图④指出记一句话要走
 // "热键→找菜单→点便签→输入"四步，所以补两条直达：N 开便签编辑、T 开待办输入。
 // 注册/注销集中在这里，切换「全局热键」开关和启动时走同一份清单，不会漏。
@@ -10640,9 +10635,9 @@ static void RegisterDajuHotkeys(HWND h) {
     if (!RegisterHotKey(h, 1, MOD_CONTROL | MOD_ALT, L'D'))
         MessageBoxW(h, L"Ctrl+Alt+D 已被其他程序占用，请释放冲突后重试。", L"大橘", MB_OK | MB_ICONINFORMATION);
     RegisterHotKey(h, 2, MOD_CONTROL | MOD_ALT, VK_SPACE);
-    RegisterHotKey(h, 3, MOD_CONTROL | MOD_ALT, L'N');   // build26：直达便签
-    RegisterHotKey(h, 4, MOD_CONTROL | MOD_ALT, L'T');   // build26：直达待办
-    RegisterHotKey(h, 5, MOD_CONTROL | MOD_ALT, L'Q');   // build29.9+：Ctrl+Alt+Q 一句话速记
+    RegisterHotKey(h, 3, MOD_CONTROL | MOD_ALT, L'N');   // 直达便签
+    RegisterHotKey(h, 4, MOD_CONTROL | MOD_ALT, L'T');   // 直达待办
+    RegisterHotKey(h, 5, MOD_CONTROL | MOD_ALT, L'Q');   // Ctrl+Alt+Q 一句话速记
 }
 static void UnregisterDajuHotkeys(HWND h) {
     if (!h) return;
@@ -10663,7 +10658,7 @@ static void TrayFill(HWND hwnd, bool useGuid) {
     lstrcpynW(g_nid.szTip, L"大橘桌面宠物 · 右键打开菜单", 128);
 }
 
-// build24：托盘图标消失（托盘里看不到大橘）的根因是“一次加不上就再也不试”。
+// 托盘图标消失（托盘里看不到大橘）的根因是“一次加不上就再也不试”。
 // 固定 GUID 是 build19 解决“崩溃后图标越积越多”的手段，但代价是：进程被强杀/崩溃后，
 // Shell 里会留下同 GUID 的旧条目，下一次 NIM_ADD 直接返回 FALSE，图标就彻底不出现
 // （桌宠本体、右键菜单、热键都正常，只是托盘少了那一个，很像“图标丢了”）。
@@ -10687,7 +10682,7 @@ static void TrayAdd(HWND hwnd) {
     SetTimer(hwnd, kTrayRetryId, 8000, NULL);    // 都失败：交给定时器，8 秒后再试
 }
 
-// build25：系统级通知兜底。自绘气泡在桌宠不可见时（专注收缩、被遮挡、被隐藏）用户看不见，
+// 系统级通知兜底。自绘气泡在桌宠不可见时（专注收缩、被遮挡、被隐藏）用户看不见，
 // 所以关键提醒（闹钟/待办/久坐/喝水/番茄结束/今日小结）再弹一条托盘气泡。
 // 用 GUID 注册过托盘图标时必须带 NIF_GUID 一起定位，否则 NIM_MODIFY 找不到那条图标。
 static void BalloonNotify(const std::wstring& title, const std::wstring& text) {
@@ -10696,7 +10691,7 @@ static void BalloonNotify(const std::wstring& title, const std::wstring& text) {
     wcsncpy_s(n.szInfoTitle, 64, title.c_str(), _TRUNCATE);
     wcsncpy_s(n.szInfo, 256, text.c_str(), _TRUNCATE);
     n.uTimeout = 10000;
-    // 2026-11-13：用户反馈通知左侧还是系统的「i」图标，不是大橘。
+    // 用户反馈通知左侧还是系统的「i」图标，不是大橘。
     // NIIF_NONE 就是让系统画那个 i；要换成大橘只能 NIIF_USER + hBalloonIcon。
     // 历史踩过：直接用 NIIF_USER 会让 NIM_MODIFY 返回失败（整条提醒丢失，比图标难看严重得多）。
     // 所以这里两段式：先试「大橘图标」，失败立刻退回 NIIF_NONE 再发一次，保证提醒必达。
@@ -10734,7 +10729,7 @@ static BOOL CALLBACK QuitKillOtherProc(HWND w, LPARAM) {
 
 static void QuitDajuFully() {
     TrayRemove();                                            // 摘图标，避免任务栏留"幽灵图标"到鼠标划过
-    SetHomeMaxOn(g_homeMax);                                 // build24：退出时把“大橘的家”大小态再落一次盘
+    SetHomeMaxOn(g_homeMax);                                 // 退出时把“大橘的家”大小态再落一次盘
     if (g_hwnd) SavePetPos((int)g_x, (int)g_y);
     EnumWindows(QuitKillOtherProc, 0);
     if (g_hwnd) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);         // 主窗口 WM_CLOSE → DestroyWindow → PostQuitMessage
@@ -10746,18 +10741,18 @@ static void CreateSkinSheet() {
     g_skinWnd = CreateGlassSheet(L"大橘皮肤", 460, 400, SheetKind::SKIN);
 }
 
-// build29.5：点菜单「音量」→ 弹出这个小窗口，里面 4 个档位任选（选中项标（当前））
+// 点菜单「音量」→ 弹出这个小窗口，里面 4 个档位任选（选中项标（当前））
 static void CreateVolSheet() {
     if (g_volWnd) { SetForegroundWindow(g_volWnd); return; }
     g_volWnd = CreateGlassSheet(L"大橘音量", 300, 260, SheetKind::VOL);
 }
-// build29.9+：菜单「人声播报」→ 这个小窗：开关 + 音色列表 + 音调/语速 + 试听
+// 菜单「人声播报」→ 这个小窗：开关 + 音色列表 + 音调/语速 + 试听
 static void CreateVoiceSheet() {
     if (g_ttsWnd) { SetForegroundWindow(g_ttsWnd); return; }
     g_ttsWnd = CreateGlassSheet(L"大橘语音", 460, 460, SheetKind::VOICE);
 }
 static void CreateMailListSheet();      // 定义在后面（主窗创建）
-// build29.9+ 第六轮：菜单「大橘邮箱」不再弹小配置窗，直接开主窗（看邮箱 / 发邮件 / 设置三页）
+// 菜单「大橘邮箱」不再弹小配置窗，直接开主窗（看邮箱 / 发邮件 / 设置三页）
 static void CreateMailSheet() {
     if (g_mailListWnd && IsWindow(g_mailListWnd)) {
         g_mailTab = 0;
@@ -10772,20 +10767,20 @@ static void CreateMailSheet() {
     if (g_mailItems.empty()) MailListLoadCache();
     CreateMailListSheet();
 }
-// build29.9+：Ctrl+Alt+Q → 一句话速记窗（只有一个输入格）
+// Ctrl+Alt+Q → 一句话速记窗（只有一个输入格）
 static void CreateQuickNoteSheet() {
     if (g_quickWnd) { SetForegroundWindow(g_quickWnd); SetFocus(g_quickWnd); return; }
     g_quickWnd = CreateGlassSheet(L"一句话速记", 440, 180, SheetKind::QUICKNOTE);
     if (g_quickWnd) { g_editTarget = IDC_QUICK_TEXT; g_focusEdit = g_quickWnd; g_editLen = 0; SetFocus(g_quickWnd); }
 }
 
-// ---------- build29.9+ 第四轮：邮件列表窗 / 读信窗 ----------
+// ---------- 邮件列表窗 / 读信窗 ----------
 // 第五轮：两个窗口都改成「真窗口」——自绘三钮（最小化/最大化·还原/关闭）、标题条可拖动、
 // 四边四角可缩放、尺寸位置记忆到注册表；控件表按客户区尺寸重排，正文按新宽度重新折行。
 static bool g_mvMax = false, g_mlMax = false;
 static RECT g_mvPrev = {0,0,0,0}, g_mlPrev = {0,0,0,0};
 
-// build29.9+ 第六轮修：原来用 swprintf(L"Mail%s%s") 拼键名，MinGW 的宽字符 swprintf 把 %s 当窄字符串，
+// 修：原来用 swprintf(L"Mail%s%s") 拼键名，MinGW 的宽字符 swprintf 把 %s 当窄字符串，
 // 只吃进每个参数的第一个字符，键名缩成 MailLW / MailLM …（记忆互相覆盖，Max 还被残留成 1 → 一开窗就最大化）。
 // 改成 std::wstring 拼接，键名才是完整的 MailListW / MailListMax。
 static std::wstring MailWinGeomKeyStr(const wchar_t* kindName, const wchar_t* field) {
@@ -10813,7 +10808,7 @@ static RECT MailWinRestoreRect(const wchar_t* kindName, int defW, int defH, int&
     int w = MailWinGeomGet(kindName, L"W", defW);
     int h = MailWinGeomGet(kindName, L"H", defH);
     if (w < 420) w = defW; if (h < 320) h = defH;
-    // build29.9+ 第六轮：主窗现在要放设置/写信两页，旧记忆里的 560×430 太小，抬到最小可用尺寸
+    // 主窗现在要放设置/写信两页，旧记忆里的 560×430 太小，抬到最小可用尺寸
     if (defW >= 860) { if (w < 780) w = defW; if (h < 580) h = defH; }
     if (w > wa.right - wa.left) w = wa.right - wa.left;
     if (h > wa.bottom - wa.top) h = wa.bottom - wa.top;
@@ -10839,50 +10834,42 @@ static void MailWinRemember(const wchar_t* kindName, HWND hwnd, bool maximized) 
     MailWinGeomSet(kindName, L"W", (int)(r.right - r.left));
     MailWinGeomSet(kindName, L"H", (int)(r.bottom - r.top));
 }
-// 无边框毛玻璃窗 + 三钮：用 WS_EX_APPWINDOW 拿到任务栏按钮，最小化后能从任务栏点回来
+// 邮箱主窗 / 读信窗共用的无边框毛玻璃窗（三钮自绘；WS_EX_APPWINDOW 只为拿到任务栏按钮）
+// 目标矩形优先级：调用方指定 > 上次记忆 > 默认尺寸居中；上次是最大化则直接按工作区建窗，
+// 免掉「先建小窗、再撑大、再重绘一次」的多余步骤。
 static HWND CreateMailSheetWindow(LPCWSTR title, int defW, int defH, SheetKind kind,
                                   const wchar_t* kindName, RECT& prev, bool& maxFlag,
                                   const RECT* forceRect = nullptr, int maxOverride = -1) {
     int w = defW, h = defH;
     RECT r = MailWinRestoreRect(kindName, defW, defH, w, h);
-    // build29.9+ 第十一轮：读信窗要跟列表窗同一个矩形（点邮件不该「缩成小窗」）
     if (forceRect && forceRect->right - forceRect->left >= 420 && forceRect->bottom - forceRect->top >= 300) {
         r = *forceRect; w = r.right - r.left; h = r.bottom - r.top;
     }
+    int maxMem = (maxOverride >= 0) ? maxOverride : (MailWinGeomGet(kindName, L"Max", 0) ? 1 : 0);
+    if (maxMem) {
+        RECT wa; WorkAreaPhysical(wa);
+        if (prev.right - prev.left < 420 || prev.bottom - prev.top < 300) prev = r;   // 还原矩形留一份有效的
+        r = wa; w = r.right - r.left; h = r.bottom - r.top;
+    }
+    maxFlag = (maxMem != 0);
+
     HWND wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW,
         L"DajuSheetWnd", title, WS_POPUP | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
         r.left, r.top, w, h, NULL, NULL, g_hInst, NULL);
     if (!wnd) return NULL;
     SetSheetKind(wnd, kind);
     g_hoverId = 0;
-    int& cw = (kind == SheetKind::MAILVIEW) ? g_mvW : g_mlW;
-    int& ch = (kind == SheetKind::MAILVIEW) ? g_mvH : g_mlH;
     RECT cr; GetClientRect(wnd, &cr);
-    cw = cr.right - cr.left; ch = cr.bottom - cr.top;
-    if (g_hwnd) ShowWindow(g_hwnd, SW_HIDE);
+    if (kind == SheetKind::MAILVIEW) { g_mvW = cr.right; g_mvH = cr.bottom; }
+    else                             { g_mlW = cr.right; g_mlH = cr.bottom; }
+    if (g_hwnd) ShowWindow(g_hwnd, SW_HIDE);           // 抓背景前先藏桌宠，免得把猫捕进底图
     Sleep(60);
-    RECT wr; GetWindowRect(wnd, &wr);
-    SetPanelBg(wnd, CaptureBlur(wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top));
+    SetPanelBg(wnd, CaptureBlur(r.left, r.top, w, h));
     RenderGlassSheet(wnd);
     ShowWindow(wnd, SW_SHOW);
     SetWindowPos(wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     SetForegroundWindow(wnd); SetActiveWindow(wnd); SetFocus(wnd);
     if (g_hwnd) ShowWindow(g_hwnd, SW_SHOW);
-    // 上次是最大化状态就直接铺满工作区（forceRect 时由调用方用 maxOverride 指定初始大小态）
-    int maxMem = (maxOverride >= 0) ? maxOverride : (MailWinGeomGet(kindName, L"Max", 0) ? 1 : 0);
-    if (maxMem) {
-        RECT wa; WorkAreaPhysical(wa);
-        if (prev.right - prev.left < 420 || prev.bottom - prev.top < 300) prev = r;
-        maxFlag = true;
-        SetWindowPos(wnd, NULL, wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top, SWP_NOZORDER);
-        RECT cr2; GetClientRect(wnd, &cr2);
-        cw = cr2.right - cr2.left; ch = cr2.bottom - cr2.top;
-        FreePanelBg(wnd);
-        SetPanelBg(wnd, CaptureBlur(wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top));
-        RenderGlassSheet(wnd);
-    } else {
-        maxFlag = false;
-    }
     return wnd;
 }
 static void CreateMailListSheet() {
@@ -10899,13 +10886,11 @@ static void CreateMailListSheet() {
                                           L"List", g_mlPrev, g_mlMax);
     g_mailWnd = g_mailListWnd;                 // 后台轮询/状态刷新统一走这个主窗
 }
+// 读信窗沿用列表窗的矩形与大小态（点开一封邮件不该缩成小窗）
 static void CreateMailViewSheet() {
     if (g_mailSel < 0 || g_mailSel >= (int)g_mailItems.size()) { ShowBubble(L"先点一封邮件", 100); return; }
     if (g_mailViewWnd && IsWindow(g_mailViewWnd)) DestroyWindow(g_mailViewWnd);
     MailBodyLoad(g_mailSel);
-    // build29.9+ 第十一轮：读信窗沿用列表窗的矩形与大小态。
-    // 以前读信窗总是按自己记忆的 760×620 新建，列表是最大化 1920×1030 时点一封邮件，
-    // 观感就是「窗口一下子变小」，小窗里正文只露出一小条。
     bool hasList = (g_mailListWnd && IsWindow(g_mailListWnd));
     RECT lr = { 0, 0, 0, 0 };
     bool listMax = false;
@@ -10914,31 +10899,17 @@ static void CreateMailViewSheet() {
         listMax = g_mlMax;
         if (listMax && g_mlPrev.right - g_mlPrev.left >= 420 && g_mlPrev.bottom - g_mlPrev.top >= 300)
             g_mvPrev = g_mlPrev;                       // 读信窗还原时回到列表窗的还原矩形
-        ShowWindow(g_mailListWnd, SW_HIDE);            // 二级窗口盖住列表，返回时再放出来
+        ShowWindow(g_mailListWnd, SW_HIDE);            // 读信窗盖住列表，返回时再放出来
     }
     g_mailViewWnd = CreateMailSheetWindow(L"大橘邮箱 · 读信", 760, 620, SheetKind::MAILVIEW,
                                           L"View", g_mvPrev, g_mvMax,
                                           hasList ? &lr : nullptr, hasList ? (listMax ? 1 : 0) : -1);
     if (hasList) MailWinRemember(L"View", g_mailViewWnd, g_mvMax);
 }
-// 最大化 / 还原：无边框窗口不能走 SW_MAXIMIZE（125% 下会按逻辑像素算，整窗偏到左上），
-// 一律用物理工作区自己做；还原回上次非最大化的矩形。
-// build29.9+ 第七轮：SetWindowPos 一步到位时 Windows 以左上角为锚点，观感是「先跳左上再往右下拉」。
-// 改成以窗口中心为锚点逐帧插值（约 130ms），视觉上就是从中间撑开 / 收回中间。
-static bool g_mailAnimating = false;
-// build29.9+ 第十一轮：这次「最大化跑到左上角 / 只看到左上角一小块白板」的真因不是锚点，
-// 而是插值帧只改了窗口矩形、从没重排重绘过内容：分层窗口(UpdateLayeredWindow)的位图
-// 还是旧尺寸那一张，窗口放大后多出来的区域全透明，正文自然「看不见」。
-// 修法：动画前先按整个工作区抓一张背景（这几块面板都是 alpha 255，不透底，抓到自己也没关系），
-// 每一帧都按当前客户区尺寸重排控件并重绘，最后一帧再补一次。
-static void PrepAnimBg(HWND hwnd) {
-    if (!hwnd || !IsWindow(hwnd)) return;
-    RECT wa; WorkAreaPhysical(wa);
-    FreePanelBg(hwnd);
-    Bitmap* b = CaptureBlur(wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top);
-    if (b) SetPanelBg(hwnd, b);
-}
-// 按窗口当前客户区重排该面板并重绘（HOME / 邮箱列表 / 读信窗三种）
+// 尺寸变化（窗口创建 / 最大化 / 还原 / 大橘的家切换）后统一收尾：
+// 先按当前客户区更新布局尺寸，再整窗重绘一次。
+// 这一步不能省：分层窗的位图尺寸只由 UpdateLayeredWindow 决定，改窗口矩形不改位图，
+// 多出来的区域会是全透明的（旧版「最大化只看到左上角一块」就是漏了这一步）。
 static void SheetRepaintNow(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
     SheetKind kind = GetSheetKind(hwnd);
@@ -10951,21 +10922,29 @@ static void SheetRepaintNow(HWND hwnd) {
     else return;
     RenderGlassSheet(hwnd);
 }
-// build29.9+ 第十一轮（第二次）：用户不要「慢慢撑开」的过程，要一步直接铺满全屏。
-// 那就去掉逐帧插值，改成一步 SetWindowPos 到位 + 立即按新尺寸重排重绘。
-// 关键是重绘一定要做：分层窗口只改矩形不重绘，多出来的区域会全透明（旧版「跑到左上角/看不到正文」就是这个）。
+// 放大前先按整个工作区抓一张底图，省得重绘时因旧底图不够大而现场重抓
+// （这几块面板 alpha 都是 255，底图里带上自己也不影响观感）
+static void PrepFullBg(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    RECT wa; WorkAreaPhysical(wa);
+    FreePanelBg(hwnd);
+    Bitmap* b = CaptureBlur(wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top);
+    if (b) SetPanelBg(hwnd, b);
+}
+// 最大化 / 还原：无边框窗不能走 SW_MAXIMIZE（125% 下按逻辑像素算会偏到左上），
+// 一律自己按物理工作区算，一步到位 + 立即重绘，不做逐帧动画。
 static void MailToggleMax(HWND hwnd, bool isView) {
     bool& flag = isView ? g_mvMax : g_mlMax;
     RECT& prev = isView ? g_mvPrev : g_mlPrev;
     RECT cur; GetWindowRect(hwnd, &cur);
-    PrepAnimBg(hwnd);                                  // 一次抓满工作区的底图，放大后不用再抓
+    PrepFullBg(hwnd);
     if (!flag) {
         prev = cur;
         RECT wa; WorkAreaPhysical(wa);
         flag = true;
         SetWindowPos(hwnd, NULL, wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
-        SheetRepaintNow(hwnd);                         // 一步全屏，立刻重排重绘
+        SheetRepaintNow(hwnd);                         // 一步全屏，立刻按新尺寸重绘
     } else {
         RECT t = prev;
         if (t.right - t.left < 420 || t.bottom - t.top < 300) {
@@ -10983,7 +10962,7 @@ static void MailToggleMax(HWND hwnd, bool isView) {
     MailWinRemember(isView ? L"View" : L"List", hwnd, flag);
 }
 
-// ---------- build29.9+ 第六轮：设置页点击（主窗「设置」页和旧小窗共用一套逻辑） ----------
+// ---------- 设置页点击（主窗「设置」页和旧小窗共用一套逻辑） ----------
 // 返回 true = 这个 id 已被处理
 static bool MailSettingsClick(HWND hwnd, int id) {
     if (id == IDC_MAIL_ADDR || id == IDC_MAIL_PASS || id == IDC_MAIL_HOST || id == IDC_MAIL_PORT
@@ -11089,17 +11068,17 @@ static bool MailSettingsClick(HWND hwnd, int id) {
 
 static void CreateMenuSheet(POINT pt) {
     if (g_menuWnd) { SetForegroundWindow(g_menuWnd); return; }
-    // build26：高度 420→460。新增「导入数据」一行（368..398），退出下移到 404..438，下方留 22px 边距。
-    // build25.5：右列再补「大橘浏览器」一格（368..398），导入/退出整体下移 36px，高度 460→496
-    int W = 460, H = 604;   // build29.9+ 第六轮：网页跳转挪进「大橘的家」，640 → 604
+    // 高度 420→460。新增「导入数据」一行（368..398），退出下移到 404..438，下方留 22px 边距。
+    // 右列再补「大橘浏览器」一格（368..398），导入/退出整体下移 36px，高度 460→496
+    int W = 460, H = 604;   // 网页跳转挪进「大橘的家」，640 → 604
     RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
     int cx = wa.left + (wa.right - wa.left - W) / 2;   // 固定显示在屏幕中央，不可移动
     int cy = wa.top + (wa.bottom - wa.top - H) / 2;
     HWND wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         L"DajuSheetWnd", L"大橘菜单", WS_POPUP, cx, cy, W, H, NULL, NULL, g_hInst, NULL);
     if (!wnd) return;
-    // build28.5：菜单同样受那处 DPI 折损影响（设计 460×496 实际只有 368×397，右侧一列按钮被裁）
-    // build28.6-hotfix：菜单同样按设计物理 460×496 摆好，避免右侧一列按钮外露出空白
+    // 菜单同样受那处 DPI 折损影响（设计 460×496 实际只有 368×397，右侧一列按钮被裁）
+    // 菜单同样按设计物理 460×496 摆好，避免右侧一列按钮外露出空白
     SheetFitDesign(wnd, W, H, 0);
     SetSheetKind(wnd, SheetKind::MENU);
     if (g_hwnd) ShowWindow(g_hwnd, SW_HIDE);   // 先收起桌宠，再抓背景：否则宠物会被捕进菜单背景形成"鬼影"
@@ -11113,7 +11092,7 @@ static void CreateMenuSheet(POINT pt) {
     SetForegroundWindow(wnd); SetActiveWindow(wnd); SetFocus(wnd);
 }
 
-// build20：大面板开着时先把常驻小组件（天气小条、待办浮窗）收起来，免得压在大面板上抢视线；
+// 大面板开着时先把常驻小组件（天气小条、待办浮窗）收起来，免得压在大面板上抢视线；
 // 关掉“大橘的家”（或切回小菜单）后自动恢复，只改显示状态，不动注册表里的开关。
 static void HideWidgetsForBigPanel() {
     if (g_weatherBarOn && g_weatherBar && IsWindow(g_weatherBar)) ShowWindow(g_weatherBar, SW_HIDE);
@@ -11124,7 +11103,7 @@ static void RestoreWidgetsAfterBigPanel() {
     if (g_todoMiniOn && g_todoMiniWnd && IsWindow(g_todoMiniWnd)) { ShowWindow(g_todoMiniWnd, SW_SHOWNOACTIVATE); InvalidateRect(g_todoMiniWnd, NULL, TRUE); }
 }
 
-// build21：大面板跟着「大橘现在待的那块屏」走，而不是永远写死主屏。
+// 大面板跟着「大橘现在待的那块屏」走，而不是永远写死主屏。
 // 副屏在主屏左边时 rcWork 的 left 会是负数，这里原样使用，不做 0 钳制。
 static void TargetWorkArea(RECT& wa) {
     wa.left = 0; wa.top = 0; wa.right = 1280; wa.bottom = 720;
@@ -11139,11 +11118,11 @@ static void TargetWorkArea(RECT& wa) {
 
 static void CreateHomeSheet() {
     if (g_homeWnd) { SetForegroundWindow(g_homeWnd); return; }
-    // build24：打开前以注册表为准再对一次大小态。此前只在启动时读一次，
+    // 打开前以注册表为准再对一次大小态。此前只在启动时读一次，
     // 若本次运行内“最小化”那一下没被识别（点在按钮边缘、或写盘失败），内存里的值就和磁盘不一致，
     // 表现为“明明恢复过小窗口，再点大橘的家又跳成大面板”。
     g_homeMax = IsHomeMaxOn();
-    // build28.6-hotfix：贴满屏幕时要用物理工作区（SystemParametersInfo 给的是逻辑值，125% 下差 25%）
+    // 贴满屏幕时要用物理工作区（SystemParametersInfo 给的是逻辑值，125% 下差 25%）
     RECT wa; WorkAreaPhysical(wa);
     if (wa.right <= wa.left || wa.bottom <= wa.top) { wa.left = 0; wa.top = 0; wa.right = 1920; wa.bottom = 1080; }
     if (g_homeMax) { g_homeW = wa.right - wa.left; g_homeH = wa.bottom - wa.top; }   // 贴满工作区（不含任务栏）
@@ -11152,7 +11131,7 @@ static void CreateHomeSheet() {
     g_homeWnd = CreateGlassSheet(L"大橘的家", g_homeW, g_homeH, SheetKind::HOME);
 }
 
-// build20：大/小布局切换。大=贴满工作区，小=460×600 并在工作区居中（和原来的小菜单同位置）
+// 大/小布局切换：大=贴满工作区，小=460×600 居中（和原来的小菜单同位置）
 static void ApplyHomeLayout() {
     if (!g_homeWnd) return;
     RECT wa; WorkAreaPhysical(wa);
@@ -11164,21 +11143,14 @@ static void ApplyHomeLayout() {
     int ly = wa.top + ((wa.bottom - wa.top) - th) / 2;
     RECT to = { lx, ly, lx + tw, ly + th };
     RECT cur; GetWindowRect(g_homeWnd, &cur);
-    // build29.9+ 第十一轮：「大橘的家」大/小切换也改成一步到位（用户不要慢慢撑开的过程），
-    // 一步 SetWindowPos + 立刻按新尺寸重绘，避免左上角残留旧内容。
-    if (cur.left == to.left && cur.top == to.top &&
-        cur.right - cur.left == tw && cur.bottom - cur.top == th) {
-        g_homeW = tw; g_homeH = th;
-        FreePanelBg(g_homeWnd);
-        RECT nr; GetWindowRect(g_homeWnd, &nr);
-        SetPanelBg(g_homeWnd, CaptureBlur(nr.left, nr.top, nr.right - nr.left, nr.bottom - nr.top));
-        RenderGlassSheet(g_homeWnd);
-        return;
+    bool sameRect = (cur.left == to.left && cur.top == to.top &&
+                     cur.right - cur.left == tw && cur.bottom - cur.top == th);
+    if (!sameRect) {
+        PrepFullBg(g_homeWnd);                         // 一步到位，不做拉伸动画
+        SetWindowPos(g_homeWnd, NULL, to.left, to.top, tw, th, SWP_NOZORDER | SWP_NOACTIVATE);
     }
-    PrepAnimBg(g_homeWnd);
-    SetWindowPos(g_homeWnd, NULL, to.left, to.top, tw, th, SWP_NOZORDER | SWP_NOACTIVATE);
-    SheetRepaintNow(g_homeWnd);
     g_homeW = tw; g_homeH = th;
+    SheetRepaintNow(g_homeWnd);
 }
 
 static void CreateFocusSheet() {
@@ -11207,14 +11179,14 @@ static void CreateResourceSheet() {
 static void CreateTodoSheet() {
     if (g_todoWnd) { SetForegroundWindow(g_todoWnd); return; }
     LoadTodo();
-    // build23o：高度 440→462。原先底栏按钮矩形 404..434 的下沿离面板边只剩 6px，
+    // 高度 440→462。原先底栏按钮矩形 404..434 的下沿离面板边只剩 6px，
     // 和菜单「退出」被切是同一类问题（圆角描边贴边显得被裁）；补到 28px 安全边距。
     g_todoWnd = CreateGlassSheet(L"待办提醒", 380, 462, SheetKind::TODO);
     // Ctrl+Alt+T 是「直达待办」：光弹面板还得再点一下输入框才能打字，这里直接把焦点给正文框
     if (g_todoWnd) { g_editTarget = IDC_TODO_TEXT; g_focusEdit = g_todoWnd; g_editLen = 0; SetFocus(g_todoWnd); }
 }
 
-// 2026-11-13：从 IDC_TODO_ADD 分支抽出来，回车提交与点按钮走同一套逻辑
+// 从 IDC_TODO_ADD 分支抽出来，回车提交与点按钮走同一套逻辑
 static void TodoAddFromInput() {
     if (g_todoHour < 0) g_todoHour = 0; if (g_todoHour > 23) g_todoHour = 23;
     if (g_todoMin < 0) g_todoMin = 0; if (g_todoMin > 59) g_todoMin = 59;
@@ -11248,7 +11220,7 @@ static void TodoAddFromInput() {
     ShowBubble(L"已添加待办", 100);
 }
 
-// build25：番茄钟面板（原先只有菜单一个按钮、固定 25 分钟、无统计）
+// 番茄钟面板（原先只有菜单一个按钮、固定 25 分钟、无统计）
 static void CreatePomoSheet() {
     if (g_pomoWnd && IsWindow(g_pomoWnd)) {
         RenderGlassSheet(g_pomoWnd);
@@ -11271,7 +11243,7 @@ static void CreateWeatherSheet() {
     g_weatherWnd = CreateGlassSheet(L"天气预报", 400, 560, SheetKind::WEATHER);
 }
 
-// ---------- build25：大橘口袋 ----------
+// ---------- 大橘口袋 ----------
 // 拖文件进收纳箱 / 列表分页 / 双击打开 / 清理到回收站
 #define POCKET_ROWBASE 5001
 #define POCKET_ROWMAX  8
@@ -11373,7 +11345,7 @@ static void CreatePocketSheet() {
 static void CreateClipSheet() {
     if (g_clipWnd) { SetForegroundWindow(g_clipWnd); return; }
     g_clipSel = -1; g_clipLastSel = -1; g_clipSearch.clear(); g_clipPage = 0;
-    // build25：记住打开面板前的前台窗口，作为「粘贴回上一个窗口」的目标。
+    // 记住打开面板前的前台窗口，作为「粘贴回上一个窗口」的目标。
     // 若前台是本程序自己的窗口（大橘本体/其它面板），沿用上一次记下的目标。
     HWND fg = GetForegroundWindow();
     wchar_t cls[64] = {0};
@@ -11381,14 +11353,14 @@ static void CreateClipSheet() {
     g_clipWnd = CreateGlassSheet(L"剪贴板历史", 400, 480, SheetKind::CLIPBOARD);
 }
 
-// build26：今日总览面板（460×520，一屏看完今天要做什么）
+// 今日总览面板（460×520，一屏看完今天要做什么）
 static HWND CreateOverviewSheet() {
     if (g_overviewWnd && IsWindow(g_overviewWnd)) { SetForegroundWindow(g_overviewWnd); return g_overviewWnd; }
     g_overviewWnd = CreateGlassSheet(L"今日总览", 460, 520, SheetKind::OVERVIEW);
     return g_overviewWnd;
 }
 
-// ================= build25.5：大橘浏览器面板 =================
+// ================= 大橘浏览器面板 =================
 // 与其它面板的关键差异：这里绝不能走 WS_EX_LAYERED + UpdateLayeredWindow。
 // 分层顶层窗口的子窗口不参与合成，WebView2 的 WS_CHILD 宿主会看不见或只剩一块死白底 ——
 // 这正是「浏览器顶着一个大白边」的根因。所以浏览器面板用普通窗口：
@@ -11423,7 +11395,7 @@ static double BrF() { return (double)g_brDpi / 96.0; }
 // 右上角三个窗口钮（0=关闭 1=最大化 2=最小化）：渲染与命中共用同一套 DPI 尺寸与同一行中心线。
 // 原来最小化/最大化用裸像素、关闭用 BrS 缩放，高 DPI 下三者高低不齐、叉号也偏出圆环中心。
 static RECT BrWinBtnRect(int w, int idx) {
-    // 2026-11-15 重排：三钮做成等宽独立热区（38×26，间距 3），右留 10，
+    // 重排：三钮做成等宽独立热区（38×26，间距 3），右留 10，
     // 关闭钮与最大化钮之间不再共用一个大圆底，视觉上更接近 Win11 / Edge 的标题栏按钮。
     int bw = BrS(38), bh = BrS(26), gap = BrS(3), top = BrS(4);
     int right = w - BrS(10);
@@ -11848,7 +11820,7 @@ static void BrMeowCb(void*) {
     PlayMeow();
 }
 
-// build26.5：Agent 授权确认。三种模式里只要判定结果需要用户点头，就弹这块大橘自绘面板：
+// Agent 授权确认。三种模式里只要判定结果需要用户点头，就弹这块大橘自绘面板：
 //   允许一次 / 绝对不允许（记住，同类不再问）/ 取消（这次不放行，也不记）
 // 不用系统 MessageBox，保持大橘暖色外观；一眼能看清“谁要对什么动作放行”。
 static HWND g_agentAskWnd = nullptr;
@@ -11997,7 +11969,7 @@ static void AgentAskCb(int act, const wchar_t* name, const wchar_t* detail, void
     }
 }
 
-// build26.6：Agent 真实执行结果回流（命令输出 / 读写文件结果）→ 追加到 AI 对话记录
+// Agent 真实执行结果回流（命令输出 / 读写文件结果）→ 追加到 AI 对话记录
 static void AgentExecCb(const wchar_t* result, void*) {
     std::wstring r = result ? result : L"";
     if (r.empty()) return;
@@ -12395,7 +12367,7 @@ static void BrMoreMenu(HWND hwnd) {
     POINT pt = { mb.left, mb.bottom + BrS(2) };
     ClientToScreen(hwnd, &pt);
     int cmd = BrMorePopup(hwnd, pt.x, pt.y);   // 自绘圆角面板
-    if (cmd < 0) return;   // build25.5：密码/截图都已接上，不再有「暂未支持」的假入口
+    if (cmd < 0) return;   // 密码/截图都已接上，不再有「暂未支持」的假入口
     switch (cmd) {
         case M_NEWTAB: AddBrowserTab(); InvalidateRect(hwnd, nullptr, FALSE); break;
         case M_NEWWIN:
@@ -12468,7 +12440,7 @@ static void CreateBrowserSheetPanel() {
     SetSheetKind(wnd, SheetKind::BROWSER);
     g_browserWnd = wnd;
     g_brDpi = GetDpiForWindow(wnd); if (!g_brDpi) g_brDpi = 96;
-    {   // build28.5：任务栏 / 标题图标改用大橘浏览器专用图标（猫头 + 地球），与本体那只盘腿大橘区分开
+    {   // 任务栏 / 标题图标改用大橘浏览器专用图标（猫头 + 地球），与本体那只盘腿大橘区分开
         HICON hi = LoadIconW(g_hInst, MAKEINTRESOURCE(IDI_BROWSERICON));
         if (!hi) hi = LoadIconW(g_hInst, MAKEINTRESOURCE(IDI_APPICON));
         SendMessage(wnd, WM_SETICON, ICON_BIG, (LPARAM)hi);
@@ -12518,8 +12490,8 @@ static void CreateBrowserSheetPanel() {
     BrowserSetNewTabHook(&BrNewTabCb, nullptr);             // 页面内“新窗口打开”→ 新标签页
     BrowserSetKeyHook(&BrKeyCb, nullptr);                   // 网页获得焦点时的 Ctrl+T/W/L… 回流给外壳
     BrowserSetMeowHook(&BrMeowCb, nullptr);                 // 浏览器内提示音：播内置喵叫（不播人声）
-    BrowserSetAgentAskHook(&AgentAskCb, nullptr);           // build26.5：Agent 授权确认回流外壳
-    BrowserSetAgentExecHook(&AgentExecCb, nullptr);         // build26.6：命令/文件执行结果回流 AI 对话
+    BrowserSetAgentAskHook(&AgentAskCb, nullptr);           // Agent 授权确认回流外壳
+    BrowserSetAgentExecHook(&AgentExecCb, nullptr);         // 命令/文件执行结果回流 AI 对话
     // 会话恢复：首个标签有真实地址就打开它（其余标签等切换时再加载）
     if (!g_tabs.empty() && g_tabs[0].url.find(L"://") != std::wstring::npos) BrowserNavigate(g_tabs[0].url.c_str());
     SetTimer(wnd, IDC_BR_URLTIMER, 800, nullptr);   // 定时把当前网址回显到地址框
@@ -12565,7 +12537,7 @@ static void RenderBrowserSheet(HWND hwnd) {
         SolidBrush tabBarBg(Color(255, 250, 250, 252));
         g.FillRectangle(&tabBarBg, (REAL)0, (REAL)0, (REAL)w, 34.0f);
         if (g_happy) {
-            // build28.5：标签条左侧换成浏览器专用图标（猫头 + 地球），不再用本体那只盘腿大橘
+            // 标签条左侧换成浏览器专用图标（猫头 + 地球），不再用本体那只盘腿大橘
             Bitmap* bi = BrowserIconBmp();
             if (bi) g.DrawImage(bi, 10.0f, 8.0f, 24.0f, 24.0f);
             else g.DrawImage(g_happy, 10.0f, 8.0f, 24.0f, 24.0f);
@@ -12825,9 +12797,9 @@ static void RenderBrowserSheet(HWND hwnd) {
 struct AiReq { AiConfig cfg; std::wstring user; };   // 拷贝配置，避免后台线程读共享状态
 struct AiDetectRes { bool ok; std::wstring addr, model; };   // 探测结果经消息传回主线程应用，避免跨线程写共享状态
 struct AiBalReq { AiConfig cfg; };
-struct AiBalRes { bool supported, avail; std::wstring text; };   // build26.7：云端账户状态（余额为 0 时提前拦住）
+struct AiBalRes { bool supported, avail; std::wstring text; };   // 云端账户状态（余额为 0 时提前拦住）
 
-// ---------- AI 附件 / 文件解析（build18：文字+图片+Word+Excel 离线解析） ----------
+// ---------- AI 附件 / 文件解析（文字+图片+Word+Excel 离线解析） ----------
 static std::wstring U8W(const std::string& s) {   // UTF-8 字节串 → UTF-16
     int wn = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), NULL, 0);
     if (wn <= 0) return L"";
@@ -13061,7 +13033,7 @@ static void AiPickAttachments() {
     if (g_aiWnd) RenderGlassSheet(g_aiWnd);
 }
 
-// build26.6：本机指令协议 —— 用户侧简写（无需模型，直接执行）
+// 本机指令协议 —— 用户侧简写（无需模型，直接执行）
 static void AiTrimW(std::wstring& s) {
     size_t b = s.find_first_not_of(L" \t\r\n");
     if (b == std::wstring::npos) { s.clear(); return; }
@@ -13106,7 +13078,7 @@ static bool AiDirectExec(const std::wstring& q) {
     return false;   // 不是已知指令，照旧交给模型
 }
 
-// build26.6：模型回复里的指令块（最多执行 5 条，防止模型狂刷）
+// 模型回复里的指令块（最多执行 5 条，防止模型狂刷）
 static int AiRunReplyBlocks(const std::wstring& reply) {
     int n = 0;
     size_t p = 0;
@@ -13176,7 +13148,7 @@ static void AiSend() {
     if (g_aiBusy) return;
     std::wstring q = g_aiInput;
     while (!q.empty() && (q.back() == L' ' || q.back() == L'\r' || q.back() == L'\n')) q.pop_back();
-    // build26.6：以 ! 开头的本机指令直接执行（!run / !read / !write），不交给模型
+    // 以 ! 开头的本机指令直接执行（!run / !read / !write），不交给模型
     if (!q.empty() && q[0] == L'!') {
         size_t before = g_aiReply.size();
         g_aiReply += L"我：" + q + L"\n";      // 先回显问题，执行结果才会排在它下面
@@ -13192,14 +13164,14 @@ static void AiSend() {
     if (!g_aiAttach.empty())
         for (auto& f : g_aiAttach) full += L"\n\n" + AiExtractFile(f);
     if (full.empty()) return;   // 无文字且无附件
-    // build26.6：云端接口没填 Key 就别发出去 —— 原来会发一个注定 401 的请求，只回一句"出错了"
+    // 云端接口没填 Key 就别发出去 —— 原来会发一个注定 401 的请求，只回一句"出错了"
     if (AiModeIsCloud() && g_aiCfg.apiKey.empty()) {
         g_aiStatus = L"当前接口：" + std::wstring(BrowserAiActiveLabel()) + L"，还没填 API Key（点「换接口」填上再发）";
         g_aiStatusOk = false;
         if (g_aiWnd) InvalidateRect(g_aiWnd, NULL, TRUE);
         return;
     }
-    // build26.9：账户余额不足就在本地拦下 —— 欠费一律回 402，发出去只多一条注定失败的报错。
+    // 账户余额不足就在本地拦下 —— 欠费一律回 402，发出去只多一条注定失败的报错。
     // 输入框不清空，用户充值后可以直接重发这一条。
     if (AiSendDisabled()) {
         std::wstring why = g_aiBalMsg.empty()
@@ -13247,7 +13219,7 @@ static void AiStartDetect() {
     HANDLE hDet = CreateThread(NULL, 0, AiDetectThreadProc, NULL, 0, NULL);
     if (hDet) CloseHandle(hDet);
 }
-// build26.7：后台查一次云端账户余额。余额为 0 时 DeepSeek 一律回 402，
+// 后台查一次云端账户余额。余额为 0 时 DeepSeek 一律回 402，
 // 直接在面板上写明原因，省得用户以为「云端压根用不成」是程序坏了。
 static DWORD WINAPI AiBalThreadProc(LPVOID p) {
     AiBalReq* req = (AiBalReq*)p;
@@ -13262,7 +13234,7 @@ static DWORD WINAPI AiBalThreadProc(LPVOID p) {
     return 0;
 }
 static void CreateAISheet();   // 前置声明：通道选择面板选完要调它
-// build26.9：被欠费拦下时顺手再核一次余额 —— 用户可能刚充完值，不能让灰按钮一直卡着。
+// 被欠费拦下时顺手再核一次余额 —— 用户可能刚充完值，不能让灰按钮一直卡着。
 // 30 秒内不重复查，避免连点发送把接口刷爆。
 static bool AiRecheckBalanceSoon() {
     ULONGLONG now = GetTickCount64();
@@ -13274,7 +13246,7 @@ static bool AiRecheckBalanceSoon() {
     delete bq;
     return false;
 }
-// build26.7：点「大橘 AI」先开大橘自绘的通道选择面板（云端 / 本地），再进对应对话面板
+// 点「大橘 AI」先开大橘自绘的通道选择面板（云端 / 本地），再进对应对话面板
 static void AiOpenWithModeMenu() {
     if (g_aiWnd) { SetForegroundWindow(g_aiWnd); return; }
     if (g_aiModeWnd) { SetForegroundWindow(g_aiModeWnd); return; }
@@ -13284,7 +13256,7 @@ static void CreateAISheet() {
     if (g_aiWnd) { SetForegroundWindow(g_aiWnd); return; }
     g_aiCfg = AiLoadConfig();          // 打开面板时载入注册表配置
     bool cloudOk = BrowserAiProfileFill(g_aiCfg);     // 再盖一层：用「浏览器 AI 设置」里选中的那份（两边共用一套接口）
-    bool isCloud = AiModeIsCloud();    // build26.7：以入口菜单的选择为准
+    bool isCloud = AiModeIsCloud();    // 以入口菜单的选择为准
     if (!isCloud) {
         // 本地模式：接口强制指向本机，避免上一次的云端 url/key 混进来
         g_aiCfg.engine = 0;
@@ -13295,29 +13267,29 @@ static void CreateAISheet() {
     }
     g_aiReady = AiLoadReady();         // 已保存过配置 → 直接进对话页；否则进配置页
     g_aiState = g_aiReady ? 1 : 0;
-    // build26.6：选中的是云端接口就按云端走，不再无条件探测本地。
-    // build26.7：每次进面板都重算状态，否则上一次「未检测到本地 AI 服务」的红字会残留、把云端挡住。
+    // 选中的是云端接口就按云端走，不再无条件探测本地。
+    // 每次进面板都重算状态，否则上一次「未检测到本地 AI 服务」的红字会残留、把云端挡住。
     g_aiStatus.clear();
     g_aiStatusOk = true;
     g_aiDetecting = false;
-    g_aiBalBlocked = false;            // build26.9：每次进面板重新核一次，上一次的欠费拦截不残留
+    g_aiBalBlocked = false;            // 每次进面板重新核一次，上一次的欠费拦截不残留
     g_aiBalMsg.clear();
     g_aiBalCheckedAt = GetTickCount64();   // 面板打开时本来就会查一次，短时间不必重查
-    bool needBal = false;              // build26.7：余额结果要投递给 g_aiWnd，必须等窗口建好再启动线程
+    bool needBal = false;              // 余额结果要投递给 g_aiWnd，必须等窗口建好再启动线程
     if (g_aiState == 1) {
         if (isCloud) {
             g_aiStatus = L"当前接口：" + std::wstring(BrowserAiActiveLabel()) +
                          (cloudOk ? L"，可直接对话" : L"，还没填 API Key（点「换接口」去填）");
             g_aiStatusOk = cloudOk;
-            if (cloudOk) needBal = true;   // build26.7：有 Key 就顺手查余额，欠费直接在状态行点明
+            if (cloudOk) needBal = true;   // 有 Key 就顺手查余额，欠费直接在状态行点明
         } else {
             AiStartDetect();               // 只有本地模式才去探 Ollama / llama.cpp
         }
     }
-    // build23o：高度 510→528。配置页「关闭」矩形 470..500 离面板边只有 10px，和待办/日历同属一类贴边。
+    // 高度 510→528。配置页「关闭」矩形 470..500 离面板边只有 10px，和待办/日历同属一类贴边。
     g_aiWnd = CreateGlassSheet(L"大橘 AI", 460, 528, SheetKind::AI);
     if (g_aiWnd) {
-        // build26.6：AI 面板不依赖浏览器面板也要能跑本机操作 —— 授权框与执行结果两个回调都在这注册
+        // AI 面板不依赖浏览器面板也要能跑本机操作 —— 授权框与执行结果两个回调都在这注册
         BrowserSetAgentAskHook(&AgentAskCb, nullptr);
         BrowserSetAgentExecHook(&AgentExecCb, nullptr);
         SetTimer(g_aiWnd, 30, 400, NULL);   // 400ms 定时刷新 → 编辑框光标闪烁
@@ -13418,7 +13390,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (wp && GetSheetKind(hwnd) == SheetKind::BROWSER) return 0;
             break;
         case WM_DPICHANGED:   // 系统缩放比例动态变更 → 按新 DPI 重绘面板内容
-            // build21：缩放从 125% 切到 150% 时，工作区尺寸与卡片布局常量都变了，
+            // 缩放从 125% 切到 150% 时，工作区尺寸与卡片布局常量都变了，
             // 原来只重绘不重算，等于还按旧尺寸排版（卡片会互相压住）。大面板直接整块重排。
             if (GetSheetKind(hwnd) == SheetKind::HOME && g_homeMax && hwnd == g_homeWnd) {
                 ApplyHomeLayout();
@@ -13455,7 +13427,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
             break;
         case WM_KEYDOWN:
-            // build29.9+ 第三轮：邮箱输入格的复制粘贴（Ctrl+C 复制整格、Ctrl+V 粘贴）
+            // 邮箱输入格的复制粘贴（Ctrl+C 复制整格、Ctrl+V 粘贴）
             if ((GetSheetKind(hwnd) == SheetKind::MAIL || GetSheetKind(hwnd) == SheetKind::MAILLIST) && g_editTarget
                 && g_focusEdit == hwnd && (GetKeyState(VK_CONTROL) & 0x8000)) {
                 if (wp == 'C' || wp == 'c') {
@@ -13520,7 +13492,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     return 0;
                 }
             }
-            // build21：大面板键盘层（只在 HOME 生效，其他面板保持原样）
+            // 大面板键盘层（只在 HOME 生效，其他面板保持原样）
             if (GetSheetKind(hwnd) == SheetKind::HOME) {
                 if (wp == VK_TAB) {
                     KbdMoveFocus(hwnd, (GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1);
@@ -13539,7 +13511,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 }
             }
             if (GetSheetKind(hwnd) == SheetKind::NOTEBOOK && g_noteFocus) {
-                // 2026-11-10：笔记本打开就聚焦文本区（5253 行），原来 ESC 只退焦点，
+                // 笔记本打开就聚焦文本区（5253 行），原来 ESC 只退焦点，
                 // 要按第二次面板才关，用起来像关不掉。现在一次 ESC 就收：先落盘再关窗。
                 if (wp == VK_ESCAPE) {
                     g_noteFocus = false;
@@ -13549,7 +13521,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 }
             }
             else if (g_focusEdit == hwnd && g_editTarget == IDC_AI_INPUT && wp == VK_RETURN) { AiSend(); RenderGlassSheet(hwnd); return 0; }
-            // 2026-11-13：待办输入框按回车 = 直接提交，不再只是退出编辑
+            // 待办输入框按回车 = 直接提交，不再只是退出编辑
             // （Ctrl+Alt+T 直达待办，打完字按回车却没入库，等于白打）
             else if (g_focusEdit == hwnd && g_editTarget == IDC_TODO_TEXT && wp == VK_RETURN) {
                 LogEvent(L"todo: 回车提交，缓冲长度 " + std::to_wstring((long long)g_todoText.size()));
@@ -13561,7 +13533,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             else if (g_focusEdit == hwnd && (wp == VK_ESCAPE || wp == VK_RETURN)) { g_focusEdit = NULL; g_editTarget = 0; RenderGlassSheet(hwnd); return 0; }
             if (wp == VK_ESCAPE) { DestroyWindow(hwnd); return 0; }
             break;
-        case WM_DROPFILES:                       // build25：大橘口袋——把文件拖进面板即收纳
+        case WM_DROPFILES:                       // 大橘口袋——把文件拖进面板即收纳
             if (GetSheetKind(hwnd) == SheetKind::POCKET) {
                 HDROP hd = (HDROP)wp;
                 int n = (int)DragQueryFileW(hd, 0xFFFFFFFF, NULL, 0);
@@ -13580,7 +13552,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             DragFinish((HDROP)wp);
             break;
         case WM_MOUSEWHEEL:
-            // build23：剪贴板历史翻页，滚轮向下 = 下一页，向上 = 上一页
+            // 剪贴板历史翻页，滚轮向下 = 下一页，向上 = 上一页
             if (GetSheetKind(hwnd) == SheetKind::CLIPBOARD) {
                 int delta = GET_WHEEL_DELTA_WPARAM(wp);
                 if (delta < 0) { if (g_clipPage + 1 < ClipPageCount()) g_clipPage++; }
@@ -13588,7 +13560,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 RenderGlassSheet(hwnd);
                 return 0;
             }
-            // build29.9+ 第四轮：读信窗滚轮翻正文，一格滚 3 行
+            // 读信窗滚轮翻正文，一格滚 3 行
             if (GetSheetKind(hwnd) == SheetKind::MAILVIEW) {
                 int delta = GET_WHEEL_DELTA_WPARAM(wp);
                 int step = (delta > 0) ? -3 : 3;
@@ -13602,14 +13574,14 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
             break;
         case WM_ACTIVATE:
-            // build20：点面板/菜单的空白区域（或点到别处）不再自动关闭面板，
+            // 点面板/菜单的空白区域（或点到别处）不再自动关闭面板，
             // 只在点中菜单项、点关闭按钮、按 ESC 时关闭。
             break;
         case WM_TIMER:
             if (GetSheetKind(hwnd) == SheetKind::RESOURCE) {
                 // 面板开着时 GPU 行数才到齐（异步枚举），按最新行数补高，避免底部行被裁
                 int wantH = ResourceSheetHeight();
-                // build28.6-hotfix：curH 换成物理边界比较，否则逻辑读数与设计值永远不等，定时器会反复重设
+                // curH 换成物理边界比较，否则逻辑读数与设计值永远不等，定时器会反复重设
                 RECT wr; GetWindowRect(hwnd, &wr);
                 RECT pr = wr;
                 HMODULE dwm = LoadLibraryW(L"dwmapi.dll");     // 动态取，避免为这一条再加链接库
@@ -13631,7 +13603,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
             if (GetSheetKind(hwnd) == SheetKind::AI && g_focusEdit == hwnd) RenderGlassSheet(hwnd);   // AI 面板聚焦编辑框 → 光标闪烁
             if (GetSheetKind(hwnd) == SheetKind::BROWSER && wp == IDC_BR_URLTIMER) {
-                {   // 2026-11-15 诊断：地址栏回显失效排查（30 秒一条，量很小，留作长期观察）
+                {   // 诊断：地址栏回显失效排查（30 秒一条，量很小，留作长期观察）
                     static DWORD s_last = 0;
                     DWORD now = GetTickCount();
                     if (now - s_last > 30000) {
@@ -13690,7 +13662,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 std::wstring* out = (std::wstring*)lp;
                 if (out) {
                     g_aiReply += *out;
-                    // build26.6：模型若返回了 <daju-run>/<daju-read>/<daju-write>，在这里落执行
+                    // 模型若返回了 <daju-run>/<daju-read>/<daju-write>，在这里落执行
                     int nExec = AiRunReplyBlocks(*out);
                     if (nExec > 0)
                         g_aiReply += L"（大橘已按这条回复处理 " + std::to_wstring(nExec) + L" 条本机操作）\n";
@@ -13701,7 +13673,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 AiDetectRes* res = (AiDetectRes*)lp;
                 if (res) {
                     if (res->ok) {
-                        // build26.6：当前选的是云端接口就不回写，否则探测到本地服务会把云端 key 清空、地址顶成本地
+                        // 当前选的是云端接口就不回写，否则探测到本地服务会把云端 key 清空、地址顶成本地
                         if (!AiModeIsCloud()) {
                             g_aiCfg.baseUrl = res->addr; g_aiCfg.model = res->model; g_aiCfg.apiKey.clear();
                             std::wstring kind = (res->addr == L"http://127.0.0.1:11434") ? L"Ollama" : L"llama.cpp";
@@ -13718,10 +13690,10 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     delete res;
                 }
                 g_aiDetecting = false;
-            } else if (wp == 3) {                   // build26.7：云端账户状态查询完成
+            } else if (wp == 3) {                   // 云端账户状态查询完成
                 AiBalRes* res = (AiBalRes*)lp;
                 if (res) {
-                    // build26.9：把结果落成「能不能发」的状态，让「发送」跟着置灰 / 恢复。
+                    // 把结果落成「能不能发」的状态，让「发送」跟着置灰 / 恢复。
                     // 之前只在状态行写一行橙字，按钮照样能按，按下去还是 402。
                     bool blocked = res->supported && !res->avail && AiModeIsCloud();
                     g_aiBalBlocked = blocked;
@@ -13786,7 +13758,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 if (HitGlass(hwnd, pt)) return HTCLIENT;
                 if (pt.y < 40) return HTCAPTION;
             }
-            // 邮件两个窗口（build29.9+ 第五轮）：标题条可拖动、三钮可点、控件区可点击
+            // 邮件两个窗口：标题条可拖动、三钮可点、控件区可点击
             if (nk == SheetKind::MAILVIEW || nk == SheetKind::MAILLIST) {
                 if (HitGlass(hwnd, pt)) return HTCLIENT;
                 if (pt.y < 44) return HTCAPTION;
@@ -13961,7 +13933,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 // 点击待办列表区 → 选中该行并切换完成状态（行高 18px，与列表绘制一致）
                 int row = (pt.y - 284) / 18;
                 int validIdx = 0; g_todoSel = -1;
-                int wantAbs = g_todoPage * TODO_PAGE_ROWS + row;   // 2026-11-10：翻页后行号要换算成绝对下标
+                int wantAbs = g_todoPage * TODO_PAGE_ROWS + row;   // 翻页后行号要换算成绝对下标
                 for (size_t i = 0; i < g_todoItems.size(); i++) {
                     std::wstring body = TodoBody(g_todoItems[i]);
                     if (body.size() < 15) continue;
@@ -13981,11 +13953,11 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (!id && kind == SheetKind::ANNIVERSARY && pt.x >= 20 && pt.x < 360 && pt.y >= 200 && pt.y < 368) {
                 // 点击纪念日列表区 → 选中该行
                 int row = (pt.y - 200) / 18;
-                int absRow = g_annivPage * ANNIV_PAGE_ROWS + row;   // 2026-11-10：翻页后要换算绝对下标
+                int absRow = g_annivPage * ANNIV_PAGE_ROWS + row;   // 翻页后要换算绝对下标
                 g_annivSel = (absRow >= 0 && absRow < (int)g_annivItems.size()) ? absRow : -1;
                 RenderGlassSheet(hwnd); return 0;
             }
-            // build22：剪贴板的点击已改成每根小条都是独立按钮（IDC_CLIP_ROWBASE 起），
+            // 剪贴板的点击已改成每根小条都是独立按钮（IDC_CLIP_ROWBASE 起），
             // 原来靠坐标换算 (y-80)/18 命中文本行的那段已经删掉，避免点到条间空隙时算错行。
             if (!id && kind == SheetKind::STICKYHIST && pt.x >= 20 && pt.x < 380 && pt.y >= 46) {
                 // 先判每行删除按钮：点击删除区 → 移除该条历史并刷新
@@ -14001,7 +13973,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 RECT cr; GetClientRect(hwnd, &cr);
                 int row = (pt.y - 46) / 18;
                 std::vector<std::wstring> lines = LoadStickyHistLines();
-                int absRow = g_shPage * SH_PAGE_ROWS + row;   // 2026-11-10：翻页后屏幕行号要换算成绝对下标
+                int absRow = g_shPage * SH_PAGE_ROWS + row;   // 翻页后屏幕行号要换算成绝对下标
                 if (row >= 0 && absRow >= 0 && absRow < (int)lines.size()) {
                     if (g_stickyHistWnd) DestroyWindow(g_stickyHistWnd);   // 关闭历史面板
                     CreateSticky();                          // 打开大橘便签（先读当前 sticky.txt）
@@ -14129,7 +14101,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     case IDC_HOME_CLOSE: DestroyWindow(hwnd); return 0;
                     case IDC_HOME_AUTOSTART: SetAutoStart(!IsAutoStart()); break;
                     case IDC_HOME_AUTOMEOW: g_autoMeow = !IsAutoMeow(); SetAutoMeow(g_autoMeow); break;
-                    // build29.5：静音勾选框与"小/中/大"三档统一走 4 档音量，勾静音=0 档，取消=回中等
+                    // 静音勾选框与"小/中/大"三档统一走 4 档音量，勾静音=0 档，取消=回中等
                     case IDC_HOME_SILENT: SetSilent(!IsSilent()); RenderGlassSheet(hwnd); break;
                     case IDC_HOME_SITREMIND: g_sitRemind = !IsSitRemind(); SetSitRemind(g_sitRemind); break;
                     case IDC_HOME_WATER: g_waterRemind = !IsWaterRemind(); SetWaterRemind(g_waterRemind); break;
@@ -14172,7 +14144,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     case IDC_HOME_BUBBLE_SHORT: g_bubbleScale = 60;  SetBubbleScaleReg(60);  ShowBubble(L"气泡停留：短", 120); break;
                     case IDC_HOME_BUBBLE_NORM:  g_bubbleScale = 100; SetBubbleScaleReg(100); ShowBubble(L"气泡停留：标准", 120); break;
                     case IDC_HOME_BUBBLE_LONG:  g_bubbleScale = 150; SetBubbleScaleReg(150); ShowBubble(L"气泡停留：长", 120); break;
-                    // build29.5：三档音量统一走 ApplyVolLevel（喵叫/呼噜/播报一起生效，并试听一声）
+                    // 三档音量统一走 ApplyVolLevel（喵叫/呼噜/播报一起生效，并试听一声）
                     case IDC_HOME_MEOW_LO:  ApplyVolLevel(1, true); RenderGlassSheet(hwnd); break;
                     case IDC_HOME_MEOW_MID: ApplyVolLevel(2, true); RenderGlassSheet(hwnd); break;
                     case IDC_HOME_MEOW_HI:  ApplyVolLevel(3, true); RenderGlassSheet(hwnd); break;
@@ -14199,7 +14171,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                         // 打开系统存储管理（可查看 C 盘用量 + 清理临时文件）
                         ShellExecuteW(NULL, L"open", L"ms-settings:storagesense", NULL, NULL, SW_SHOWNORMAL);
                         break;
-                    case IDM_WEBMODE: {                          // build29.9+ 第六轮：网页跳转开关（从菜单挪进来）
+                    case IDM_WEBMODE: {                          // 网页跳转开关（从菜单挪进来）
                         g_webMode = (WebModeGet() == 1) ? 0 : 1;
                         TtsRegSet(L"WebOpenMode", g_webMode ? L"1" : L"0");
                         ShowBubble(g_webMode ? L"邮件/AI 里的网址以后交给系统浏览器打开"
@@ -14208,7 +14180,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                         break;
                     }
                     case IDC_HOME_FEED:
-                        if (g_homeMax) g_homeReopenAfterFeed = true;    // build21：大面板吃完自动回来
+                        if (g_homeMax) g_homeReopenAfterFeed = true;    // 大面板吃完自动回来
                         DestroyWindow(hwnd);
                         PlayMeow(); g_mode = Mode::HAPPY; g_happyT = 250; g_feedT = 240;   // 吃动画约7秒
                         FeedGained();
@@ -14230,7 +14202,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                         if (g_alarm.hour<0) g_alarm.hour=0; if (g_alarm.hour>23) g_alarm.hour=23;
                         if (g_alarm.minute<0) g_alarm.minute=0; if (g_alarm.minute>59) g_alarm.minute=59;
                         g_alarm.lastDate = 0; g_alarm.lastKey = 0; g_alarm.enabled = true;   // 改时间/重设后当天也要能响
-                        SaveAlarmState();            // 2026-11-10：保存后写入注册表，重启仍有效
+                        SaveAlarmState();            // 保存后写入注册表，重启仍有效
                         DestroyWindow(hwnd); return 0;
                     }
                     case IDC_AL_CANCEL: DestroyWindow(hwnd); return 0;
@@ -14252,7 +14224,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     case IDC_NOTE_TEXT: g_noteFocus = true; SetFocus(hwnd); break;
                     case IDC_NOTE_SAVE: SaveNotebook(); break;
                     case IDC_NOTE_MAX: {
-                        // build28.6-hotfix：最大化按物理工作区；还原回设计尺寸 420×440（不走读回来的值）
+                        // 最大化按物理工作区；还原回设计尺寸 420×440（不走读回来的值）
                         RECT wa; WorkAreaPhysical(wa);
                         if (!g_noteMax) {
                             GetWindowRect(hwnd, &g_noteNormal);
@@ -14308,7 +14280,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     case IDC_POMO_CLOSE: DestroyWindow(hwnd); return 0;
                 }
             } else if (kind == SheetKind::POCKET) {
-                // build25：大橘口袋
+                // 大橘口袋
                 if (id >= POCKET_ROWBASE && id < POCKET_ROWBASE + POCKET_ROWMAX) {
                     int idx = g_pocketPage * POCKET_ROWMAX + (id - POCKET_ROWBASE);
                     if (idx < (int)g_pocketItems.size()) {
@@ -14345,7 +14317,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 RenderGlassSheet(hwnd);
                 return 0;
             } else if (kind == SheetKind::OVERVIEW) {
-                // build26：刷新＝重新取值重画；关闭＝销毁面板
+                // 刷新＝重新取值重画；关闭＝销毁面板
                 if (id == IDC_OV_CLOSE) { DestroyWindow(hwnd); return 0; }
                 if (id == IDC_OV_REFRESH) { RenderGlassSheet(hwnd); return 0; }
             } else if (kind == SheetKind::TODO) {
@@ -14388,7 +14360,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                         g_annivItems.push_back(name + L"|" + g_annivMMDD);
                         SaveAnniv();
                         g_annivMMDD.clear(); g_annivText.clear(); g_annivSel = -1;
-                        {   // 2026-11-10：新加的排在最后，跳到最后一页才看得见
+                        {   // 新加的排在最后，跳到最后一页才看得见
                             int totalA = (int)g_annivItems.size();
                             g_annivPage = (totalA - 1) / ANNIV_PAGE_ROWS; if (g_annivPage < 0) g_annivPage = 0;
                         }
@@ -14434,7 +14406,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     return 0;
                 }
             } else if (kind == SheetKind::SKIN) {
-                // build29.4：皮肤面板：点一行即切换，成功才落注册表
+                // 皮肤面板：点一行即切换，成功才落注册表
                 if (id >= IDC_SKIN_ROW0 && id <= IDC_SKIN_ROW5) {
                     int idx = id - IDC_SKIN_ROW0;
                     std::wstring target;
@@ -14470,7 +14442,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 if (id == IDC_SKIN_CLOSE) { DestroyWindow(hwnd); return 0; }
                 return 0;
             } else if (kind == SheetKind::VOL) {
-                // build29.5：音量小窗。点档位即时生效（并试听一声），窗口留着方便继续换
+                // 音量小窗。点档位即时生效（并试听一声），窗口留着方便继续换
                 if (id >= IDC_VOL_ROW0 && id <= IDC_VOL_ROW3) {
                     int lv = id - IDC_VOL_ROW0;
                     ApplyVolLevel(lv, true);
@@ -14483,7 +14455,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 if (id == IDC_VOL_CLOSE) { DestroyWindow(hwnd); return 0; }
                 return 0;
             } else if (kind == SheetKind::VOICE) {
-                // build29.9+：人声播报小窗。改完立即生效，音色/音调改动用一句试听当场听到
+                // 人声播报小窗。改完立即生效，音色/音调改动用一句试听当场听到
                 if (id == IDC_VOICE_TOGGLE) {
                     g_ttsOn = !g_ttsOn;
                     TtsApplyVoice();
@@ -14524,7 +14496,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 MailSettingsClick(hwnd, id);      // 旧小窗路径：逻辑已搬到共用函数
                 return 0;
             } else if (kind == SheetKind::MAILLIST) {
-                // build29.9+ 第六轮：主窗三页签 + 三钮 + 列表行
+                // 主窗三页签 + 三钮 + 列表行
                 if (id == IDC_ML_MIN) { MailWinRemember(L"List", hwnd, g_mlMax); ShowWindow(hwnd, SW_MINIMIZE); return 0; }
                 if (id == IDC_ML_MAX) { MailToggleMax(hwnd, false); return 0; }
                 if (id == IDC_ML_CLOSE) { MailWinRemember(L"List", hwnd, g_mlMax); DestroyWindow(hwnd); return 0; }
@@ -14616,7 +14588,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 }
                 return 0;
             } else if (kind == SheetKind::QUICKNOTE) {
-                // build29.9+：回车存便签；也可以点一下改成存待办
+                // 回车存便签；也可以点一下改成存待办
                 if (id == IDC_QUICK_TEXT) {
                     g_editTarget = IDC_QUICK_TEXT; g_focusEdit = hwnd; g_editLen = 0; SetFocus(hwnd);
                     RenderGlassSheet(hwnd);
@@ -14627,10 +14599,10 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 if (id == IDC_QUICK_CLOSE)  { DestroyWindow(hwnd); return 0; }
                 return 0;
             } else if (kind == SheetKind::CLIPBOARD) {
-                // build22：每根小条就是一个按钮，点它立刻把该条写回系统剪贴板
-                // build25：单击=复制，双击=复制并粘贴回上一个窗口
+                // 每根小条就是一个按钮，点它立刻把该条写回系统剪贴板
+                // 单击=复制，双击=复制并粘贴回上一个窗口
                 if (id == IDC_CLIP_TAB_TEXT || id == IDC_CLIP_TAB_IMG) {
-                    // build29.4：切页签只改显示，两边数据互不影响；翻页位置各自回到第 1 页
+                    // 切页签只改显示，两边数据互不影响；翻页位置各自回到第 1 页
                     g_clipTab = (id == IDC_CLIP_TAB_IMG) ? 1 : 0;
                     RegSetStrInt(L"ClipTab", g_clipTab);
                     g_clipPage = 0;
@@ -14700,11 +14672,11 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     if (g_clipPage + 1 < ClipPageCount()) g_clipPage++;
                 } else if (id == IDC_CLIP_PAUSE) {
                     ClipSetPaused(!g_clipPaused);
-                    g_clipPauseUntil = 0;   // build26：手动切换就取消限时暂停
+                    g_clipPauseUntil = 0;   // 手动切换就取消限时暂停
                     ShowBubble(g_clipPaused ? L"剪贴板记录已暂停，恢复点同一个按钮" : L"继续记录剪贴板", 110);
                     RenderGlassSheet(hwnd);
                     return 0;
-                } else if (id == IDC_CLIP_PAUSE30) {   // build26：暂停 30 分钟，到期自己恢复
+                } else if (id == IDC_CLIP_PAUSE30) {   // 暂停 30 分钟，到期自己恢复
                     g_clipPauseUntil = (long long)time(NULL) + 30 * 60;
                     ClipSetPaused(true);
                     LogEvent(L"clip: pause30 started");
@@ -14712,7 +14684,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     RenderGlassSheet(hwnd);
                     return 0;
                 } else if (id == IDC_CLIP_CLEAR) {
-                    // build29.4：文字与图片一起清，clipimg 下的原图和缩略图一并删掉，不留孤儿文件
+                    // 文字与图片一起清，clipimg 下的原图和缩略图一并删掉，不留孤儿文件
                     bool any = (g_clipCount > 0 || !g_clipImg.empty());
                     if (any && MessageBoxW(hwnd, L"确定清空全部剪贴板历史吗？图片文件会一起删除，该操作不可恢复。", L"大橘剪贴板", MB_YESNO | MB_ICONWARNING) == IDYES) {
                         g_clipCount = 0; g_clipSel = -1; g_clipCopiedRow = -1; g_clipPage = 0;
@@ -14724,7 +14696,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 RenderGlassSheet(hwnd);   // 立即刷新：小条上出现「✓ 已复制」、统计数字跟着变
                 return 0;
             } else if (kind == SheetKind::MENU) {
-                // build20：先把目标面板/动作做掉，再关菜单。原来先 DestroyWindow 会触发
+                // 先把目标面板/动作做掉，再关菜单。原来先 DestroyWindow 会触发
                 // “所有面板都关了 → 恢复桌宠”，于是开二级面板的瞬间桌宠又被放出来闪一下；
                 // 现在二级面板先建立（它会把桌宠收起来），最后关菜单时 g_homeWnd 等已非空，不会误恢复。
                 if (g_hwnd) {
@@ -14738,10 +14710,10 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                                 g_mode = Mode::IDLE; g_sitAnim = 0; g_sitTick = 0;
                             }
                             Redraw(g_hwnd); break;
-                        // build29.5：音量入口 → 弹出独立小窗，窗内 4 档任选
+                        // 音量入口 → 弹出独立小窗，窗内 4 档任选
                         case IDM_VOLUME: CreateVolSheet(); break;
                         case IDM_VOICE:  CreateVoiceSheet(); break;
-                        case IDM_MAIL:   CreateMailSheet(); break;    // build29.9+：大橘邮箱
+                        case IDM_MAIL:   CreateMailSheet(); break;    // 大橘邮箱
                         case IDM_VOL0: case IDM_VOL1: case IDM_VOL2: case IDM_VOL3: {   // 兼容旧 ID
                             int lv = (id == IDM_VOL0) ? 0 : (id == IDM_VOL1 ? 1 : (id == IDM_VOL2 ? 2 : 3));
                             ApplyVolLevel(lv, true);
@@ -14751,7 +14723,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                             ApplyVolLevel(IsSilent() ? 2 : 0, false);
                             break;
                         }
-                        case IDM_SKIN: CreateSkinSheet(); break;   // build29.4：皮肤面板
+                        case IDM_SKIN: CreateSkinSheet(); break;   // 皮肤面板
                         case IDM_FEED:
                             g_feedMove = false; g_feedTimeout = 0; g_feedPath.clear();   // 取消残留投喂
                             PlayMeow(); g_mode = Mode::HAPPY; g_happyT = 75; g_feedT = 75; Redraw(g_hwnd); FeedGained(); break;
@@ -14767,15 +14739,15 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                         case IDM_CLIPBOARD: CreateClipSheet(); break;
                         case IDM_AI: if (IsAIEntryEnabled()) AiOpenWithModeMenu(); break;
                         case IDM_AFFECTION: ShowAffection(); break;
-                        // build25：今日小结（气泡 + 存一条便签）；大橘口袋（收纳箱面板）
+                        // 今日小结（气泡 + 存一条便签）；大橘口袋（收纳箱面板）
                         case IDM_SUMMARY: ShowTodaySummary(); break;
-                        case IDM_EXPORT: ExportBackup(); break;      // build25：真备份
+                        case IDM_EXPORT: ExportBackup(); break;      // 真备份
                         case IDM_POCKET: CreatePocketSheet(); break;
-                        case IDM_OVERVIEW: CreateOverviewSheet(); break;   // build26：今日总览
-                        case IDM_BROWSER: CreateBrowserSheetPanel(); break;   // build25.5：大橘浏览器
-                        case IDM_IMPORT: DoImportBackup(); break;          // build26：导入数据（含校验/备份/回滚）
+                        case IDM_OVERVIEW: CreateOverviewSheet(); break;   // 今日总览
+                        case IDM_BROWSER: CreateBrowserSheetPanel(); break;   // 大橘浏览器
+                        case IDM_IMPORT: DoImportBackup(); break;          // 导入数据（含校验/备份/回滚）
                         case IDM_FOCUS: CreateFocusSheet(); break;   // 打开三档选择面板，不再循环切换
-                        case IDM_EXIT: {   // build24：菜单里的「退出」先确认一次。原来点一下就 PostMessage 收尾，
+                        case IDM_EXIT: {   // 菜单里的「退出」先确认一次。原来点一下就 PostMessage 收尾，
                             // 任何误点/外部注入的点击落在这格，进程都会无声消失、连 boot.log 都不留一行。
                             BootMark(L"menu_exit_ask");
                             if (MessageBoxW(hwnd, L"要把大橘关掉吗？关掉后走动、提醒和剪贴板记录都会停。",
@@ -14836,7 +14808,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     }
                     case IDC_AI_SEND: AiSend(); break;
                     case IDC_AI_CLEAR: g_aiReply.clear(); break;
-                    case IDC_AI_SWITCH:   // build26.6：换接口 —— 打开多接口配置页（云端想加几个加几个）
+                    case IDC_AI_SWITCH:   // 换接口 —— 打开多接口配置页（云端想加几个加几个）
                         DestroyWindow(hwnd);
                         BrowserOpenAiDeepSeek();
                         CreateBrowserSheetPanel();
@@ -14844,7 +14816,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     case IDC_AI_CLOSE: DestroyWindow(hwnd); return 0;
                 }
             }
-            if (kind == SheetKind::AIMODE) {   // build26.7：选通道 → 关掉小面板 → 开对应 AI 面板
+            if (kind == SheetKind::AIMODE) {   // 选通道 → 关掉小面板 → 开对应 AI 面板
                 switch (id) {
                     case IDC_AI_DSAAPI: g_aiForceMode = 1; break;
                     case IDC_AI_LOCALM: g_aiForceMode = 0; break;
@@ -14886,7 +14858,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 RenderGlassSheet(hwnd); return 0;
             }
             if (k == SheetKind::QUICKNOTE) {   // 速记窗只有一个输入格，不依赖 g_editTarget（它可能被别的定时逻辑清掉）
-                // build29.9+：一句话速记。回车 = 存进便签并关窗（Esc 由通用处理关窗）
+                // 一句话速记。回车 = 存进便签并关窗（Esc 由通用处理关窗）
                 wchar_t ch = (wchar_t)wp;
                 if (ch == 8) { if (!g_quickText.empty()) g_quickText.pop_back(); }
                 else if (ch == 13) { QuickSaveAsSticky(); DestroyWindow(hwnd); return 0; }
@@ -14897,7 +14869,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 && (g_editTarget == IDC_MAIL_ADDR || g_editTarget == IDC_MAIL_PASS
                     || g_editTarget == IDC_MAIL_HOST || g_editTarget == IDC_MAIL_PORT
                     || g_editTarget == IDC_MAIL_SMTP || g_editTarget == IDC_MAIL_SMTP_PORT)) {
-                // build29.9+：邮箱输入格的键盘输入（含发信 SMTP 两格）
+                // 邮箱输入格的键盘输入（含发信 SMTP 两格）
                 wchar_t ch = (wchar_t)wp;
                 if (ch == 13) {   // 回车：地址框按所选服务商把 @域名 补上，其它框当作收尾
                     if (g_editTarget == IDC_MAIL_ADDR) {
@@ -14931,7 +14903,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 }
                 RenderGlassSheet(hwnd); return 0;
             }
-            // build29.9+ 第六轮：发邮件页三个输入框（正文里回车当换行）
+            // 发邮件页三个输入框（正文里回车当换行）
             if (k == SheetKind::MAILLIST && g_focusEdit == hwnd
                 && (g_editTarget == IDC_MC_TO || g_editTarget == IDC_MC_SUBJ || g_editTarget == IDC_MC_BODY)) {
                 wchar_t ch = (wchar_t)wp;
@@ -14961,7 +14933,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 else if (ch >= 32) g_todoText += ch;
                 RenderGlassSheet(hwnd); return 0;
             }
-            if (g_editTarget == IDC_CLIP_SEARCH) {           // build25：剪贴板关键词筛选
+            if (g_editTarget == IDC_CLIP_SEARCH) {           // 剪贴板关键词筛选
                 wchar_t ch = (wchar_t)wp;
                 if (ch == 8) { if (!g_clipSearch.empty()) g_clipSearch.pop_back(); }
                 else if (ch >= 32) { if (g_clipSearch.size() < 40) g_clipSearch += ch; }
@@ -15001,7 +14973,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             break;
         }
         case WM_IME_COMPOSITION: {
-            // build29.9+：速记窗的中文输入。自绘窗口不在输入法候选框里出字，
+            // 速记窗的中文输入。自绘窗口不在输入法候选框里出字，
             // 只能等组字结束拿 GCS_RESULTSTR 整段补进去（composition 预览不画，先保证能上屏）。
             SheetKind k = GetSheetKind(hwnd);
             if (k == SheetKind::QUICKNOTE && (lp & GCS_RESULTSTR)) {
@@ -15022,15 +14994,9 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             break;
         }
         case WM_SIZE:
-            // 邮件两个窗口（build29.9+ 第五轮）：按新客户区重排控件表，正文按新宽度重新折行
-            if (GetSheetKind(hwnd) == SheetKind::MAILVIEW || GetSheetKind(hwnd) == SheetKind::MAILLIST) {
-                RECT crM; GetClientRect(hwnd, &crM);
-                int nw = crM.right - crM.left, nh = crM.bottom - crM.top;
-                if (nw <= 0 || nh <= 0) break;
-                if (GetSheetKind(hwnd) == SheetKind::MAILVIEW) { g_mvW = nw; g_mvH = nh; MailRewrap(nw); }
-                else { g_mlW = nw; g_mlH = nh; }
-                if (g_mailAnimating) return 0;   // 最大化/还原的插值帧不多次重绘，动画结束再统一重画
-                RenderGlassSheet(hwnd);
+            // 邮箱列表 / 读信窗：按新客户区重排控件（正文按新宽度重新折行）并重绘
+            if (GetSheetKind(hwnd) == SheetKind::MAILLIST || GetSheetKind(hwnd) == SheetKind::MAILVIEW) {
+                SheetRepaintNow(hwnd);
                 return 0;
             }
             // 浏览器面板缩放 / 最大化后：按新客户区重排网页子窗口，外壳交给 WM_PAINT 重绘
@@ -15057,7 +15023,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
             break;
         case WM_PAINT:
-            // build25.5：只有浏览器面板是普通窗口（要装 WebView2 子窗口），它走这里自绘；
+            // 只有浏览器面板是普通窗口（要装 WebView2 子窗口），它走这里自绘；
             // 其它面板都是 WS_EX_LAYERED + UpdateLayeredWindow，不会有 WM_PAINT 绘制需求。
             if (GetSheetKind(hwnd) == SheetKind::BROWSER) { RenderBrowserSheet(hwnd); return 0; }
             break;
@@ -15072,7 +15038,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
             break;
         case WM_CLOSE:
-            // 2026-11-15：原来 WM_CLOSE 和 WM_DESTROY 共用一个 case，而且两条路径都只做清理、不销毁窗口。
+            // 原来 WM_CLOSE 和 WM_DESTROY 共用一个 case，而且两条路径都只做清理、不销毁窗口。
             // 后果是 Alt+F4 / 系统关窗 / 脚本发 0x10 都关不掉，窗口一直活着，而 g_xxxWnd 已被清空 ——
             // 再打开一次就多一个同类的重复窗口，计时器也还在往死窗口里发消息。这里必须先销毁窗口。
             DestroyWindow(hwnd);
@@ -15089,7 +15055,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (g_calWnd == hwnd)   g_calWnd = NULL;
             if (g_noteWnd == hwnd)  {
                 g_noteWnd = NULL; SaveNotebook();
-            }   // 2026-11-10：关笔记本一律落盘，原来只有点「保存」才写 notebook.txt，打完字直接关就丢
+            }   // 关笔记本一律落盘，原来只有点「保存」才写 notebook.txt，打完字直接关就丢
             if (g_menuWnd == hwnd)  g_menuWnd = NULL;
             if (g_resWnd == hwnd)   { g_resWnd = NULL; KillTimer(hwnd, 2); }
             if (g_weatherWnd == hwnd) g_weatherWnd = NULL;
@@ -15100,17 +15066,17 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (g_clipWnd == hwnd)  g_clipWnd = NULL;
             if (g_pocketWnd == hwnd) g_pocketWnd = NULL;
             if (g_overviewWnd == hwnd) g_overviewWnd = NULL;
-            if (g_skinWnd == hwnd)  g_skinWnd = NULL;   // build29.4
-            if (g_volWnd == hwnd)   g_volWnd = NULL;    // build29.5
-            if (g_ttsWnd == hwnd)   g_ttsWnd = NULL;    // build29.9+：语音小窗
-            if (g_mailWnd == hwnd)  { g_mailWnd = NULL; g_editTarget = 0; }   // build29.9+：邮箱小窗
-            if (g_quickWnd == hwnd) { g_quickWnd = NULL; g_editTarget = 0; }   // build29.9+：速记小窗
-            if (g_mailListWnd == hwnd) g_mailListWnd = NULL;   // build29.9+ 第四轮：邮件列表窗
+            if (g_skinWnd == hwnd)  g_skinWnd = NULL;
+            if (g_volWnd == hwnd)   g_volWnd = NULL;
+            if (g_ttsWnd == hwnd)   g_ttsWnd = NULL;    // 语音小窗
+            if (g_mailWnd == hwnd)  { g_mailWnd = NULL; g_editTarget = 0; }   // 邮箱小窗
+            if (g_quickWnd == hwnd) { g_quickWnd = NULL; g_editTarget = 0; }   // 速记小窗
+            if (g_mailListWnd == hwnd) g_mailListWnd = NULL;   // 邮件列表窗
             if (g_mailViewWnd == hwnd) g_mailViewWnd = NULL;
             if (g_mailResizeWnd == hwnd) { g_mailResizeWnd = NULL; g_mailResizeEdge = 0; }
             if (g_aiWnd == hwnd)    { g_aiWnd = NULL; KillTimer(hwnd, 30); }
             if (g_focusWnd == hwnd) g_focusWnd = NULL;
-            if (g_browserWnd == hwnd) g_browserWnd = NULL;   // build25.5
+            if (g_browserWnd == hwnd) g_browserWnd = NULL;
             if (g_focusEdit == hwnd) g_focusEdit = NULL;
             FreePanelBg(hwnd);   // 该面板销毁，释放它自己的静态背景
             if (g_hwnd && !g_focusActive && !g_homeWnd && !g_alarmWnd && !g_calWnd && !g_noteWnd && !g_menuWnd && !g_resWnd && !g_weatherWnd && !g_todoWnd && !g_annivWnd && !g_stickyHistWnd && !g_clipWnd && !g_aiWnd && !g_focusWnd && !g_overviewWnd && !g_browserWnd && !g_skinWnd) {   // 所有面板关闭后恢复桌宠（收缩态例外）
@@ -15129,9 +15095,9 @@ static void ShowMenu(HWND hwnd) {
     CreateMenuSheet(pt);
 }
 
-// ---------- build18 / build24：内存水位守护 ----------
+// ---------- / 内存水位守护 ----------
 // 只在“机器真的没内存了”或“大橘自己吃爆了”时降速，而且能自己回来。
-// build24 修三处：
+// 修三处：
 //   1) 不再用 dwMemoryLoad>=90 判定。这台 4GB 机器浏览器一开占用常态 93%，
 //      大橘自己才 24MB，却会被永久锁在 90ms（11 帧），看起来就是“一直卡”。
 //   2) 恢复条件加迟滞（降到 150MB 进、回到 400MB 出），并给降速设 10 分钟上限，不再一降到底。
@@ -15193,7 +15159,7 @@ static void CheckMemoryGuard(HWND hwnd) {
 }
 
 // ============================================================
-//  v7.0 build18：专注模式（三档）+ 迷你悬浮按钮
+// v7.0 专注模式（三档）+ 迷你悬浮按钮
 //  档位 0=自动（检测到全屏程序就收缩）1=始终开启 2=始终关闭
 //  收缩态不销毁主窗口，只隐藏本体、显示 24×24 悬浮钮；
 //  番茄钟 / 闹钟 / 待办照常运行；右键悬浮钮立刻恢复大橘。
@@ -15367,7 +15333,7 @@ static void EnterFocus(HWND hwnd) {
     if (!CreateMiniButton()) return;
     g_focusActive = true;
     ShowWindow(hwnd, SW_HIDE);
-    ApplyAnimTimer(hwnd);                    // build24：统一按状态算心跳，别硬写 1000
+    ApplyAnimTimer(hwnd);                    // 统一按状态算心跳，别硬写 1000
 }
 static void LeaveFocus(HWND hwnd) {
     if (!g_focusActive) return;
@@ -15375,7 +15341,7 @@ static void LeaveFocus(HWND hwnd) {
     DestroyMiniButton();
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
-    ApplyAnimTimer(hwnd);                    // build24：退出收缩态时若仍在内存降速，回 90ms 而不是 30ms
+    ApplyAnimTimer(hwnd);                    // 退出收缩态时若仍在内存降速，回 90ms 而不是 30ms
 }
 static void CheckFocusMode(HWND hwnd) {
     if (g_focusMode == 2) { LeaveFocus(hwnd); return; }
@@ -15390,13 +15356,13 @@ static void CheckFocusMode(HWND hwnd) {
 
 // ---------- 主窗口过程 ----------
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    // build25：把休眠/唤醒、锁屏/解锁这类"看不见的时机事件"记一行到 data\event.log，
+    // 把休眠/唤醒、锁屏/解锁这类"看不见的时机事件"记一行到 data\event.log，
     // 否则这类功能只能靠"感觉像没提醒"，没法验收。
     static auto EventMark = [](const wchar_t* what) { LogEvent(what); };
     // 资源管理器重启（explorer 崩溃或重新登录）会把托盘区清空，收到 TaskbarCreated 就把图标加回去
     if (g_wmTaskbarCreated && msg == g_wmTaskbarCreated) { g_trayAdded = false; TrayAdd(hwnd); return 0; }
     switch (msg) {
-        case WM_POWERBROADCAST:                // build25：合盖休眠 / 唤醒感知
+        case WM_POWERBROADCAST:                // 合盖休眠 / 唤醒感知
             if (wp == PBT_APMSUSPEND) {
                 g_sessionLocked = true;        // 挂起：久坐/喝水停止累加
                 EventMark(L"power: suspend");
@@ -15418,7 +15384,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return TRUE;
             }
             return TRUE;
-        case WM_WTSSESSION_CHANGE:             // build25：锁屏 / 解锁 / 切换用户
+        case WM_WTSSESSION_CHANGE:             // 锁屏 / 解锁 / 切换用户
             if (wp == WTS_SESSION_LOCK || wp == WTS_SESSION_REMOTE_CONTROL) {
                 g_sessionLocked = true;            // 人不在：暂停久坐与喝水累计
                 EventMark(L"session: lock");
@@ -15435,33 +15401,33 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             return 0;
-        case WM_APP_NPU: {                     // build21：NPU 探测线程回填（仅主线程写全局串）
+        case WM_APP_NPU: {                     // NPU 探测线程回填（仅主线程写全局串）
             std::wstring* s = (std::wstring*)lp;
             if (s) { g_npuName = *s; delete s; }
             BootMark(L"npu_done");
             return 0;
         }
-        case WM_APP_BOOTDEFER: {               // build21：消息循环起来之后才做的启动项
+        case WM_APP_BOOTDEFER: {               // 消息循环起来之后才做的启动项
             if (g_bootDeferDone) return 0;
             g_bootDeferDone = true;
             BootMark(L"defer_begin");
-            // build28.5：--browse 冷启动时面板要第一个建出来。WebView2 的子进程在后台启动，
+            // --browse 冷启动时面板要第一个建出来。WebView2 的子进程在后台启动，
             // 后面的天气小条 / 便签 / 待办创建（实测约 830 ms）就能和内核启动并行，
             // 否则面板排在这些之后才建，点快捷方式后会先有近一秒「什么都没出现」的空窗。
             if (g_bootBrowse) { g_bootBrowse = false; CreateBrowserSheetPanel(); }
             g_weatherBarOn = IsWeatherBar();
             if (g_weatherBarOn && !g_safeMode) CreateWeatherBar();   // 常驻天气小条（默认开；安全模式下先不启外网线程）
-            CheckAlarmCatchUp();                                      // build25：补上关机/休眠期间错过的闹钟
+            CheckAlarmCatchUp();                                      // 补上关机/休眠期间错过的闹钟
             BootMark(L"defer_weatherbar");
             g_stickyOn = IsSticky(); LoadStickyPos();
             if (g_stickyOn) CreateSticky();           // 桌面便签（默认开）
             g_todoMiniOn = IsTodoMini();
-            // build29.9：浮窗布局改过一次（待办下移、顶部新增提醒框），旧记忆位置一次性作废，避免沿用旧坐标
+            // 浮窗布局改过一次（待办下移、顶部新增提醒框），旧记忆位置一次性作废，避免沿用旧坐标
             if (RegGetStrInt(L"WidgetLayout9", 0) == 0) { g_todoMiniY = -1; g_remindY = -1; }
             LoadTodoMiniPos();
-            if (g_todoMiniOn) CreateTodoMini();       // build18：待办迷你浮窗（默认开）
+            if (g_todoMiniOn) CreateTodoMini();       // 待办迷你浮窗（默认开）
             LoadRemindPos();
-            if (IsRemind()) CreateRemind();            // build29.9：提醒浮框（默认开，显示最近闹钟/待办倒计时）
+            if (IsRemind()) CreateRemind();            // 提醒浮框（默认开，显示最近闹钟/待办倒计时）
             RegSetStrInt(L"WidgetLayout9", 1);
             BootMark(L"defer_widgets");
             HANDLE hN = CreateThread(NULL, 0, NpuThreadProc, NULL, 0, NULL);   // NPU 枚举搬到后台
@@ -15477,7 +15443,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }, NULL, 0, NULL);
             }
             DoDailyGreeting();               // 启动问候 + 当日节日祝福（若为节日）
-            // build29.9：待办/闹钟数据是在延后段里读的，浮窗建得比它早，这里统一补刷一次，
+            // 待办/闹钟数据是在延后段里读的，浮窗建得比它早，这里统一补刷一次，
             // 否则待办浮窗和提醒框会一直停在「剩 0 条 / 暂无提醒」直到下一个 30 秒定时器
             LoadTodo();
             TodoMiniRefresh();
@@ -15488,16 +15454,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DPICHANGED:   // 系统缩放比例动态变更 → 重绘本体动画，避免旧 DPI 图像残留/错位
             InvalidateRect(hwnd, NULL, TRUE);
             return 0;
-        case WM_DISPLAYCHANGE:   // build23h：分辨率/显示模式切换后分层窗口表面可能失效 → 主动重推一帧
+        case WM_DISPLAYCHANGE:   // 分辨率/显示模式切换后分层窗口表面可能失效 → 主动重推一帧
             BootMark(L"display_change");
             ApplyAnimTimer(hwnd);
             Redraw(hwnd);
             return 0;
         case WM_CREATE: SetTimer(hwnd, TIMER_ID, TIMER_MS, NULL); SetTimer(hwnd, TIMER_MEM, 30000, NULL); SetTimer(hwnd, TIMER_FOCUS, 2000, NULL); return 0;
         case WM_TIMER:
-            // build29.7：序列号兜底 —— 系统把多条剪贴板通知合并/丢弃时（弹窗、忙时常见），内容也不会漏记
+            // 序列号兜底 —— 系统把多条剪贴板通知合并/丢弃时（弹窗、忙时常见），内容也不会漏记
             if (g_clipRetry || GetClipboardSequenceNumber() != g_clipSeqSeen) PollClipboard();
-            if (wp == kTrayRetryId) {          // build24：托盘图标加不上时 8 秒重试，直到成功
+            if (wp == kTrayRetryId) {          // 托盘图标加不上时 8 秒重试，直到成功
                 if (!g_trayAdded) TrayAdd(hwnd);
                 return 0;
             }
@@ -15509,14 +15475,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (wp == TIMER_MEM) {
                 CheckMemoryGuard(hwnd);
-                // build19：自身资源曲线改为挂在独立的 30 秒定时器上。
+                // 自身资源曲线改为挂在独立的 30 秒定时器上。
                 // 原来寄生在动画 tick 里，专注收缩态那条分支直接跳过 OnTick，采样根本不会跑（mem.log 一直不生成）。
                 if ((g_memLogT += 30) >= 300) { g_memLogT = 0; AppendMemLog(); }
                 return 0;
             }
             if (wp == TIMER_FOCUS) { CheckFocusMode(hwnd); return 0; }
-            MailTick();   // build29.9+：邮箱按 5 分钟节流自动看一眼（未配置时直接返回）
-            BriefTick();  // build29.9+：每天第一次说话时读一句当天情况
+            MailTick();   // 邮箱按 5 分钟节流自动看一眼（未配置时直接返回）
+            BriefTick();  // 每天第一次说话时读一句当天情况
             // 全屏 / 演示结束：把攒下的提醒补发（锁屏由解锁消息负责，这里只兜全屏）
             if (!g_heldReminders.empty() && !g_sessionLocked && !IsFullscreenForeground()) FlushHeldReminders();
             if (g_focusActive) { CheckAlarm(hwnd); CheckTodo(); return 0; }   // 收缩态：只跑提醒，不跑动画
@@ -15536,7 +15502,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_touchDown) {
                 POINT p; p.x = GET_X_LPARAM(lp); p.y = GET_Y_LPARAM(lp);
                 if (abs(p.x - g_touchPt.x) > 24 || abs(p.y - g_touchPt.y) > 24)
-                    KillTimer(hwnd, TIMER_TOUCH);   // build19：手指按住会抖，阈值 8px 太紧（误判成拖拽），放宽到 24px
+                    KillTimer(hwnd, TIMER_TOUCH);   // 手指按住会抖，阈值 8px 太紧（误判成拖拽），放宽到 24px
             }
             return 0;
         case WM_POINTERUP:
@@ -15547,7 +15513,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             WthPack* pk = (WthPack*)lp;
             if (pk) {
                 if (pk->desc.empty()) {
-                    // build19：失败包不动已有数据（避免把昨天/上次的成功值清成"—"），60 秒后自动重取
+                    // 失败包不动已有数据（避免把昨天/上次的成功值清成"—"），60 秒后自动重取
                     g_wthFailAt = GetTickCount64();
                     if (!g_wthFailNotified) { g_wthFailNotified = true; ShowBubble(pk->summary, 150); }
                 } else {
@@ -15570,10 +15536,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             BarPack* pk = (BarPack*)lp;
             bool barFail = false;
             if (pk) { barFail = (pk->temp == L"--");
-                       if (!barFail) {   // build19：失败时保留上一次的温度曲线，不要清成"加载中"
+                       if (!barFail) {   // 失败时保留上一次的温度曲线，不要清成"加载中"
                            g_barTemp = pk->temp; g_barHum = pk->hum; g_barUV = pk->uv; g_barDesc = pk->desc;
-                           g_barHours = pk->hourOfDay; g_barTemps = pk->temps;   // build18：折线数据随包落地
-                           // 2026-11-10：面板的每个字段都从这同一份快照写过去，两个界面不可能再打架
+                           g_barHours = pk->hourOfDay; g_barTemps = pk->temps;   // 折线数据随包落地
+                           // 面板的每个字段都从这同一份快照写过去，两个界面不可能再打架
                            g_wthDesc = pk->desc; g_wthTemp = pk->panelTemp; g_wthFeels = pk->feels;
                            g_wthHum = pk->hum;  g_wthWind = pk->wind;  g_wthWindLv = pk->windLv;
                            g_wthRain = pk->rain; g_wthUV = pk->uvPanel; g_wthPres = pk->pres;
@@ -15582,7 +15548,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                            if (!pk->summary.empty()) g_weatherText = pk->summary;   // 整点播报用，不弹气泡
                        }
                        delete pk; }
-            if (barFail) g_barLast = (GetTickCount64() > 1740000ULL) ? (GetTickCount64() - 1740000ULL) : 0ULL;   // build19：失败后 60 秒再取，别等 30 分钟
+            if (barFail) g_barLast = (GetTickCount64() > 1740000ULL) ? (GetTickCount64() - 1740000ULL) : 0ULL;   // 失败后 60 秒再取，别等 30 分钟
             if (g_weatherBar && IsWindow(g_weatherBar)) InvalidateRect(g_weatherBar, NULL, TRUE);
             if (g_weatherWnd && IsWindow(g_weatherWnd)) InvalidateRect(g_weatherWnd, NULL, TRUE);
             return 0;
@@ -15612,30 +15578,30 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             CreateMenuSheet({0, 0});   // 桌面"大橘菜单"快捷方式：已有实例收到后弹出右键菜单
             return 0;
         case WM_APP_CLIP:
-            CreateClipSheet();         // build22：--clip 快捷方式：直接打开剪贴板历史
+            CreateClipSheet();         // --clip 快捷方式：直接打开剪贴板历史
             return 0;
         case WM_APP_SUMMARY:
-            ShowTodaySummary();        // build25：--summary 快捷方式：生成今日小结
+            ShowTodaySummary();        // --summary 快捷方式：生成今日小结
             return 0;
         case WM_APP_POCKET:
-            CreatePocketSheet();       // build25：--pocket 快捷方式：打开大橘口袋
+            CreatePocketSheet();       // --pocket 快捷方式：打开大橘口袋
             return 0;
         case WM_APP_OVERVIEW:
-            WriteUtf8File(DP(L"overview.txt"), BuildOverviewText());   // build26：自检用文本
+            WriteUtf8File(DP(L"overview.txt"), BuildOverviewText());   // 自检用文本
             CreateOverviewSheet();
             return 0;
         case WM_APP_BROWSE:
-            CreateBrowserSheetPanel();   // build28.5：桌面"大橘浏览器"快捷方式（--browse）
+            CreateBrowserSheetPanel();   // 桌面"大橘浏览器"快捷方式（--browse）
             return 0;
         case WM_APP_TRAY: {
             static bool firstTray = true;
-            if (firstTray) { firstTray = false; BootMark(L"first_tray_msg"); }   // build21：验证启动黑洞是否消除
+            if (firstTray) { firstTray = false; BootMark(L"first_tray_msg"); }   // 验证启动黑洞是否消除
             UINT ev = (UINT)LOWORD(lp);
             if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
                 SetForegroundWindow(hwnd);
                 CreateMenuSheet({0, 0});              // 托盘右键 = 大橘菜单（固定居中显示）
             } else if (ev == WM_LBUTTONUP) {
-                // build19：左键行为可配置。默认唤回本体（被藏起来时也能拎回桌面），
+                // 左键行为可配置。默认唤回本体（被藏起来时也能拎回桌面），
                 // 勾选"托盘左键弹菜单"后直接弹出大橘菜单。
                 if (IsTrayMenuOn()) { SetForegroundWindow(hwnd); CreateMenuSheet({0, 0}); }
                 else if (!g_focusActive) {                 // 专注模式下猫是故意藏起来的，别把它拽出来
@@ -15651,7 +15617,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_QUIT:
             QuitDajuFully();                          // 面板里点"退出"统一走这条，保证彻底停
             return 0;
-        case WM_APP_VISHEAL:                          // build23m：面板全关但主窗还藏着的兜底恢复
+        case WM_APP_VISHEAL:                          // 面板全关但主窗还藏着的兜底恢复
             if (g_hwnd && !IsWindowVisible(g_hwnd) && !g_focusActive && !g_homeWnd && !g_alarmWnd
                 && !g_calWnd && !g_noteWnd && !g_menuWnd && !g_resWnd && !g_weatherWnd && !g_todoWnd
                 && !g_annivWnd && !g_stickyHistWnd && !g_clipWnd && !g_aiWnd && !g_focusWnd) {
@@ -15667,7 +15633,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (!path.empty()) { DoFeed(path); SetForegroundWindow(hwnd); }
                 return 1;
             }
-            if (cds && cds->dwData == 2 && cds->lpData && cds->cbData >= 2) {   // build26：--import 转发
+            if (cds && cds->dwData == 2 && cds->lpData && cds->cbData >= 2) {   // --import 转发
                 std::wstring path((wchar_t*)cds->lpData, cds->cbData / 2);
                 if (!path.empty()) ImportCore(path, false);
                 return 1;
@@ -15688,7 +15654,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ClientToScreen(hwnd, &g_dragPt);
             g_winAtDown[0] = g_x; g_winAtDown[1] = g_y;
             g_velPt = g_dragPt; g_velT = GetTickCount64(); g_dragVX = 0.0; g_dragVY = 0.0;
-            // build19：触摸被系统"提升"成鼠标消息时不会走 WM_POINTER 分支，长按菜单收不到，
+            // 触摸被系统"提升"成鼠标消息时不会走 WM_POINTER 分支，长按菜单收不到，
             // 这里按 MI_WP_SIGNATURE 识别触摸来源兜底；手指按住不动 800ms 弹菜单。
             if (IsTouchInput()) {
                 g_touchDown = true;
@@ -15697,13 +15663,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_MOUSEMOVE:
-            // build29.3（3.2）：没按住时把滑动统计成抚摸；按住就是拖拽，两者互斥
+            // 没按住时把滑动统计成抚摸；按住就是拖拽，两者互斥
             if (!g_dragging && g_mode != Mode::HAPPY) PetTrackMouse(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
             if (g_dragging) {
                 POINT s; s.x = GET_X_LPARAM(lp); s.y = GET_Y_LPARAM(lp);
                 ClientToScreen(hwnd, &s);
                 if (abs(s.x - g_dragPt.x) > 4 || abs(s.y - g_dragPt.y) > 4) g_dragMoved = true;
-                // build19：触摸长按中手指滑出 24px，按拖拽处理并取消长按（坐标一律用客户区，别和屏幕坐标混用）
+                // 触摸长按中手指滑出 24px，按拖拽处理并取消长按（坐标一律用客户区，别和屏幕坐标混用）
                 if (g_touchDown && (abs(GET_X_LPARAM(lp) - g_touchPt.x) > 24 ||
                                     abs(GET_Y_LPARAM(lp) - g_touchPt.y) > 24)) {
                     g_touchDown = false; KillTimer(hwnd, TIMER_TOUCH);
@@ -15732,13 +15698,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONUP:
             if (g_dragging) {
                 g_dragging = false; ReleaseCapture();
-                if (g_touchDown) { g_touchDown = false; KillTimer(hwnd, TIMER_TOUCH); }   // build19：触摸抬起，撤掉长按计时
+                if (g_touchDown) { g_touchDown = false; KillTimer(hwnd, TIMER_TOUCH); }   // 触摸抬起，撤掉长按计时
                 if (!g_dragMoved) {
                     PlayMeow();                 // 喵叫
                     g_faceUserT = 16;           // 回头看我一眼（转头面向用户）
                     g_mode = Mode::WALK;        // 继续保持走动，不停下
                     g_userStopped = false;      // 不保持停止，转头结束后继续走
-                    // build29.3（3.4）：40 点解锁「歪头卖萌」——点一下多一个眯眼歪头表现
+                    // 40 点解锁「歪头卖萌」——点一下多一个眯眼歪头表现
                     if (AffUnlockCount() >= 2) { g_petRegion = 0; g_petUntil = GetTickCount64() + 1300; g_petJitUntil = 0; }
                 } else {
                     // 3.3：松手 → 按拖动速度给初速度；贴着左右边缘 40px 内则挂边悬挂
@@ -15767,8 +15733,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_HOTKEY:
             if (wp == 1) {
                 static bool firstHot = true;
-                if (firstHot) { firstHot = false; BootMark(L"first_hotkey"); }   // build21：热键响应时间取证
-                // build21：大面板开着时再按热键只把面板提到前台，不再叠一层菜单。
+                if (firstHot) { firstHot = false; BootMark(L"first_hotkey"); }   // 热键响应时间取证
+                // 大面板开着时再按热键只把面板提到前台，不再叠一层菜单。
                 if (g_homeWnd && IsWindow(g_homeWnd) && IsWindowVisible(g_homeWnd)) {
                     SetForegroundWindow(g_homeWnd);
                 } else {
@@ -15782,13 +15748,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     g_moveToTaskbar = false;
                     g_mode = Mode::IDLE; g_sitAnim = 0; g_sitTick = 0;
                 }
-            } else if (wp == 3) {                   // build26：Ctrl+Alt+N 直达便签，省掉菜单那一跳
+            } else if (wp == 3) {                   // Ctrl+Alt+N 直达便签，省掉菜单那一跳
                 // 修正（2026-11-12）：原来绑的是 CreateNotebookSheet（笔记本），而缺口清单 ④
                 // 要的是「直达便签」，两回事：便签是桌面贴纸窗口，笔记本是 700×520 的大编辑面板。
                 CreateSticky();
-            } else if (wp == 4) {                   // build26：Ctrl+Alt+T 直达待办输入
+            } else if (wp == 4) {                   // Ctrl+Alt+T 直达待办输入
                 CreateTodoSheet();
-            } else if (wp == 5) {                   // build29.9+：Ctrl+Alt+Q 一句话速记
+            } else if (wp == 5) {                   // Ctrl+Alt+Q 一句话速记
                 CreateQuickNoteSheet();
             }
             return 0;
@@ -15817,12 +15783,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case IDM_CLIPBOARD: CreateClipSheet(); break;
                 case IDM_AI: if (IsAIEntryEnabled()) AiOpenWithModeMenu(); break;
                 case IDM_AFFECTION: ShowAffection(); break;
-                case IDM_SUMMARY: ShowTodaySummary(); break;      // build25：今日小结
-                case IDM_EXPORT: ExportBackup(); break;           // build25：真备份
-                case IDM_POCKET: CreatePocketSheet(); break;      // build25：大橘口袋
-                case IDM_OVERVIEW: CreateOverviewSheet(); break;   // build26：今日总览
-                case IDM_BROWSER: CreateBrowserSheetPanel(); break;   // build25.5：大橘浏览器
-                case IDM_IMPORT: DoImportBackup(); break;          // build26：导入数据（校验/备份/回滚）
+                case IDM_SUMMARY: ShowTodaySummary(); break;      // 今日小结
+                case IDM_EXPORT: ExportBackup(); break;           // 真备份
+                case IDM_POCKET: CreatePocketSheet(); break;      // 大橘口袋
+                case IDM_OVERVIEW: CreateOverviewSheet(); break;   // 今日总览
+                case IDM_BROWSER: CreateBrowserSheetPanel(); break;   // 大橘浏览器
+                case IDM_IMPORT: DoImportBackup(); break;          // 导入数据（校验/备份/回滚）
                         case IDM_FOCUS: CreateFocusSheet(); break;   // 打开三档选择面板，不再循环切换
                 case IDM_FEED:
                     PlayMeow(); g_mode = Mode::HAPPY; g_happyT = 75; g_feedT = 75;
@@ -15907,7 +15873,7 @@ static void WLineFile(const wchar_t* path, const wchar_t* s) {
     CloseHandle(h);
 }
 
-// 2026-11-10：老位置 crash.log 原来只写 eip 和「减掉自己基址」的 rva。
+// 老位置 crash.log 原来只写 eip 和「减掉自己基址」的 rva。
 // 一旦崩在系统 DLL 里（例如 ntdll），减出来就是 0x6940C49E6 这种天文数字，
 // 看日志的人根本判断不出是谁的问题。这里按模块表查真实归属：模块名 + 模块内偏移。
 static bool CrashModOf(unsigned long long a, std::wstring& modName, unsigned long long& off) {
@@ -15988,7 +15954,7 @@ static DWORD WINAPI CrashWriterThread(LPVOID) {
     wcat(line, L"  in_exe="); wdec(line, (addr >= base && addr < base + 0x400000) ? 1u : 0u);
     WLineFile(name, line);
 
-    // 2026-11-10：崩在系统 DLL 里时 exe_rva 是没有意义的（等于 地址-自己基址，能得出 0x6940C49E6 这种值）。
+    // 崩在系统 DLL 里时 exe_rva 是没有意义的（等于 地址-自己基址，能得出 0x6940C49E6 这种值）。
     // 单独记一份「归属模块 + 模块内偏移」，安全模式的“同点位连崩”才有可比的键。
     std::wstring fmod; unsigned long long foff = 0;
     bool haveFmod = CrashModOf(addr, fmod, foff);
@@ -16142,7 +16108,7 @@ static LONG WINAPI DajuUef(EXCEPTION_POINTERS* ep) {
 }
 
 // ============================================================
-//  build18：崩点自愈
+// 崩点自愈
 //  启动时读 data\crash 里最新的一份日志：认出上回崩在哪个位点、崩了多久；
 //  若“启动后 5 分钟内就崩”且连崩两次同一位点，本次启动进安全模式（不启外网线程、不做备份）。
 // ============================================================
@@ -16209,7 +16175,7 @@ static void CrashGuardCheck() {
     std::wstring rva  = field(L"exe_rva=");
     std::wstring code = field(L"exception_code=");
     std::wstring tmS  = field(L"time=");
-    // 2026-11-10：有归属模块就用「模块:偏移」当点位键，否则退回 exe_rva。
+    // 有归属模块就用「模块:偏移」当点位键，否则退回 exe_rva。
     // 崩在 ntdll 时 exe_rva 是「地址-自己基址」的假值，拿它当键会把两个不同点位误判成同一处。
     std::wstring fmod = field(L"fault_mod=");
     std::wstring foff = field(L"fault_off=");
@@ -16231,7 +16197,7 @@ static void CrashGuardCheck() {
     std::wstring tmShort = (tmS.size() >= 16) ? tmS.substr(5, 11) : tmS;
     // 3) 判“短命崩溃”：跑不到 5 分钟就崩，且同码同位点连续两次 → 安全模式
     std::wstring lastLog = CrashGetStr(L"LastLog");   // 上次启动已经处理过的日志文件名
-    // 2026-11-15：这份日志如果是「已经处理过的旧日志」，就不要再弹恢复气泡。
+    // 这份日志如果是「已经处理过的旧日志」，就不要再弹恢复气泡。
     // 原来只要目录里有一份 crash 日志，每次启动都播一次「上次崩在 …」，看起来像每编译一次就崩一次。
     bool freshLog = (lastLog != bestName);
     if (upms > 0 && upms < 300000) {
@@ -16261,7 +16227,7 @@ static void CrashGuardCheck() {
         g_crashRecall = L"上次崩在 " + tmShort + L"（" + pointShow + L"），已恢复";
 }
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
-    // 2026-11-13：系统通知左侧一直是默认「i」图标。实测这条通道上 NIIF_USER + hBalloonIcon
+    // 系统通知左侧一直是默认「i」图标。实测这条通道上 NIIF_USER + hBalloonIcon
     // 会被 Shell_NotifyIconW 拒收（返回 FALSE，只能退回 NIIF_NONE），所以换成给进程一个
     // AppUserModelID —— Win10/11 把气球转 toast 时按 AUMID 取发送方图标，未注册才画 i。
     // 动态取地址，取不到就算了，不影响其它功能。
@@ -16287,18 +16253,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
         }
     }
     g_hInst = hInst;
-    g_procStartTick = GetTickCount();                          // build18：崩溃日志用进程存活时长判定连崩
-    // build18：堆一旦被踩坏（无效块、二次释放）立即就地终止，而不是让损坏的元数据
+    g_procStartTick = GetTickCount();                          // 崩溃日志用进程存活时长判定连崩
+    // 堆一旦被踩坏（无效块、二次释放）立即就地终止，而不是让损坏的元数据
     // 潜伏几十分钟后再崩进 ntdll 的锁等待里。崩点前移到真正的破坏点，才可能定位。
     HeapSetInformation(NULL, HeapEnableTerminationOnCorruption, NULL, 0);
     InitBasePath();                                            // 先定数据目录，后面一切读文件都靠它
-    BootMark(L"base_path");                                    // build21：启动性能取样点
+    BootMark(L"base_path");                                    // 启动性能取样点
     TracePhase(PH_BOOT);
-    PruneCrashDumps();                                         // build18：崩溃转储只留最近 5 份
-    CrashGuardCheck();                                         // build18：崩点自愈（读上回崩溃日志）
-    if (!g_safeMode) DailyBackup();                             // build18：每日首启快照 data，留 3 份
-    g_focusMode = GetFocusModeReg();                           // build18：专注模式档位（0 自动 / 1 常开 / 2 常关）
-    // build18：双重钩子。VEH 在异常分发第一时间必定被调用（哪怕异常会被 SEH 吃掉），
+    PruneCrashDumps();                                         // 崩溃转储只留最近 5 份
+    CrashGuardCheck();                                         // 崩点自愈（读上回崩溃日志）
+    if (!g_safeMode) DailyBackup();                             // 每日首启快照 data，留 3 份
+    g_focusMode = GetFocusModeReg();                           // 专注模式档位（0 自动 / 1 常开 / 2 常关）
+    // 双重钩子。VEH 在异常分发第一时间必定被调用（哪怕异常会被 SEH 吃掉），
     // 但只处理致命码；UEF 兜住一切走到顶层的未处理异常。g_inCrash 保证一次崩溃只落一次盘。
     AddVectoredExceptionHandler(1, DajuVeh);
     SetUnhandledExceptionFilter(DajuUef);
@@ -16308,29 +16274,29 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     // WMI 温度采样不占 UI 线程：独立温度线程 TempThreadProc 自带 MTA 套间（见 985 行）。
     HRESULT hrCo = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     bool coOwner = (hrCo == S_OK || hrCo == S_FALSE);
-    // build18：起一条独立的温度采样线程（自带 MTA 套间），UI 线程永不再碰 WMI
+    // 起一条独立的温度采样线程（自带 MTA 套间），UI 线程永不再碰 WMI
     g_tempQuit = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (g_tempQuit) {
         g_tempThread = CreateThread(NULL, 0, TempThreadProc, NULL, 0, NULL);
         if (g_tempThread) SetThreadPriority(g_tempThread, THREAD_PRIORITY_BELOW_NORMAL);
     }
     g_autoMeow = IsAutoMeow();                                 // 读取自动猫叫开关（默认开）
-    // build29.9+：人声播报设置（默认开、音调偏高、语速标准）
+    // 人声播报设置（默认开、音调偏高、语速标准）
     g_ttsOn    = RegGetStrInt(L"TtsOn", 1) != 0;
     g_ttsPitch = RegGetStrInt(L"TtsPitch", 4);
     g_ttsRate  = RegGetStrInt(L"TtsRate", 0);
     if (g_ttsPitch < -10) g_ttsPitch = -10; if (g_ttsPitch > 10) g_ttsPitch = 10;
     if (g_ttsRate  < -10) g_ttsRate  = -10; if (g_ttsRate  > 10) g_ttsRate  = 10;
-    MailLoad();                                                // build29.9+：读邮箱账号（授权码走 DPAPI 解密）
-    g_bubbleScale = GetBubbleScaleReg();                       // build19：读取气泡停留倍率（默认标准）
-    // build29.5：音量改成 4 档（0 静音 / 1 小 / 2 中 / 3 大），喵叫 + 呼噜 + 播报统一走这一档
+    MailLoad();                                                // 读邮箱账号（授权码走 DPAPI 解密）
+    g_bubbleScale = GetBubbleScaleReg();                       // 读取气泡停留倍率（默认标准）
+    // 音量改成 4 档（0 静音 / 1 小 / 2 中 / 3 大），喵叫 + 呼噜 + 播报统一走这一档
     // 注意：这里还在素材加载之前，只读档位，缩放副本等音效加载完再建（见 LoadPurr 之后那段）
     g_volLevel = GetVolLevelReg();
     g_meowVol  = VolPercent(g_volLevel);
     g_silent   = (g_volLevel == 0);
-    g_memWarnOn = IsMemWarnOn();                               // build19：读取内存告警气泡开关
-    AppendMemLogIfMissing();                                   // build19：资源曲线基线行（验证通道通路）
-    g_quietOn = IsQuietOn();                                   // build19：夜间免打扰
+    g_memWarnOn = IsMemWarnOn();                               // 读取内存告警气泡开关
+    AppendMemLogIfMissing();                                   // 资源曲线基线行（验证通道通路）
+    g_quietOn = IsQuietOn();                                   // 夜间免打扰
     g_hotKeyOn = IsHotKey();                                   // 读取全局热键开关（默认开）
     g_autoMeowT = 300 + (rand() % 300);                        // 启动后约 9~18 秒才开始第一次自动喵叫
     // g_silent 已在上面随音量档一起置好，这里不再单独读静音键
@@ -16347,13 +16313,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     }
     // --menu：桌面"大橘菜单"快捷方式，直接弹出右键菜单面板（不用点到大橘本体）
     bool wantMenu = (argline.find(L"--menu") != std::wstring::npos);
-    bool wantClip = (argline.find(L"--clip") != std::wstring::npos);   // build22：直接打开剪贴板历史
-    bool wantSummary = (argline.find(L"--summary") != std::wstring::npos);   // build25：直接生成今日小结
-    bool wantPocket = (argline.find(L"--pocket") != std::wstring::npos);     // build25：直接打开大橘口袋
-    bool wantExport = (argline.find(L"--export") != std::wstring::npos);     // build25：直接导出真备份
-    bool wantOverview = (argline.find(L"--overview") != std::wstring::npos); // build26：今日总览（并 dump 一份文本便于自检）
-    bool wantBrowse = (argline.find(L"--browse") != std::wstring::npos);     // build28.5：直接开大橘浏览器（桌面快捷方式）
-    // build26：--import "包路径" 直接导入（跳过选文件对话框，命令行/自检用）
+    bool wantClip = (argline.find(L"--clip") != std::wstring::npos);   // 直接打开剪贴板历史
+    bool wantSummary = (argline.find(L"--summary") != std::wstring::npos);   // 直接生成今日小结
+    bool wantPocket = (argline.find(L"--pocket") != std::wstring::npos);     // 直接打开大橘口袋
+    bool wantExport = (argline.find(L"--export") != std::wstring::npos);     // 直接导出真备份
+    bool wantOverview = (argline.find(L"--overview") != std::wstring::npos); // 今日总览（并 dump 一份文本便于自检）
+    bool wantBrowse = (argline.find(L"--browse") != std::wstring::npos);     // 直接开大橘浏览器（桌面快捷方式）
+    // --import "包路径" 直接导入（跳过选文件对话框，命令行/自检用）
     std::wstring importPath;
     size_t ip = argline.find(L"--import");
     if (ip != std::wstring::npos) {
@@ -16368,7 +16334,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
             if (e2 > p2) importPath = argline.substr(p2, e2 - p2);
         }
     }
-    // build29.6：--skin-import "包路径" 静默导入皮肤包（不弹框，命令行/自检用）
+    // --skin-import "包路径" 静默导入皮肤包（不弹框，命令行/自检用）
     std::wstring skinImportPath;
     size_t sp = argline.find(L"--skin-import");
     if (sp != std::wstring::npos) {
@@ -16385,9 +16351,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     }
     // --crash-test：崩溃埋点自检开关（只对带此参数的启动生效，正常使用绝不触发）
     bool crashTest = (argline.find(L"--crash-test") != std::wstring::npos);
-    g_bootFeedPath = feedPath;                 // build21：交给消息循环起来之后的延期段
+    g_bootFeedPath = feedPath;                 // 交给消息循环起来之后的延期段
     g_bootCrashTest = crashTest;
-    g_bootBrowse = wantBrowse;                 // build28.5：--browse 首次启动也开浏览器面板
+    g_bootBrowse = wantBrowse;                 // --browse 首次启动也开浏览器面板
     // 单实例互斥：全局命名互斥，已有实例则把本次请求转交给它并退出，
     // 保证桌面永远只有一只大橘，番茄钟/投喂等状态天然一致
     HANDLE hSingleton = CreateMutexW(NULL, TRUE, L"Global\\DajuDesktopPet_Singleton");
@@ -16402,15 +16368,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
             if (wantMenu) {
                 PostMessageW(ex, WM_APP_MENU, 0, 0);   // 让运行中的大橘弹出右键菜单
             } else if (wantClip) {
-                PostMessageW(ex, WM_APP_CLIP, 0, 0);   // build22：让运行中的大橘弹出剪贴板历史
+                PostMessageW(ex, WM_APP_CLIP, 0, 0);   // 让运行中的大橘弹出剪贴板历史
             } else if (wantSummary) {
-                PostMessageW(ex, WM_APP_SUMMARY, 0, 0);   // build25
+                PostMessageW(ex, WM_APP_SUMMARY, 0, 0);
             } else if (wantPocket) {
-                PostMessageW(ex, WM_APP_POCKET, 0, 0);    // build25
+                PostMessageW(ex, WM_APP_POCKET, 0, 0);
             } else if (wantOverview) {
-                PostMessageW(ex, WM_APP_OVERVIEW, 0, 0);  // build26
+                PostMessageW(ex, WM_APP_OVERVIEW, 0, 0);
             } else if (wantBrowse) {
-                PostMessageW(ex, WM_APP_BROWSE, 0, 0);     // build28.5：--browse 让运行中的大橘开浏览器
+                PostMessageW(ex, WM_APP_BROWSE, 0, 0);     // --browse 让运行中的大橘开浏览器
             } else if (!importPath.empty()) {
                 std::wstring p = importPath;
                 COPYDATASTRUCT cds; cds.dwData = 2; cds.cbData = (int)((p.size() + 1) * 2); cds.lpData = (void*)p.c_str();
@@ -16433,14 +16399,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     if (GdiplusStartup(&g_gdiplusToken, &gsi, NULL) != Ok) return 1;
     if (!LoadAllAssets()) { MessageBoxW(NULL, L"素材加载失败，请重新安装。", L"大橘", MB_OK|MB_ICONERROR); GdiplusShutdown(g_gdiplusToken); return 1; }
     LoadMeow();
-    LoadPurr();           // build29.3：抚摸反应呼噜音效
-    // build29.5：音量档必须在音效加载之后应用，否则缩放副本拿到的是空指针（等于没调音量）
+    LoadPurr();           // 抚摸反应呼噜音效
+    // 音量档必须在音效加载之后应用，否则缩放副本拿到的是空指针（等于没调音量）
     g_volLevel = GetVolLevelReg();
     g_meowVol  = VolPercent(g_volLevel);
     g_silent   = (g_volLevel == 0);
     BuildMeowVolume();
     BuildPurrVolume();
-    {   // build29.4：恢复上次选的皮肤；皮肤目录不存在/缺帧时静默回落到内建，不弹框打断启动
+    {   // 恢复上次选的皮肤；皮肤目录不存在/缺帧时静默回落到内建，不弹框打断启动
         std::wstring sk = SkinGetSaved();
         if (!sk.empty()) {
             std::wstring err;
@@ -16448,12 +16414,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
             else { std::wstring lg = L"皮肤加载失败，回落到内建："; lg += err; LogEvent(lg); ApplySkin(L"", err); }
         } else g_skinName.clear();
     }
-    g_affSeen = AffUnlockCount();   // build29.3（3.4）：启动时把已达成的档位记为"已见"，不补发历史提示
-    LoadPomoCfg();        // build25：先读番茄钟配置（档位/累计），LoadTomatoState 要靠档位反推起点
-    LoadSummaryStat();    // build25：今日小结的喝水/久坐次数（跨天自动清零）
+    g_affSeen = AffUnlockCount();   // 启动时把已达成的档位记为"已见"，不补发历史提示
+    LoadPomoCfg();        // 先读番茄钟配置（档位/累计），LoadTomatoState 要靠档位反推起点
+    LoadSummaryStat();    // 今日小结的喝水/久坐次数（跨天自动清零）
     LoadTomatoState();   // 恢复上次未结束的番茄钟
-    LoadAlarmState();    // 2026-11-10：恢复上次保存的闹钟设置
-    BootMark(L"assets_loaded");                                // build21：素材解码耗时
+    LoadAlarmState();    // 恢复上次保存的闹钟设置
+    BootMark(L"assets_loaded");                                // 素材解码耗时
 
     WNDCLASSEXW wc = { sizeof(WNDCLASSEXW) };
     wc.style = CS_HREDRAW | CS_VREDRAW;
@@ -16519,33 +16485,33 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     AddClipboardFormatListener(hwnd);
     g_wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     TrayAdd(hwnd);                     // 托盘常驻图标：右键弹大橘菜单，退出即彻底停止
-    BootMark(L"window+tray");                                  // build21：窗口可见、托盘已注册
+    BootMark(L"window+tray");                                  // 窗口可见、托盘已注册
     if (g_hotKeyOn) RegisterDajuHotkeys(hwnd);   // 全局热键：D 菜单 / Space 停走 / N 便签 / T 待办
     LoadClip();
     RegisterShellMenu();
     g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, hInst, 0);   // 记录用户右键位置用于投喂定位
-    WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);   // build25：锁屏/解锁通知（失败不致命）
-    g_homeMax = IsHomeMaxOn();         // build20：沿用上次“大橘的家”是大面板还是小菜单
+    WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);   // 锁屏/解锁通知（失败不致命）
+    g_homeMax = IsHomeMaxOn();         // 沿用上次“大橘的家”是大面板还是小菜单
     BootMark(L"hotkey+hook ready");
-    // build21：从这里往下原本全是同步启动项（NPU 枚举、天气小条、便签、待办、问候气泡），
+    // 从这里往下原本全是同步启动项（NPU 枚举、天气小条、便签、待办、问候气泡），
     // 全跑在「窗口已显示、托盘已注册、但消息循环还没起来」的空档里，
     // 于是这段时间点托盘/按热键完全没响应。现在一律延后到消息循环起来后按消息处理。
     if (wantMenu) CreateMenuSheet({0, 0});   // "大橘菜单"快捷方式：启动后直接弹出右键菜单
     if (wantClip) CreateClipSheet();
-    if (wantPocket) CreatePocketSheet();     // build25：--pocket 直接打开口袋
-    if (wantOverview) {                      // build26：--overview 打开今日总览，并 dump 一份文本自检
+    if (wantPocket) CreatePocketSheet();     // --pocket 直接打开口袋
+    if (wantOverview) {                      // --overview 打开今日总览，并 dump 一份文本自检
         LoadTodo(); LoadAnniv();
         WriteUtf8File(DP(L"overview.txt"), BuildOverviewText());
         CreateOverviewSheet();
     }
-    if (!importPath.empty()) ImportCore(importPath, false);   // build26：--import 直接导入指定包
-    if (!skinImportPath.empty()) ImportSkinPackFile(NULL, skinImportPath, true);   // build29.6：静默导入皮肤包
-    if (wantExport) ExportBackup();                           // build26：--export 命令行直接导出（原来只解析不执行）
+    if (!importPath.empty()) ImportCore(importPath, false);   // --import 直接导入指定包
+    if (!skinImportPath.empty()) ImportSkinPackFile(NULL, skinImportPath, true);   // 静默导入皮肤包
+    if (wantExport) ExportBackup();                           // --export 命令行直接导出（原来只解析不执行）
     if (argline.find(L"--alarm-off") != std::wstring::npos) AlarmDisable();   // 自检入口：命令行停用闹钟
     // 待办是延后加载的（WM_APP_BOOTDEFER 里才 LoadTodo），这里先补读一次，否则待办统计会算成 0/0
-    if (wantSummary) { LoadTodo(); ShowTodaySummary(); }   // build25：--summary 直接生成今日小结
+    if (wantSummary) { LoadTodo(); ShowTodaySummary(); }   // --summary 直接生成今日小结
     BootMark(L"pump_start");
-    // build21：延后段从这里排进队列——消息循环一开始就处理它，托盘消息自然排在后面
+    // 延后段从这里排进队列——消息循环一开始就处理它，托盘消息自然排在后面
     PostMessageW(hwnd, WM_APP_BOOTDEFER, 0, 0);
 
     MSG msg;
@@ -16556,9 +16522,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     TrayRemove();
     if (g_uiFont) DeleteObject(g_uiFont);
     if (g_meow) delete[] g_meow;
-    if (coOwner) CoUninitialize();          // build18：与成功的 CoInitializeEx 配对
+    if (coOwner) CoUninitialize();          // 与成功的 CoInitializeEx 配对
     if (g_crashDoneEvt) CloseHandle(g_crashDoneEvt);
-    // build18 修复：退出期在 ntdll 收尾链里稳定崩（0xC0000005 write 0x24，两次同址，
+    // 修复：退出期在 ntdll 收尾链里稳定崩（0xC0000005 write 0x24，两次同址，
     // 栈为 mainCRTStartup -> exit -> ntdll）。数据（位置/便签/剪贴板/番茄）在前面都已落盘，
     // 这里直接终止进程，跳过 CRT 全局析构与 DLL 卸载链，退出干净且不再产生假崩溃记录。
     GdiplusShutdown(g_gdiplusToken);
