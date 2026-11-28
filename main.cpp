@@ -10937,8 +10937,8 @@ static void MailToggleMax(HWND hwnd, bool isView) {
     bool& flag = isView ? g_mvMax : g_mlMax;
     RECT& prev = isView ? g_mvPrev : g_mlPrev;
     RECT cur; GetWindowRect(hwnd, &cur);
-    PrepFullBg(hwnd);
     if (!flag) {
+        PrepFullBg(hwnd);                               // 只有放大需要整幅工作区底图，缩小时沿用就行
         prev = cur;
         RECT wa; WorkAreaPhysical(wa);
         flag = true;
