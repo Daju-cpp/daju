@@ -1,17 +1,17 @@
-﻿; 大橘桌面宠物 T 版 · 安装包脚本（Inno Setup 7）
+; 大橘桌面宠物 T 版 · 安装包脚本（Inno Setup 7）
 ; T 版 = 精简稳定线：不含浏览器 / AI / 保险箱，只留宠物本体
 ; 与主线安装包完全独立：AppId、安装目录、互斥名、用户数据目录、卸载项全部不同，
 ; 两个版本可以同时装在同一台机器上，互不覆盖。
 
 #define MyAppName "大橘桌面宠物 T 版本"
-#define MyAppVersion "9.0 build29.3T"
+#define MyAppVersion "9.0 build29.9T"
 #define MyAppExe "DajuT.exe"
 #define MyAppId "{{B9E4D72C-1A35-4F80-9C64-7D2E5A8B3F21}"
 
 [Setup]
 AppId={#MyAppId}
 AppName={#MyAppName}
-AppVersion=9.0 build29.3T
+AppVersion=9.0 build29.9T
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher=大橘
 DefaultDirName={code:GetDefaultDir}
@@ -25,18 +25,20 @@ PrivilegesRequiredOverridesAllowed=dialog
 Compression=lzma2/normal
 SolidCompression=yes
 OutputDir=C:\DesktopPetT\大橘附件\安装包
-OutputBaseFilename=大橘桌面宠物_T版_安装包_v9.0_build29.3T
+OutputBaseFilename=大橘桌面宠物_T版_安装包_v9.0_build29.9T
 SetupIconFile=C:\DesktopPetT\assets\daju.ico
 WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-VersionInfoVersion=9.0.29.3
+VersionInfoVersion=9.0.29.8
 VersionInfoDescription={#MyAppName} 安装程序
 VersionInfoCompany=大橘
 VersionInfoProductName={#MyAppName}
 AppMutex=Local\DajuDesktopPetT_Singleton
+; build29.9：改为开源 —— 源码 MIT，安装时展示 LICENSE（含素材范围说明），不再使用独立 EULA
+LicenseFile=C:\DesktopPetT\installer\LICENSE.txt
 
 [Languages]
 Name: "chs"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"

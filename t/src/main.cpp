@@ -1,7 +1,7 @@
 // ============================================================
-//  大橘 桌面宠物 T 版 v9.0 · build29.3T (C++ / Win32 + GDI+)
-//  【版本口径】对外显示统一为 "v9.0 · build29.3T"：面板左下角、崩溃日志里的
-//  version=v9.0-build29.3T 三处一致。下面代码注释里的 build17 / build22 / build24
+//  大橘 桌面宠物 T 版 v9.0 · build29.9T (C++ / Win32 + GDI+)
+//  【版本口径】对外显示统一为 "v9.0 · build29.8T"：面板左下角、崩溃日志里的
+//  version=v9.0-build29.8T 三处一致。下面代码注释里的 build17 / build22 / build24
 //  是"这条改动首次出现在哪一版"的溯源标记，build23h…build23r 是 build23「整治修复版」
 //  批次内的补丁序号 —— 两者都按原样保留，不随对外版本号改写，否则会丢掉改动来源。
 //  - 透明、置顶、无边框窗口；任务栏不显示图标（桌宠本体）
@@ -37,6 +37,8 @@
 #include <iphlpapi.h>
 #include <commdlg.h>
 #include <zlib.h>
+#include <dpapi.h>      // build29.7：剪贴板历史加密落盘（CryptProtectData）
+#include <cwctype>
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
@@ -475,7 +477,7 @@ static std::wstring SkinRoot();                  // 定义在 g_dataDir 就位�
 static void SkinMsg(HWND owner, bool quiet, const wchar_t* text, UINT flags);
 static void LogEvent(const std::wstring& what); // 定义在托盘区，这里前置
 // T 版（build29.3T）：从 build29.2 分出的精简稳定线 —— 不含浏览器 / AI / 保险箱，只留宠物本体
-static const wchar_t* kAppVerStr = L"v9.0 · build29.3T";
+static const wchar_t* kAppVerStr = L"v9.0 · build29.9T";
 static ULONGLONG g_pomoLastSec = (ULONGLONG)-1;   // 面板倒计时按秒重绘的节流标记
 static void SavePomoCfg();
 static void LoadPomoCfg();
@@ -2034,6 +2036,7 @@ static void PaintWeatherBar(HWND hwnd) {
         g.DrawString(L"刷新", -1, &f3, PointF((REAL)(w - 34), (REAL)(h - 15)), &ts);
     }
 
+
     HBITMAP hbmp = NULL;
     bmp.GetHBITMAP(Color(0,0,0,0), &hbmp);
     HDC mdc = CreateCompatibleDC(NULL);
@@ -2044,6 +2047,8 @@ static void PaintWeatherBar(HWND hwnd) {
     UpdateLayeredWindow(hwnd, mdc, NULL, &sz, mdc, &spt, 0, &bf, ULW_ALPHA);
     SelectObject(mdc, old); DeleteDC(mdc); DeleteObject(hbmp);
 }
+static void SetWeatherBar(bool on);
+static void DestroyWeatherBar();
 static LRESULT CALLBACK WeatherBarProc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
         case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(hwnd, &ps); EndPaint(hwnd, &ps); PaintWeatherBar(hwnd); return 0; }
@@ -3337,6 +3342,7 @@ static void CreateTodoSheet();
 // 新增：把「添加提醒」按钮里那段逻辑抽出来，回车提交也要用它（否则 Enter 只退出编辑、内容白打）
 static void TodoAddFromInput();
 static void PaintTodoMini(HWND hwnd);
+static void RemindRefreshNow();      // build29.9：待办/闹钟一变就同步刷新提醒框（定义见下方）
 
 static bool IsTodoMini() {
     HKEY k; DWORD v = 1, sz = sizeof(DWORD);
@@ -3402,6 +3408,7 @@ static void TodoMiniRefresh() {
         g_todoMiniLine[slot] = tm + L"  " + content;
     }
     if (g_todoMiniWnd && IsWindow(g_todoMiniWnd)) PaintTodoMini(g_todoMiniWnd);
+    RemindRefreshNow();
 }
 static void PaintTodoMini(HWND hwnd) {
     TracePhase(PH_BAR_PAINT);
@@ -3520,7 +3527,9 @@ static bool CreateTodoMini() {
     RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
     const int w = 380, h = 92;      // build18：与天气小条同宽（380），右边界对齐成一条
     int x = (g_todoMiniX >= 0) ? g_todoMiniX : (wa.right - w - 8);
-    int y = (g_todoMiniY >= 0) ? g_todoMiniY : (wa.bottom - 112 - h - 14);   // 默认叠在天气小条上方
+    // build29.9：待办浮窗整体下移到底部（有天气小条就贴在它上面），把上方让给新的「提醒」浮框
+    int y = (g_todoMiniY >= 0) ? g_todoMiniY
+            : (g_weatherBarOn ? (wa.bottom - 112 - 8 - h - 8) : (wa.bottom - h - 8));
     if (x + w > wa.right - 4) x = wa.right - w - 8;   // 记忆位置越界（加宽后）回拉到右对齐
     // build23p：y 也要钳制。原来只查右边越界，换分辨率或从别的机器带记忆值过来时浮窗会跑到工作区外，
     // 用户看不到浮窗，只会以为「待办浮窗没了」。
@@ -3541,6 +3550,252 @@ static void DestroyTodoMini() {
     g_todoMiniWnd = NULL;
 }
 
+// ============================================================
+//  build29.9：右下角「提醒」浮框 —— 只显示一条，取闹钟 / 待办里最早到来的那个，带剩余时间
+//  用户口径：内容是「最近的闹钟/待办倒计时」，不是喝水/久坐那种滚动文字
+// ============================================================
+static HWND g_remindWnd = NULL;
+static int  g_remindX = -1, g_remindY = -1;
+static bool g_remindDrag = false;
+static int  g_remindOffX = 0, g_remindOffY = 0;
+static int  g_remindKind = 0;            // 0 无 / 1 闹钟 / 2 待办
+static std::wstring g_remindHead;        // 例：闹钟 08:00
+static std::wstring g_remindBody = L"暂无提醒";
+static std::wstring g_remindLeft;        // 例：剩 47 分钟
+static void SetRemind(bool on);          // 定义在注册表开关那一节
+
+static void CreateTodoSheet();
+static void CreateAlarmSheet();
+static HWND CreateOverviewSheet();
+static int  AlarmDayBit(int wDayOfWeek);
+
+static bool IsLeapX(int y) { return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0); }
+static int DaysInMonthX(int y, int m) {
+    static const int d[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    return (m == 2 && IsLeapX(y)) ? 29 : d[m - 1];
+}
+// 绝对分钟数（自公元 1 年起），只用来做差值比较
+static long long AbsMinX(int y, int m, int d, int hh, int mm) {
+    long long days = 0;
+    for (int yy = 1; yy < y; yy++) days += IsLeapX(yy) ? 366 : 365;
+    for (int mm2 = 1; mm2 < m; mm2++) days += DaysInMonthX(y, mm2);
+    days += (d - 1);
+    return days * 1440LL + hh * 60 + mm;
+}
+static void RemindCompute() {
+    g_remindKind = 0; g_remindHead.clear(); g_remindLeft.clear();
+    g_remindBody = L"暂无提醒";
+    SYSTEMTIME now; GetLocalTime(&now);
+    long long nowAbs = AbsMinX(now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute);
+    long long best = -1; int kind = 0;
+    std::wstring head, body;
+
+    // 1) 闹钟：按 mode 找下一次会响的时间（一次性 / 按星期 / 工作日）
+    if (g_alarm.enabled) {
+        for (int d = 0; d <= 8; d++) {
+            int y = now.wYear, mo = now.wMonth, da = now.wDay + d;
+            while (true) { int dim = DaysInMonthX(y, mo); if (da <= dim) break; da -= dim; if (++mo > 12) { mo = 1; y++; } }
+            int wd = (now.wDayOfWeek + d) % 7;
+            if (g_alarm.mode == 1 && (g_alarm.weekmask & (1 << AlarmDayBit(wd))) == 0) continue;
+            if (g_alarm.mode == 2 && (((wd >= 1 && wd <= 5) == g_alarm.workday) == false)) continue;
+            long long abs2 = AbsMinX(y, mo, da, g_alarm.hour, g_alarm.minute);
+            if (abs2 <= nowAbs) continue;
+            if (best < 0 || abs2 < best) {
+                best = abs2; kind = 1;
+                wchar_t hb2[32]; swprintf(hb2, 32, L"闹钟 %02d:%02d", g_alarm.hour, g_alarm.minute);
+                head = hb2; body = L"该办正事了";
+            }
+            break;
+        }
+    }
+    // 2) 待办：未完成且时间在未来，取最早的一条
+    for (size_t i = 0; i < g_todoItems.size(); i++) {
+        if (TodoDone(g_todoItems[i])) continue;
+        std::wstring b = TodoBody(g_todoItems[i]);
+        if (b.size() < 12) continue;
+        int ty = 0, tm2 = 0, td = 0, th = 0, tmi = 0, okn = 1;
+        const wchar_t* p = b.c_str();
+        for (int k = 0; k < 12; k++) if (p[k] < L'0' || p[k] > L'9') { okn = 0; break; }
+        if (!okn) continue;
+        ty = (p[0]-L'0')*1000 + (p[1]-L'0')*100 + (p[2]-L'0')*10 + (p[3]-L'0');
+        tm2 = (p[4]-L'0')*10 + (p[5]-L'0'); td = (p[6]-L'0')*10 + (p[7]-L'0');
+        th  = (p[8]-L'0')*10 + (p[9]-L'0'); tmi = (p[10]-L'0')*10 + (p[11]-L'0');
+        if (tm2 < 1 || tm2 > 12 || td < 1 || td > 31 || th > 23 || tmi > 59) continue;
+        long long abs2 = AbsMinX(ty, tm2, td, th, tmi);
+        if (abs2 <= nowAbs) continue;                       // 已经过点的交给到期提醒，不在框里显示
+        if (best >= 0 && abs2 >= best) continue;
+        best = abs2; kind = 2;
+        wchar_t tb[32]; swprintf(tb, 32, L"待办 %02d-%02d %02d:%02d", tm2, td, th, tmi);
+        head = tb;
+        std::wstring content = (b.size() >= 15) ? b.substr(15) : b;
+        if (content.size() > 14) content = content.substr(0, 13) + L"…";
+        body = content.empty() ? L"待办" : content;
+    }
+    if (kind == 0) return;
+
+    long long diffMin = best - nowAbs;
+    wchar_t lb[48];
+    if (diffMin < 60) swprintf(lb, 48, L"剩 %lld 分钟", (long long)diffMin);
+    else if (diffMin < 1440) swprintf(lb, 48, L"剩 %lld 小时 %lld 分", (long long)(diffMin / 60), (long long)(diffMin % 60));
+    else swprintf(lb, 48, L"剩 %lld 天 %lld 小时", (long long)(diffMin / 1440), (long long)((diffMin % 1440) / 60));
+    g_remindKind = kind; g_remindHead = head; g_remindBody = body; g_remindLeft = lb;
+}
+static void PaintRemind(HWND hwnd) {
+    RECT rc; GetClientRect(hwnd, &rc); int w = rc.right, h = rc.bottom;
+    using namespace Gdiplus;
+    Bitmap bmp(w, h, PixelFormat32bppARGB);
+    Graphics g(&bmp);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+    g.Clear(Color(0, 0, 0, 0));
+    LinearGradientBrush bg(RectF(0, 0, (REAL)w, (REAL)h), Color(206, 44, 34, 30), Color(178, 26, 22, 26), 90.0f);
+    GraphicsPath path;
+    const int R = 16;
+    path.AddArc(0, 0, R, R, 180, 90); path.AddArc(w - R, 0, R, R, 270, 90);
+    path.AddArc(w - R, h - R, R, R, 0, 90); path.AddArc(0, h - R, R, R, 90, 90); path.CloseFigure();
+    g.FillPath(&bg, &path);
+    Pen edge(Color(120, 255, 200, 150), 1.0f);
+    g.DrawPath(&edge, &path);
+
+    SolidBrush wt(Color(255, 248, 246, 244));
+    SolidBrush st(Color(220, 236, 226, 210));
+    SolidBrush dim(Color(150, 200, 196, 190));
+    SolidBrush warn(Color(255, 255, 196, 120));
+    Font ft(L"Microsoft YaHei UI", 13, FontStyleBold, UnitPixel);
+    Font fs(L"Microsoft YaHei UI", 12, FontStyleRegular, UnitPixel);
+    Font f3(L"Microsoft YaHei UI", 10, FontStyleRegular, UnitPixel);
+
+    g.DrawString(L"提醒", -1, &ft, PointF(14, 6), &warn);
+    if (!g_remindHead.empty()) {
+        StringFormat sf; sf.SetAlignment(StringAlignmentFar);
+        RectF hr(0, 7, (REAL)(w - 14), 20);
+        g.DrawString(g_remindHead.c_str(), -1, &f3, hr, &sf, &st);
+    }
+    Pen sep(Color(72, 255, 214, 178), 1.0f);
+    g.DrawLine(&sep, 14, 26, w - 14, 26);
+    g.DrawString(g_remindBody.c_str(), -1, &fs, PointF(14, 34), &wt);
+    if (!g_remindLeft.empty()) {
+        StringFormat sf; sf.SetAlignment(StringAlignmentFar);
+        RectF lr(0, 36, (REAL)(w - 14), 20);
+        g.DrawString(g_remindLeft.c_str(), -1, &f3, lr, &sf, &warn);
+    }
+
+    HBITMAP hbmp = NULL;
+    bmp.GetHBITMAP(Color(0, 0, 0, 0), &hbmp);
+    HDC mdc = CreateCompatibleDC(NULL);
+    HBITMAP old = (HBITMAP)SelectObject(mdc, hbmp);
+    SIZE sz = { w, h }; POINT spt = { 0, 0 };
+    BLENDFUNCTION bf;
+    bf.BlendOp = AC_SRC_OVER; bf.BlendFlags = 0; bf.SourceConstantAlpha = 255; bf.AlphaFormat = AC_SRC_ALPHA;
+    UpdateLayeredWindow(hwnd, mdc, NULL, &sz, mdc, &spt, 0, &bf, ULW_ALPHA);
+    SelectObject(mdc, old); DeleteDC(mdc); DeleteObject(hbmp);
+}
+static void SaveRemindPos() {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPetT", 0, NULL, 0, KEY_WRITE, NULL, &k, NULL) == ERROR_SUCCESS) {
+        DWORD x = (DWORD)g_remindX, y = (DWORD)g_remindY;
+        RegSetValueExW(k, L"RemindX", 0, REG_DWORD, (LPBYTE)&x, sizeof(x));
+        RegSetValueExW(k, L"RemindY", 0, REG_DWORD, (LPBYTE)&y, sizeof(y));
+        RegCloseKey(k);
+    }
+}
+static void LoadRemindPos() {
+    HKEY k; DWORD x, y, sz = sizeof(DWORD);
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPetT", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        sz = sizeof(DWORD);
+        if (RegQueryValueExW(k, L"RemindX", NULL, NULL, (LPBYTE)&x, &sz) == ERROR_SUCCESS) g_remindX = (int)x;
+        sz = sizeof(DWORD);
+        if (RegQueryValueExW(k, L"RemindY", NULL, NULL, (LPBYTE)&y, &sz) == ERROR_SUCCESS) g_remindY = (int)y;
+        RegCloseKey(k);
+    }
+}
+static LRESULT CALLBACK RemindProc(HWND hwnd, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+        case WM_LBUTTONDOWN: {
+            int y = GET_Y_LPARAM(lp);
+            if (y < 26) {
+                g_remindDrag = true; SetCapture(hwnd);
+                POINT p; GetCursorPos(&p); RECT r; GetWindowRect(hwnd, &r);
+                g_remindOffX = p.x - r.left; g_remindOffY = p.y - r.top;
+            }
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            if (g_remindDrag) {
+                POINT p; GetCursorPos(&p);
+                SetWindowPos(hwnd, HWND_TOPMOST, p.x - g_remindOffX, p.y - g_remindOffY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+
+            if (g_remindDrag) {
+                g_remindDrag = false; ReleaseCapture();
+                RECT r; GetWindowRect(hwnd, &r);
+                RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
+                int w = r.right - r.left, h = r.bottom - r.top, nx = r.left, ny = r.top;
+                if (nx + w > wa.right - 4) nx = wa.right - w - 8;
+                if (nx < wa.left + 4) nx = wa.left + 8;
+                if (ny + h > wa.bottom - 4) ny = wa.bottom - h - 8;
+                if (ny < wa.top + 4) ny = wa.top + 8;
+                if (nx != r.left || ny != r.top) SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                g_remindX = nx; g_remindY = ny; SaveRemindPos();
+                return 0;
+            }
+            if (g_remindKind == 1) CreateAlarmSheet();
+            else if (g_remindKind == 2) CreateTodoSheet();
+            else CreateOverviewSheet();
+            return 0;
+        }
+        case WM_RBUTTONUP: {
+            RemindCompute(); PaintRemind(hwnd); return 0;
+        }
+        case WM_TIMER: RemindCompute(); PaintRemind(hwnd); return 0;
+        case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(hwnd, &ps); EndPaint(hwnd, &ps); PaintRemind(hwnd); return 0; }
+        case WM_DESTROY: { g_remindWnd = NULL; return 0; }
+    }
+    return DefWindowProcW(hwnd, m, wp, lp);
+}
+static bool CreateRemind() {
+    if (g_remindWnd && IsWindow(g_remindWnd)) return true;
+    WNDCLASSEXW wc = {0};
+    wc.cbSize = sizeof(wc); wc.lpfnWndProc = RemindProc; wc.hInstance = g_hInst;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW); wc.lpszClassName = L"DajuRemindWnd";
+    RegisterClassExW(&wc);
+    RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
+    const int w = 380, h = 64;
+    int gap = 8;
+    int defY;
+    if (g_todoMiniWnd && IsWindow(g_todoMiniWnd)) {
+        RECT tr; GetWindowRect(g_todoMiniWnd, &tr);
+        defY = tr.top - h - gap;
+    } else if (g_weatherBarOn) {
+        defY = wa.bottom - 112 - gap - h - gap;
+    } else {
+        defY = wa.bottom - h - gap;
+    }
+    int x = (g_remindX >= 0) ? g_remindX : (wa.right - w - gap);
+    int y = (g_remindY >= 0) ? g_remindY : defY;
+    if (x + w > wa.right - 4) x = wa.right - w - gap;
+    if (y + h > wa.bottom - 4) y = wa.bottom - h - gap;
+    if (y < wa.top + 4) y = wa.top + gap;
+    HWND wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        L"DajuRemindWnd", L"提醒浮框", WS_POPUP, x, y, w, h, NULL, NULL, g_hInst, NULL);
+    if (!wnd) return false;
+    g_remindWnd = wnd;
+    RemindCompute();
+    ShowWindow(wnd, SW_SHOWNOACTIVATE);
+    PaintRemind(wnd);
+    SetTimer(wnd, 1, 30000, NULL);
+    return true;
+}
+static void DestroyRemind() {
+    if (g_remindWnd && IsWindow(g_remindWnd)) DestroyWindow(g_remindWnd);
+    g_remindWnd = NULL;
+}
+static void RemindRefreshNow() {
+    if (g_remindWnd && IsWindow(g_remindWnd)) { RemindCompute(); PaintRemind(g_remindWnd); }
+}
 // ---------- 生日/纪念日：data\dates.dat（名称|MMDD），每日检查今天/明天 ----------
 static void LoadAnniv() {
     g_annivItems.clear();
@@ -3569,33 +3824,7 @@ static void LogEvent(const std::wstring& what);   // 定义在托盘区，这里
 static void ClipSetPaused(bool v) { g_clipPaused = v; RegSetStrInt(L"ClipPaused", v ? 1 : 0); }
 // 敏感内容识别：宁可漏存也不要把密码/密钥留在明文文件里。
 // 只对短文本（<=200 字）判定，避免把整段代码/日志误判成敏感。
-static bool LooksSensitive(const std::wstring& t) {
-    if (t.empty() || t.size() > 200) return false;
-    std::wstring lc = t;
-    for (auto& c : lc) c = (c >= L'A' && c <= L'Z') ? (wchar_t)(c + 32) : c;
-    static const wchar_t* kKeys[] = {
-        L"password", L"passwd", L"pwd=", L"密码", L"口令", L"token", L"secret",
-        L"api_key", L"apikey", L"access_key", L"private key", L"-----begin", L"验证码", L"校验码"
-    };
-    for (auto k : kKeys) if (lc.find(k) != std::wstring::npos) return true;
-    // 整串是 16~19 位纯数字：银行卡/证件号一类，不存
-    if (t.size() >= 16 && t.size() <= 19) {
-        bool allDigit = true;
-        for (auto c : t) if (c < L'0' || c > L'9') { allDigit = false; break; }
-        if (allDigit) return true;
-    }
-    // 无空格的 16 位以上字母数字混合串：像密钥/哈希，不存
-    if (t.size() >= 16 && t.size() <= 128) {
-        bool hasSpace = false, hasDigit = false, hasAlpha = false;
-        for (auto c : t) {
-            if (c == L' ') hasSpace = true;
-            else if (c >= L'0' && c <= L'9') hasDigit = true;
-            else if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z')) hasAlpha = true;
-        }
-        if (!hasSpace && hasDigit && hasAlpha) return true;
-    }
-    return false;
-}
+// build29.7：旧的 build25 判定已并入 ClipLooksSensitive，这里不再保留第二套规则
 static bool ClipFav(const std::wstring& s) { return !s.empty() && s[0] == L'\x01'; }
 static std::wstring ClipBody(const std::wstring& s) { return ClipFav(s) ? s.substr(1) : s; }
 static wchar_t ClipLc(wchar_t c) { return (c >= L'A' && c <= L'Z') ? (wchar_t)(c + 32) : c; }
@@ -3695,10 +3924,179 @@ static int ClipVisAt(int k) {                  // 第 k 个可见项 → 真实�
         }
     return -1;
 }
+// ---------- build29.7：剪贴板历史隐私加固 ----------
+// 两个问题一起修：
+//   ① clip.dat 原来是明文 UTF-8，用户复制的密码/验证码/卡号全在里面，被任何程序读到就是明文泄露；
+//   ② 这类凭证本来就不该进历史。
+// 现在：疑似凭证不再入历史；clip.dat 改成 DPAPI 密文（绑定当前 Windows 账号 + 本机，拷到别的机器解不开）。
+// 兼容：旧明文文件照常能读，第一次读完立刻重写成密文，不需要用户手动迁移。
+static const char kClipEncMagic[] = "DJENC1\n";
+static const int  kClipEncMagicLen = 7;
+
+static std::string ClipUtf8FromWide(const std::wstring& s) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), NULL, 0, NULL, NULL);
+    std::string u(n > 0 ? n : 0, '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), &u[0], n, NULL, NULL);
+    return u;
+}
+static std::wstring ClipWideFromUtf8(const std::string& u) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, u.c_str(), (int)u.size(), NULL, 0);
+    std::wstring s(n > 0 ? n : 0, L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, u.c_str(), (int)u.size(), &s[0], n);
+    return s;
+}
+static std::string ClipDpapiProtect(const std::string& plain) {
+    DATA_BLOB in = { (DWORD)plain.size(), (BYTE*)plain.data() };
+    DATA_BLOB out = { 0, NULL };
+    if (!CryptProtectData(&in, L"大橘剪贴板历史", NULL, NULL, NULL,
+                          CRYPTPROTECT_UI_FORBIDDEN, &out)) return std::string();
+    std::string r((const char*)out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return r;
+}
+static bool ClipDpapiUnprotect(const std::string& blob, std::string& plain) {
+    if (blob.empty()) return false;
+    DATA_BLOB in = { (DWORD)blob.size(), (BYTE*)blob.data() };
+    DATA_BLOB out = { 0, NULL };
+    if (!CryptUnprotectData(&in, NULL, NULL, NULL, NULL,
+                            CRYPTPROTECT_UI_FORBIDDEN, &out)) return false;
+    plain.assign((const char*)out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return true;
+}
+static std::string ReadBlobFile(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return std::string();
+    DWORD sz = GetFileSize(h, NULL);
+    std::string b(sz > 0 ? (size_t)sz : 0, '\0');
+    if (sz > 0) { DWORD rd = 0; ReadFile(h, &b[0], sz, &rd, NULL); b.resize(rd); }
+    CloseHandle(h);
+    return b;
+}
+static void WriteBlobFile(const std::wstring& path, const std::string& data) {
+    // 与 WriteUtf8File 同样的原子写：先 .tmp + Flush，再 rename，断电不留半截文件
+    std::wstring tmp = path + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, NULL,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0;
+    if (!data.empty()) WriteFile(h, data.c_str(), (DWORD)data.size(), &wr, NULL);
+    FlushFileBuffers(h);
+    CloseHandle(h);
+    MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+}
+// 疑似凭证判定：靠上下文认，不靠数字长度认。
+// 说明：验证码/口令往往带「验证码」「动态码」「OTP」等字样，这类整条拦掉；
+// 纯数字只有 15 位以上（卡号/证件号）和 18 位末位 X（身份证）才拦，
+// 手机号、订单号、取件码、金额照常进历史 —— 数字长度不能当证据，乱拦会毁掉剪贴板最常用的场景。
+// build29.8：整条就是一个 .com / .cn 网址的，不进剪贴板历史（用户口径）
+// 只判「整条只有一个 token」，句子里夹带链接照常记录，避免把正常文本一起丢掉。
+static bool ClipIsComCnUrl(const std::wstring& t) {
+    std::wstring s;
+    s.reserve(t.size());
+    for (wchar_t c : t) s.push_back((wchar_t)towlower((int)c));
+    // 去首尾空白；中间只要有空格就不是「整条一个链接」
+    size_t b = s.find_first_not_of(L" \t\r\n");
+    if (b == std::wstring::npos) return false;
+    size_t e = s.find_last_not_of(L" \t\r\n");
+    s = s.substr(b, e - b + 1);
+    if (s.find_first_of(L" \t\r\n") != std::wstring::npos) return false;
+    // 去掉包裹的引号、括号和句末标点（聊天里常见）
+    static const wchar_t* trimFront = L"\"'`“”‘’()（）<>《》【】[]「」『』";
+    static const wchar_t* trimBack  = L"\"'`“”‘’()（）<>《》【】[]「」『』.,;:!?。，、；：！？…";
+    size_t f = s.find_first_not_of(trimFront);
+    if (f == std::wstring::npos) return false;
+    size_t r = s.find_last_not_of(trimBack);
+    if (r == std::wstring::npos || r < f) return false;
+    s = s.substr(f, r - f + 1);
+
+    std::wstring host;
+    size_t scheme = s.find(L"://");
+    if (scheme != std::wstring::npos) host = s.substr(scheme + 3);
+    else host = s;
+    size_t cut = host.find_first_of(L"/?#");
+    if (cut != std::wstring::npos) host = host.substr(0, cut);
+    size_t colon = host.find(L':');                 // 去掉端口
+    if (colon != std::wstring::npos) host = host.substr(0, colon);
+
+    if (host.empty() || host.find(L'.') == std::wstring::npos) return false;
+    for (wchar_t c : host) {                        // 域名只允许字母、数字、点、短横
+        if (c == L'.' || c == L'-') continue;
+        if (c >= L'a' && c <= L'z') continue;
+        if (c >= L'0' && c <= L'9') continue;
+        return false;
+    }
+    if (host.size() >= 5 && host.compare(host.size() - 4, 4, L".com") == 0) return true;
+    if (host.size() >= 4 && host.compare(host.size() - 3, 3, L".cn") == 0) return true;
+    return false;
+}
+static bool ClipLooksSensitive(const std::wstring& t) {
+    if (ClipIsComCnUrl(t)) return true;
+    std::wstring s;
+    s.reserve(t.size());
+    for (wchar_t c : t) s.push_back((wchar_t)towlower((int)c));
+
+    static const wchar_t* kw[] = {
+        L"密码", L"口令", L"验证码", L"校验码", L"动态码", L"身份证", L"银行卡", L"卡号", L"安全码", L"私钥",
+        L"password", L"passwd", L"pwd", L"verification code", L"verify code", L"security code",
+        L"captcha", L"one-time password", L"otp", L"api key", L"apikey", L"api_key",
+        L"access token", L"access_token", L"private key", L"cvv", L"secret key", L"-----begin"
+    };
+    for (size_t i = 0; i < sizeof(kw) / sizeof(kw[0]); i++)
+        if (s.find(kw[i]) != std::wstring::npos) return true;
+
+    if (s.rfind(L"sk-", 0) == 0 || s.rfind(L"ghp_", 0) == 0 || s.rfind(L"gho_", 0) == 0 ||
+        s.rfind(L"akia", 0) == 0 || s.rfind(L"xoxb-", 0) == 0 || s.rfind(L"bearer ", 0) == 0)
+        return true;
+
+    int digits = 0;
+    bool onlyDigits = true;
+    for (wchar_t c : t) {
+        if (c == L' ' || c == L'-' || c == L'\t') continue;
+        if (c >= L'0' && c <= L'9') digits++;
+        else { onlyDigits = false; break; }
+    }
+    // 只拦超长纯数字（卡号/证件号）。手机号 11 位、订单号、取件码、金额一律放行，交给关键词规则判断
+    if (onlyDigits && digits >= 15) return true;
+    if (t.size() == 18) {                        // 身份证末位 X
+        int d = 0;
+        for (int i = 0; i < 17; i++) if (t[i] >= L'0' && t[i] <= L'9') d++;
+        if (d == 17 && (t[17] == L'x' || t[17] == L'X')) return true;
+    }
+    // 32 位以上、整串只有字母和数字（无空格无标点）：哈希 / token 一类
+    if (t.size() >= 32) {
+        bool alnumOnly = true, hasA = false, hasD = false;
+        for (wchar_t c : t) {
+            if (c >= L'0' && c <= L'9') hasD = true;
+            else if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z')) hasA = true;
+            else { alnumOnly = false; break; }
+        }
+        if (alnumOnly && hasA && hasD) return true;
+    }
+    return false;
+}
+
 static void SaveClip();   // build26：LoadClip 里的按天清理要落盘
 static void LoadClip() {
     g_clipCount = 0;
-    std::wstring s = ReadUtf8File(DP(L"clip.dat"));
+    // build29.7：clip.dat 现在是 DPAPI 密文；旧明文文件照常读，并标记稍后重写迁移
+    std::wstring s;
+    bool legacyPlain = false;
+    {
+        std::string raw = ReadBlobFile(DP(L"clip.dat"));
+        if (!raw.empty()) {
+            if ((int)raw.size() > kClipEncMagicLen && raw.compare(0, kClipEncMagicLen, kClipEncMagic) == 0) {
+                std::string plain;
+                if (ClipDpapiUnprotect(raw.substr(kClipEncMagicLen), plain))
+                    s = ClipWideFromUtf8(plain);
+                else LogEvent(L"clip: decrypt failed (other account or corrupted)");
+            } else {
+                legacyPlain = true;
+                s = ClipWideFromUtf8(raw);      // 旧版本留下的明文文件
+            }
+        }
+    }
     size_t p = 0;
     while (p < s.size() && g_clipCount < CLIP_MAX) {
         size_t e = s.find(L'\n', p);
@@ -3743,6 +4141,7 @@ static void LoadClip() {
         }
     }
     if (purged) { SaveClip(); LogEvent(L"clip: purge (keep " + std::to_wstring(CLIP_KEEP_DAYS) + L" days)"); }
+    if (legacyPlain) { SaveClip(); LogEvent(L"clip: plain file migrated to dpapi"); }   // build29.7
 }
 static void SaveClip() {
     CreateDirectoryW(g_dataDir.c_str(), NULL);
@@ -3754,7 +4153,11 @@ static void SaveClip() {
         else d += std::to_wstring(today);
         d += L'\n';
     }
-    WriteUtf8File(DP(L"clip.dat"), s);
+    // build29.7：正文改成 DPAPI 密文落盘（密文前加 "DJENC1\n" 标识，便于区分旧明文文件）
+    std::string plain = ClipUtf8FromWide(s);
+    std::string enc = ClipDpapiProtect(plain);
+    if (!enc.empty()) WriteBlobFile(DP(L"clip.dat"), std::string(kClipEncMagic, kClipEncMagicLen) + enc);
+    else WriteUtf8File(DP(L"clip.dat"), s);   // 兜底：DPAPI 不可用时不至于把历史写丢
     WriteUtf8File(DP(L"clip_day.dat"), d);        // build26：日期与历史一一对应，按天过期靠它
 }
 static void AddClip(const std::wstring& txt) {
@@ -3762,6 +4165,7 @@ static void AddClip(const std::wstring& txt) {
     while (!t.empty() && (t.back() == L'\r' || t.back() == L'\n')) t.pop_back();
     for (size_t i = 0; i < t.size(); i++) if (t[i] == L'\n') t[i] = L' ';
     if (t.empty()) return;
+    if (ClipLooksSensitive(t)) { LogEvent(L"clip: sensitive item skipped"); return; }   // build29.7：凭证类内容不入历史
     if (t.size() > CLIP_LINE_MAX) t = t.substr(0, CLIP_LINE_MAX);   // 单条超长截断
     for (int i = 0; i < g_clipCount; i++) if (ClipBody(g_clip[i]) == t) return;   // 去重（按正文比，收藏/非收藏同一条只留一份）
     // 修正（2026-11-10）：列表满 CLIP_MAX 条时，原写法 for (i = count-1; i >= 0 && i < CLIP_MAX-1; i--)
@@ -3824,36 +4228,50 @@ static std::wstring ClipRowLabel(int i) {
     if (i == g_clipCopiedRow && (GetTickCount() - g_clipCopiedTick) < 2500) tag += L"✓ 已复制 · ";
     return tag + t;
 }
+static DWORD g_clipSeqSeen = 0;   // build29.7：剪贴板序列号，防消息被合并时漏记
+static int   g_clipRetry = 0;     // build29.8：读失败时置位，定时器会再补一次
+static int   g_clipRetryN = 0;    // build29.8：连续重试次数上限，避免剪贴板长期为空时死循环
 static void PollClipboard() {   // 读取剪贴板文本并加入历史（供 WM_CLIPBOARDUPDATE 调用）
     TracePhase(PH_CLIP);
-    if (g_clipPaused) return;                                            // build25：用户手动暂停
+    // 序列号只在「真的把这次内容处理完」之后才更新：否则一旦 OpenClipboard 被别人占住读了个空，
+    // 序列号已经记成读过了，定时器就不会补读，那一条就这么丢了（实测每十几条会丢一条）。
+    if (g_clipPaused) { g_clipSeqSeen = GetClipboardSequenceNumber(); g_clipRetry = 0; return; }   // build25：用户手动暂停
     // build26：先看来源进程。密码管理器/远程桌面贴进来的东西，连格式标记都不用等，直接不记。
     std::wstring owner = ClipOwnerProc();
-    if (ClipProcBlacklisted(owner)) { ClipNoteSkip(L"proc=" + owner); return; }
+    if (ClipProcBlacklisted(owner)) { ClipNoteSkip(L"proc=" + owner); g_clipSeqSeen = GetClipboardSequenceNumber(); g_clipRetryN = 0; return; }
     // build25：尊重密码管理器等程序自己贴的「别记录我」标记：
     //   ExcludeClipboardContentFromMonitorProcessing  → 完全不入库
     //   CanIncludeInClipboardHistory = 0             → 同样不入库
     if (IsClipboardFormatAvailable(RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"))) {
         ClipNoteSkip(L"exclude-format");
+        g_clipSeqSeen = GetClipboardSequenceNumber();
+        g_clipRetryN = 0;
         return;
     }
-    if (IsClipboardFormatAvailable(CF_UNICODETEXT) == FALSE) return;
-    if (!OpenClipboard(NULL)) return;
+    if (IsClipboardFormatAvailable(CF_UNICODETEXT) == FALSE) { g_clipSeqSeen = GetClipboardSequenceNumber(); g_clipRetryN = 0; return; }
+    if (!OpenClipboard(NULL)) { g_clipRetry = 1; return; }   // 被别的程序占着，留给定时器重试
     UINT fmtHist = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
     if (fmtHist && IsClipboardFormatAvailable(fmtHist)) {
         HANDLE hh = GetClipboardData(fmtHist);
         DWORD allow = 1;
         if (hh) { DWORD* pd = (DWORD*)GlobalLock(hh); if (pd) { allow = *pd; GlobalUnlock(hh); } }
-        if (allow == 0) { CloseClipboard(); ClipNoteSkip(L"history-off"); return; }
+        if (allow == 0) { CloseClipboard(); ClipNoteSkip(L"history-off"); g_clipSeqSeen = GetClipboardSequenceNumber(); g_clipRetryN = 0; return; }
     }
     HANDLE h = GetClipboardData(CF_UNICODETEXT);
     std::wstring txt;
     if (h) {
         wchar_t* p = (wchar_t*)GlobalLock(h);
         if (p) { txt = p; GlobalUnlock(h); }
+        else { CloseClipboard(); g_clipRetry = 1; return; }
     }
     CloseClipboard();
-    if (LooksSensitive(txt)) {   // build25：像密码/密钥的，记进明文历史是不负责任的
+    if (txt.empty()) {   // 读到空的那一瞬（EmptyClipboard→SetClipboardData 的中间态）不算处理完，交给定时器再读
+        if (++g_clipRetryN > 60) { g_clipSeqSeen = GetClipboardSequenceNumber(); g_clipRetryN = 0; g_clipRetry = 0; return; }
+        g_clipRetry = 1; return;
+    }
+    g_clipRetryN = 0;
+    g_clipSeqSeen = GetClipboardSequenceNumber(); g_clipRetry = 0;
+    if (ClipLooksSensitive(txt)) {   // build29.7：统一走一套判定，命中就提示一句、不入历史
         ClipNoteSkip(L"sensitive");
         ShowBubble(L"这条像密码或密钥，我没往历史里存喵", 120);
         return;
@@ -4179,19 +4597,60 @@ static void Redraw(HWND hwnd) {    TracePhase(PH_REDRAW);
 
         // 关键性能点：源帧 512×512，实际只显示 ~200px。缩放结果由 ScaledFrame 缓存，
         // 每帧只剩一次 1:1 位图拷贝；只有投喂（要气泡 + 轻微起伏）才走实时缩放那条路。
+                // ---- build29.9：动画重做（走路循环 / 待机呼吸眨眼 / 动作切换过渡）----
+        ULONGLONG animNow = GetTickCount64();
+        static int s_lastMode = -1;
+        static ULONGLONG s_modeTick = 0;
+        if ((int)g_mode != s_lastMode) { s_lastMode = (int)g_mode; s_modeTick = animNow; }
+        static int s_nextBlink = 0, s_blinkUntil = 0;
+        double tsec = (double)(animNow % 60000ULL) / 1000.0;
         int bob = 0;
+        int rockX = 0;
         float effH = (float)size;
+        bool realScale = false;
+        int fadeA = 255;
+        {
+            ULONGLONG el = animNow - s_modeTick;
+            if (el < 220) fadeA = (int)(40 + (215 * el) / 220);
+        }
+        if (g_mode == Mode::WALK) {
+            bob   = (int)(1.8 * sin(tsec * 8.2));
+            rockX = (int)(1.2 * sin(tsec * 4.1));
+        }
         if (g_mode == Mode::IDLE && g_sitAnim >= 4) bob = g_bob;
+        if (g_mode == Mode::IDLE && !g_dragging) {
+            bob += (int)(1.6 * sin(tsec * 2.2));
+            int nowMs = (int)(animNow % 100000ULL);
+            if (s_nextBlink == 0) s_nextBlink = nowMs + 3500 + (int)(rand() % 3000);
+            if (nowMs >= s_nextBlink) { s_blinkUntil = nowMs + 110; s_nextBlink = nowMs + 3500 + (int)(rand() % 3000); }
+            if (nowMs < s_blinkUntil) { effH = (float)size * 0.86f; realScale = true; }
+        }
         if (g_mode == Mode::HAPPY && g_feedT > 0) {
             bob = (int)(2.5 * sin(g_feedT * 0.9));                      // 轻微咀嚼浮动，不再大幅跳
             effH = (float)size * (1.0f + 0.025f * (REAL)sin(g_feedT * 0.7));   // 轻微身体起伏
             if (mirror) { g.TranslateTransform((float)size, 0.0f); g.ScaleTransform(-1.0f, 1.0f); }
             RectF dest(0.0f, (float)bob + (size - effH) / 2.0f, (float)size, effH);
             g.DrawImage(src, dest, 0, 0, (float)src->GetWidth(), (float)src->GetHeight(), UnitPixel);
+        } else if (realScale) {                                        // build29.9：眨眼压扁，底边贴地
+            if (mirror) { g.TranslateTransform((float)size, 0.0f); g.ScaleTransform(-1.0f, 1.0f); }
+            RectF dest(0.0f, (float)(size - effH + bob), (float)size, effH);
+            g.DrawImage(src, dest, 0, 0, (float)src->GetWidth(), (float)src->GetHeight(), UnitPixel);
+            if (mirror) g.ResetTransform();
         } else {
             Bitmap* sc = ScaledFrame(src, size, mirror);                // 镜像与缩放都在缓存里，绘制按 1:1 走
-            Rect dst(0, bob, size, size);
-            g.DrawImage(sc, dst, 0, 0, size, size, UnitPixel);
+            Rect dst(rockX, bob, size, size);
+            if (fadeA < 254) {                                         // build29.9：动作切换淡入
+                ImageAttributes ia;
+                ColorMatrix cm = {};            // 修复：RGB 对角线必须置 1，只设 alpha 会把整只猫乘成黑色
+                cm.m[0][0] = 1.0f;
+                cm.m[1][1] = 1.0f;
+                cm.m[2][2] = 1.0f;
+                cm.m[3][3] = (float)fadeA / 255.0f;
+                ia.SetColorMatrix(&cm, ColorMatrixFlagsDefault, ColorAdjustTypeBitmap);
+                g.DrawImage(sc, dst, 0, 0, size, size, UnitPixel, &ia);
+            } else {
+                g.DrawImage(sc, dst, 0, 0, size, size, UnitPixel);
+            }
         }
         if (g_mode == Mode::HAPPY || g_bubbleT > 0) DrawBubble(g, size);   // build18：普通提醒气泡也不再被心情态挡掉
     }
@@ -4661,8 +5120,9 @@ static const std::vector<GlassCtrl>& HomeControls() {
         v.push_back({GC::CHECK, IDC_HOME_WEATHERBAR, {240,258,430,286}, L"天气小条", NULL});
         v.push_back({GC::CHECK, IDC_HOME_STICKY,     {240,296,430,324}, L"桌面便签", NULL});
         v.push_back({GC::CHECK, IDC_HOME_HOTKEY,     {240,334,430,362}, L"全局热键", NULL});
-        v.push_back({GC::CHECK, IDC_HOME_TODOMINI, {20,372,210,400}, L"待办浮窗", NULL});
-        v.push_back({GC::CHECK, IDC_HOME_SAFEMODE, {240,372,430,400}, L"安全模式", NULL});
+        v.push_back({GC::CHECK, IDC_HOME_TODOMINI, {20,372,120,400}, L"待办浮窗", NULL});
+        v.push_back({GC::CHECK, IDC_HOME_REMIND,   {126,372,236,400}, L"提醒框", NULL});
+        v.push_back({GC::CHECK, IDC_HOME_SAFEMODE, {242,372,430,400}, L"安全模式", NULL});
         v.push_back({GC::LABEL, 0, {20,414,120,438}, L"气泡停留", NULL});
         v.push_back({GC::RADIO, IDC_HOME_BUBBLE_SHORT, {140,412,218,438}, L"短", NULL});
         v.push_back({GC::RADIO, IDC_HOME_BUBBLE_NORM,  {222,412,340,438}, L"标准（推荐）", NULL});
@@ -4770,7 +5230,12 @@ static const std::vector<GlassCtrl>& HomeControls() {
         pushCard(cr, L"提醒与看护");
         v.push_back({GC::CHECK, IDC_HOME_SITREMIND, rowRect(cr, 0, 5), L"久坐提醒", NULL});
         v.push_back({GC::CHECK, IDC_HOME_WATER,     rowRect(cr, 1, 5), L"喝水提醒", NULL});
-        v.push_back({GC::CHECK, IDC_HOME_TODOMINI,  rowRect(cr, 2, 5), L"待办浮窗", NULL});
+        RECT tr2 = rowRect(cr, 2, 5);
+        int halfW = (tr2.right - tr2.left - 12) / 2;
+        RECT trL = tr2; trL.right = trL.left + halfW;
+        RECT trR = tr2; trR.left = trL.right + 12;
+        v.push_back({GC::CHECK, IDC_HOME_TODOMINI,  trL, L"待办浮窗", NULL});
+        v.push_back({GC::CHECK, IDC_HOME_REMIND,    trR, L"提醒框", NULL});
         v.push_back({GC::CHECK, IDC_HOME_QUIET,     rowRect(cr, 3, 5), L"夜间免打扰", NULL});
         v.push_back({GC::LABEL, 0, rowRect(cr, 4, 5), L"安静时段 23:00–07:00", NULL});
     }
@@ -5586,6 +6051,26 @@ static void SetWeatherBar(bool on) {
     }
 }
 
+// build29.9：提醒浮框开关（0 = 关掉不显示）
+static bool IsRemind() {
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPetT", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        wchar_t buf[16] = {0}; DWORD sz = sizeof(buf), type = 0;
+        LONG r = RegQueryValueExW(k, L"RemindOn", NULL, &type, (BYTE*)buf, &sz);
+        RegCloseKey(k);
+        if (r == ERROR_SUCCESS) return wcscmp(buf, L"1") == 0;
+    }
+    return true;   // 默认开
+}
+static void SetRemind(bool on) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPetT", 0, NULL, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
+        const wchar_t* v = on ? L"1" : L"0";
+        RegSetValueExW(k, L"RemindOn", 0, REG_SZ, (const BYTE*)v, (DWORD)((wcslen(v)+1)*sizeof(wchar_t)));
+        RegCloseKey(k);
+    }
+}
+
 // ---------- 位置记忆（重启后回到上次位置） ----------
 static void SavePetPos(int x, int y) {
     HKEY k;
@@ -6123,6 +6608,7 @@ static bool ControlChecked(int id) {
     if (id == IDC_HOME_STICKY) return IsSticky();
     if (id == IDC_HOME_HOTKEY) return IsHotKey();
     if (id == IDC_HOME_TODOMINI) return IsTodoMini();
+    if (id == IDC_HOME_REMIND) return IsRemind();
     if (id == IDC_HOME_SAFEMODE) return CrashGetInt(L"Manual", 0) == 1;
     if (id == IDC_HOME_TRAYMENU) return IsTrayMenuOn();
     if (id == IDC_HOME_BUBBLE_SHORT) return g_bubbleScale == 60;
@@ -10381,6 +10867,14 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                             UnregisterDajuHotkeys(g_hwnd);
                         }
                         break;
+                    case IDC_HOME_REMIND: {
+                        bool on = !IsRemind();
+                        SetRemind(on);
+                        if (on) { CreateRemind(); } else { DestroyRemind(); }
+                        ShowBubble(on ? L"提醒框已开" : L"提醒框已关（这里再点一下就能开回来）", 180);
+                        RenderGlassSheet(hwnd);
+                        break;
+                    }
                     case IDC_HOME_TODOMINI:
                         g_todoMiniOn = !IsTodoMini(); SetTodoMini(g_todoMiniOn);
                         if (g_todoMiniOn) { CreateTodoMini(); } else { DestroyTodoMini(); }
@@ -11379,8 +11873,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             BootMark(L"defer_weatherbar");
             g_stickyOn = IsSticky(); LoadStickyPos();
             if (g_stickyOn) CreateSticky();           // 桌面便签（默认开）
-            g_todoMiniOn = IsTodoMini(); LoadTodoMiniPos();
+            g_todoMiniOn = IsTodoMini();
+            if (RegGetStrInt(L"WidgetLayout9", 0) == 0) { g_todoMiniY = -1; g_remindY = -1; }
+            LoadTodoMiniPos();
+            LoadRemindPos();
             if (g_todoMiniOn) CreateTodoMini();       // build18：待办迷你浮窗（默认开）
+            if (IsRemind()) CreateRemind();            // build29.9：提醒浮框（显示最近闹钟/待办倒计时）
+            RegSetStrInt(L"WidgetLayout9", 1);
             BootMark(L"defer_widgets");
             HANDLE hN = CreateThread(NULL, 0, NpuThreadProc, NULL, 0, NULL);   // NPU 枚举搬到后台
             if (hN) { SetThreadPriority(hN, THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(hN); }
@@ -11395,6 +11894,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }, NULL, 0, NULL);
             }
             DoDailyGreeting();               // 启动问候 + 当日节日祝福（若为节日）
+            LoadTodo();
+            TodoMiniRefresh();
+            if (g_remindWnd && IsWindow(g_remindWnd)) { RemindCompute(); PaintRemind(g_remindWnd); }
             BootMark(L"defer_done");
             return 0;
         }
@@ -11408,6 +11910,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_CREATE: SetTimer(hwnd, TIMER_ID, TIMER_MS, NULL); SetTimer(hwnd, TIMER_MEM, 30000, NULL); SetTimer(hwnd, TIMER_FOCUS, 2000, NULL); return 0;
         case WM_TIMER:
+            // build29.7：序列号兜底 —— 系统把多条剪贴板通知合并/丢弃时（弹窗、忙时常见），内容也不会漏记
+            if (g_clipRetry || GetClipboardSequenceNumber() != g_clipSeqSeen) PollClipboard();
             if (wp == kTrayRetryId) {          // build24：托盘图标加不上时 8 秒重试，直到成功
                 if (!g_trayAdded) TrayAdd(hwnd);
                 return 0;
@@ -11694,7 +12198,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             Redraw(hwnd);
             return 0;
-        case WM_DESTROY: TrayRemove(); KillTimer(hwnd, TIMER_ID); KillTimer(hwnd, TIMER_TOUCH); KillTimer(hwnd, TIMER_MEM); KillTimer(hwnd, TIMER_FOCUS); KillTimer(hwnd, TIMER_TRAY); DestroyMiniButton(); SavePetPos((int)g_x, (int)g_y); DestroyWeatherBar(); DestroySticky(); SaveClip(); RemoveClipboardFormatListener(hwnd); BrowserFlushAll(); if (g_tempQuit) SetEvent(g_tempQuit); PostQuitMessage(0); return 0;
+        case WM_DESTROY: TrayRemove(); KillTimer(hwnd, TIMER_ID); KillTimer(hwnd, TIMER_TOUCH); KillTimer(hwnd, TIMER_MEM); KillTimer(hwnd, TIMER_FOCUS); KillTimer(hwnd, TIMER_TRAY); DestroyMiniButton(); SavePetPos((int)g_x, (int)g_y); DestroyRemind(); DestroyWeatherBar(); DestroySticky(); SaveClip(); RemoveClipboardFormatListener(hwnd); BrowserFlushAll(); if (g_tempQuit) SetEvent(g_tempQuit); PostQuitMessage(0); return 0;
         case WM_CLOSE: DestroyWindow(hwnd); return 0;
         case WM_CLIPBOARDUPDATE: PollClipboard(); return 0;
     }
@@ -11825,7 +12329,7 @@ static DWORD WINAPI CrashWriterThread(LPVOID) {
     wchar_t line[1024];
 
     line[0] = 0; wcat(line, L"Daju Desktop Pet crash log"); WLineFile(name, line);
-    line[0] = 0; wcat(line, L"version=v9.0-build29.3T"); WLineFile(name, line);
+    line[0] = 0; wcat(line, L"version=v9.0-build29.9T"); WLineFile(name, line);
 
     line[0] = 0;
     wcat(line, L"time="); wdec(line, st.wYear); wch(line, L'-');

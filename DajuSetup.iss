@@ -1,21 +1,16 @@
-; DajuSetup.iss - Inno Setup 7 script for the main build.
-; Installs Daju.exe plus the bundled WebView2 runtime; uninstall removes the install
-; record and shortcuts while user data (%LOCALAPPDATA%\DajuPet) can be kept.
-; The slim line uses its own script, t/DajuSetupT.iss, with a separate AppId.
-
 ; 大橘桌面宠物 · 安装包脚本（Inno Setup 7）
 ; 为所有用户安装 → 默认 C:\DesktopPet；仅为我安装 → 默认 用户目录\DesktopPet（向导里都能改）
 ; 自带 WebView2 固定版内核，装完不依赖系统 WebView2
 
 #define MyAppName "大橘桌面宠物"
-#define MyAppVersion "9.0 build29.2"
+#define MyAppVersion "9.0 build29.9"
 #define MyAppExe "Daju.exe"
 #define MyAppId "{{A7F3C21B-9D4E-4C6A-8B52-3E1D0F9C7A11}"
 
 [Setup]
 AppId={#MyAppId}
 AppName={#MyAppName}
-AppVersion=9.0 build29.2
+AppVersion=9.0 build29.9
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher=大橘
 DefaultDirName={code:GetDefaultDir}
@@ -29,18 +24,20 @@ PrivilegesRequiredOverridesAllowed=dialog
 Compression=lzma2/normal
 SolidCompression=yes
 OutputDir=C:\DesktopPet\大橘附件\安装包
-OutputBaseFilename=大橘桌面宠物_安装包_v9.0_build29.2
+OutputBaseFilename=大橘桌面宠物_安装包_v9.0_build29.9
 SetupIconFile=C:\DesktopPet\assets\daju.ico
 WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-VersionInfoVersion=9.0.29.2
+VersionInfoVersion=9.0.29.8
 VersionInfoDescription={#MyAppName} 安装程序
 VersionInfoCompany=大橘
 VersionInfoProductName={#MyAppName}
 AppMutex=Local\DajuDesktopPet_Singleton
+; build29.9：改为开源 —— 源码 MIT，安装时展示 LICENSE（含素材范围说明），不再使用独立 EULA
+LicenseFile=C:\DesktopPet\installer\LICENSE.txt
 
 [Languages]
 Name: "chs"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"

@@ -1,4 +1,4 @@
-#ifndef RESOURCE_H
+﻿#ifndef RESOURCE_H
 #define RESOURCE_H
 
 // 图标
@@ -261,6 +261,22 @@
 #define IDC_VOL_ROW2      3212  // 中等
 #define IDC_VOL_ROW3      3213  // 大声
 #define IDC_VOL_CLOSE     3214  // 关闭音量小窗
+// build29.9+：人声播报（SAPI）小窗
+#define IDM_VOICE         240   // 大橘菜单 → 人声播报（开关 + 音色设置入口）
+#define IDC_VOICE_TOGGLE  3220  // 人声播报 开 / 关
+#define IDC_VOICE_ROW0    3221  // 系统音色第 1 个（点击即选，自动试听）
+#define IDC_VOICE_ROW1    3222
+#define IDC_VOICE_ROW2    3223
+#define IDC_VOICE_ROW3    3224
+#define IDC_VOICE_ROW4    3225
+#define IDC_VOICE_PITCH_LO 3226 // 音调：低 / 中 / 高
+#define IDC_VOICE_PITCH_MID 3227
+#define IDC_VOICE_PITCH_HI 3228
+#define IDC_VOICE_RATE_LO 3229  // 语速：慢 / 中 / 快
+#define IDC_VOICE_RATE_MID 3230
+#define IDC_VOICE_RATE_HI 3231
+#define IDC_VOICE_PREVIEW 3232  // 试听当前音色
+#define IDC_VOICE_CLOSE   3233  // 关闭语音小窗
 #define IDM_VOL0          236   // （保留，供内部映射用）
 #define IDM_VOL1          237
 #define IDM_VOL2          238
@@ -293,5 +309,77 @@
 #define IDC_BR_SEARCH      1144  // 右侧搜索框回车（只用默认搜索引擎）
 #define IDC_BR_MORE        1145  // 最右侧「…」：弹出功能面板
 #define IDC_BR_SEARCHFOCUSURL 1146  // 网址框空白处点击：聚焦网址框
-#define IDC_BR_STAR        1147  // 网址框左侧星标：一键加入收藏夹
+#define IDC_BR_STAR        1147  // 网址框左侧星标：一键加入收藏夹// 大橘邮箱（build29.9+）：IMAP 收信提醒
+#define IDM_MAIL          241   // 大橘菜单 → 大橘邮箱
+#define IDC_MAIL_ADDR     3240
+#define IDC_MAIL_PASS     3241
+#define IDC_MAIL_HOST     3242
+#define IDC_MAIL_PORT     3243
+#define IDC_MAIL_TOGGLE   3244
+#define IDC_MAIL_CHECK    3245
+#define IDC_MAIL_SAVE     3246
+#define IDC_MAIL_STATUS   3247
+#define IDC_MAIL_LAST     3248
+#define IDC_MAIL_CLOSE    3249// 一句话速记窗（build29.9+）：Ctrl+Alt+Q 弹出
+// 大橘邮箱服务商预设与 SMTP 字段（build29.9+ 第二轮）
+#define IDC_MAIL_P_QQ     3260
+#define IDC_MAIL_P_163    3261
+#define IDC_MAIL_P_126    3262
+#define IDC_MAIL_P_OL     3263
+#define IDC_MAIL_P_GMAIL  3264
+#define IDC_MAIL_P_CUSTOM 3265
+#define IDC_MAIL_SMTP     3266
+#define IDC_MAIL_SMTP_PORT 3267
+#define IDC_QUICK_TEXT    3250
+#define IDC_QUICK_STICKY  3251
+#define IDC_QUICK_TODO    3252
+#define IDC_QUICK_CLOSE   3253
+// 大橘邮箱 · 邮件列表窗与读信窗（build29.9+ 第四轮）
+#define IDM_WEBMODE       242   // 大橘菜单 → 网页跳转：大橘内部浏览器（默认）/ 系统默认浏览器
+#define IDC_MAIL_LIST     3268  // 邮箱面板 → 看邮件（打开邮件列表窗）
+#define IDC_ML_ROW0       3400  // 列表中一行一封（3400..3411；原先 3280 段与标题/状态/刷新 撞号，已挪开）
+#define IDC_ML_ROWMAX     8
+#define IDC_ML_STATUS     3290
+#define IDC_ML_TITLE      3289  // 列表窗标题（带当前账户名）
+#define IDC_ML_REFRESH    3291
+#define IDC_ML_CLOSE      3292
+#define IDC_MV_TITLE      3300
+#define IDC_MV_HEAD       3301
+#define IDC_MV_TEXT       3302
+#define IDC_MV_UP         3303
+#define IDC_MV_DOWN       3304
+#define IDC_MV_COPY       3305
+#define IDC_MV_BACK       3306
+#define IDC_MV_CLOSE      3307
+#define IDC_MV_LINK0      3308  // 正文里抽出来的网址（最多 3 个，点一下按设置跳转）
+#define IDC_MV_LINK1      3309
+#define IDC_MV_LINK2      3310
+// build29.9+ 第五轮：两个邮件窗口改成真窗口（自绘三钮 / 拖动 / 边缘缩放）
+#define IDC_MV_MIN        3311
+#define IDC_MV_MAX        3312
+#define IDC_ML_MIN        3293
+#define IDC_ML_MAX        3294
+#define IDC_ML_ROWMAX2    12    // 窗口拉高后最多铺 12 行
+#define IDC_ML_SPAMSHOW   3295  // 列表窗：显示/隐藏被判为广告的邮件
+// 多邮箱账户（最多 3 个）
+#define IDC_MAIL_ACC0     3320
+#define IDC_MAIL_ACC1     3321
+#define IDC_MAIL_ACC2     3322
+#define IDC_MAIL_ACCDEL   3323
+#define IDC_MAIL_ACCREST  3324  // 邮箱面板：恢复上一次删掉的账户（删除前自动备份）
+// 广告邮件自动拦截
+#define IDC_MAIL_SPAM     3330  // 邮箱面板：广告拦截开关
+#define IDC_MAIL_SPAMAPI  3331  // 邮箱面板：接入 AI 过滤（需 API Key）
+// build29.9+ 第六轮：大橘邮箱主窗三个页签（看邮箱 / 发邮件 / 设置）
+#define IDC_MAILTAB_LIST  3413
+#define IDC_MAILTAB_COMP  3414
+#define IDC_MAILTAB_SET   3415
+#define IDC_MC_TO         3416  // 发邮件：收件人
+#define IDC_MC_SUBJ       3417  // 发邮件：主题
+#define IDC_MC_BODY       3418  // 发邮件：正文
+#define IDC_MC_SEND       3419  // 发邮件：发送
+#define IDC_MC_STATUS     3420  // 发邮件：状态行
 #endif
+
+
+
