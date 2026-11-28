@@ -6,7 +6,7 @@ This directory holds the **pet-only** build of Daju. The browser sheet, the AI p
 
 | Item | Main build (repo root) | DajuT (this directory) |
 | --- | --- | --- |
-| Version | `v9.0 · build29.2` | `v9.0 · build29.3T` |
+| Version | `v9.0 · build29.9` | `v9.0 · build29.9T` |
 | Binary | `Daju.exe` | `DajuT.exe` |
 | Browser / AI / vault | present | unreachable at runtime |
 | Registry root | `HKCU\Software\DajuPet` | `HKCU\Software\DajuPetT` |

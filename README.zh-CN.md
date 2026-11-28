@@ -2,7 +2,7 @@
 
 一只住在桌面上的小橘猫。外壳是纯 Win32 + C++17 + GDI 双缓冲自绘，浏览器面板是真 WebView2 窗口，AI 面板可接本地模型或云端接口。
 
-当前版本 **v9.0 · build29.2**（FileVersion `9.0.29.2`）。
+当前版本 **v9.0 · build29.9**（FileVersion `9.0.29.9`）。
 
 英文说明见 [README.md](README.md)。
 
@@ -21,8 +21,8 @@
 
 仓库里是两条可以同时运行的线：
 
-- **主线**（仓库根目录）：`Daju.exe`，`v9.0 · build29.2`，含浏览器 / AI / 保险箱
-- **T 版**（`t/`）：`DajuT.exe`，`v9.0 · build29.3T`，只留宠物本体——浏览器、AI、保险箱运行期不可达，注册表根键换成 `DajuPetT`、独立互斥名、独立热键（`Ctrl+Alt+Shift+…`）
+- **主线**（仓库根目录）：`Daju.exe`，`v9.0 · build29.9`，含浏览器 / AI / 保险箱
+- **T 版**（`t/`）：`DajuT.exe`，`v9.0 · build29.9T`，只留宠物本体——浏览器、AI、保险箱运行期不可达，注册表根键换成 `DajuPetT`、独立互斥名、独立热键（`Ctrl+Alt+Shift+…`）
 
 两条线互不替换。做法说明、构建步骤、为什么「裁剪到运行时不可达」而不是逐行删代码，见 [`t/README.zh-CN.md`](t/README.zh-CN.md)。
 
@@ -81,7 +81,7 @@ $inc = 'toolchain\webview2\pkg\build\native\include'
 
 升级版本必须同步三处，否则程序里写着新版本、exe 属性里还是旧的：
 
-1. `src/main.cpp`：`kAppVerStr`（如 `v9.0 · build29.2`）与文件头注释
+1. `src/main.cpp`：`kAppVerStr`（如 `v9.0 · build29.9`）与文件头注释
 2. `src/app.rc`：VERSIONINFO 四段数字（`9,0,29,2`）、`FileVersion`、`ProductVersion`
 3. `DajuSetup.iss`：`MyAppVersion`、`AppVersion`、`OutputBaseFilename`、`VersionInfoVersion`
 

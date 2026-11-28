@@ -2,7 +2,7 @@
 
 A small orange tabby that lives on your desktop. The shell is plain Win32 drawn in C++17 with GDI double buffering; the browser panel is a real WebView2 sheet, and the AI panel talks either to a local model endpoint or to a cloud API.
 
-**Current version:** `v9.0 · build29.2` (FileVersion `9.0.29.2`)
+**Current version:** `v9.0 · build29.9` (FileVersion `9.0.29.9`)
 
 ## Highlights
 
@@ -29,8 +29,8 @@ This repository holds the **source layer only**. Installers (about 230 MB), the 
 
 The repository carries two lines that are meant to run side by side:
 
-- **Main line** (repository root) — `Daju.exe`, `v9.0 · build29.2`, browser / AI / vault included
-- **T line** (`t/`) — `DajuT.exe`, `v9.0 · build29.3T`, pet only: browser, AI and vault are unreachable at runtime, with its own registry root (`DajuPetT`), its own mutex and its own hotkeys (`Ctrl+Alt+Shift+…`)
+- **Main line** (repository root) — `Daju.exe`, `v9.0 · build29.9`, browser / AI / vault included
+- **T line** (`t/`) — `DajuT.exe`, `v9.0 · build29.9T`, pet only: browser, AI and vault are unreachable at runtime, with its own registry root (`DajuPetT`), its own mutex and its own hotkeys (`Ctrl+Alt+Shift+…`)
 
 Neither replaces the other. Details, build steps and the reason each feature is cut at runtime rather than deleted: [`t/README.md`](t/README.md).
 
@@ -90,7 +90,7 @@ $inc = 'toolchain\webview2\pkg\build\native\include'
 
 A version bump has to touch three places, or the about box and the exe file properties will disagree:
 
-1. `src/main.cpp` — `kAppVerStr` (for example `v9.0 · build29.2`) and the file header comment
+1. `src/main.cpp` — `kAppVerStr` (for example `v9.0 · build29.9`) and the file header comment
 2. `src/app.rc` — the four-part VERSIONINFO tuple (`9,0,29,2`), `FileVersion`, `ProductVersion`
 3. `DajuSetup.iss` — `MyAppVersion`, `AppVersion`, `OutputBaseFilename`, `VersionInfoVersion`
 

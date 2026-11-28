@@ -8,7 +8,7 @@
 
 | 项目 | 主线（根目录） | T 版（本目录） |
 | --- | --- | --- |
-| 版本串 | v9.0 · build29.2 | v9.0 · build29.3T |
+| 版本串 | v9.0 · build29.9 | v9.0 · build29.9T |
 | 产物 | `Daju.exe` | `DajuT.exe` |
 | 浏览器 / AI / 保险箱 | 有 | 运行期不可达 |
 | 注册表根键 | `HKCU\Software\DajuPet` | `HKCU\Software\DajuPetT` |

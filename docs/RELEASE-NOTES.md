@@ -1,5 +1,20 @@
 # Release notes
 
+## v9.0 · build29.9 — 2026-11-28 (main line)
+
+Mail module hardened; no feature was added to the pet itself.
+
+- **Async mail job.** IMAP check / list / send now run on a worker (`MailJob`, `WM_APP_MAILJOB`) with an interlocked guard, so exactly one network task runs at a time and the UI never blocks.
+- **STARTTLS on 143.** `Tls::connect()` branches by port: 993 handshakes directly, other ports greet in plain text, issue `a0 STARTTLS`, verify `OK`, clear the buffer and upgrade. Verified against 163 on both 993 and 143.
+- **Tighter timeouts.** 12 s per socket read/write, 45 s hard cap per IMAP session (`Tls::deadline`), `curl --max-time 30` and a 35 s wait for the child process.
+- **Readable send failures.** Errors are mapped from the curl output (bad authorization code, DNS failure, recipient rejected, server too slow) and fall back to the exit code only when nothing matches.
+- **Two real bugs fixed.** A cold start with cached mail showed the empty-state hint under a non-empty list; the status strip clipped long messages at the window edge.
+
+## v9.0 · build29.9T — 2026-11-25 (slim stable line)
+
+- T line rebuilt on the same source baseline; installer reissued as `DajuSetupT_v9.0_build29.9T.exe`.
+- Skin panel / import / switch carried over from the main line; runtime feature cuts unchanged.
+
 ## v9.0 · build29.3T — 2026-11-22 (slim stable line)
 
 A second, independent line lives in `t/`: the pet only. The browser sheet, the AI panel and the password vault are unreachable at runtime, yet `browser.cpp` still compiles — nothing was deleted line by line.
