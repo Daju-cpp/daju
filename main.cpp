@@ -479,6 +479,7 @@ static int g_weatherLastHour = -1;      // 上次播报的小时（-1=首次立�
 #define WM_APP_NPU        (WM_APP + 11)  // NPU 探测线程结果（lParam=new std::wstring）
 #define WM_APP_BOOTDEFER  (WM_APP + 12)  // 消息循环起来之后再做的启动项
 #define WM_APP_VISHEAL    (WM_APP + 13)  // 主窗被面板 SW_HIDE 后无人恢复时，由自检兜底显示
+#define WM_APP_MAILJOB    (WM_APP + 20)  // 邮件后台任务完成（lParam = new MailJob*，界面线程回收）
 static HWND g_weatherBar = NULL;        // 天气小条窗口
 static std::wstring g_barTemp, g_barHum, g_barUV, g_barDesc;   // 小条数据
 static std::vector<int> g_barHours, g_barTemps;                // 24 小时折线（整点小时 + 温度）
@@ -7825,6 +7826,21 @@ static bool SpeakSay(const std::wstring& text, bool force) {
 static ULONGLONG    g_mailNext   = 0;     // 下次自动检查时刻（GetTickCount64）
 static std::wstring g_mailSig;            // 上次新邮件指纹（发件人|主题）
 static bool g_mailBusy = false;
+// 邮件网络任务一律丢给工作线程，界面线程只负责起任务和收结果
+struct MailJob {
+    int kind = 0;                    // 1 = 检查未读，2 = 拉列表，3 = 发信
+    bool manual = false;
+    std::wstring host, addr, pass, smtpHost, to, subj, body;
+    int port = 993, smtpPort = 465;
+    bool ok = false;
+    std::wstring err;
+    std::vector<std::wstring> uids;
+    std::vector<std::string> raws;
+};
+static bool MailJobStart(MailJob* j);
+static void MailCheckApply(MailJob* j);
+static void MailListApply(MailJob* j);
+static void MailSendApply(MailJob* j);
 static HWND g_mailWnd  = NULL;
 
 static std::string MailToHex(const BYTE* p, DWORD n) {
@@ -8146,48 +8162,26 @@ static void MailLoad() {
     g_mailSpamHide = RegGetStrInt(L"SpamHide", 1) != 0;
 }
 // 真正去拉一次：未读邮件数 + 最新一封的发件人/主题
-static void MailCheck(bool manual) {
-    if (g_mailBusy) return;
-    if (g_mailAddr.empty() || g_mailPass.empty() || g_mailHost.empty()) {
-        g_mailStatus = L"还没填全：地址 / 授权码 / 服务器";
-        if (g_mailWnd) RenderGlassSheet(g_mailWnd);
-        if (manual) ShowBubble(L"先在面板里把邮箱地址和授权码填上", 130);
-        g_mailNext = GetTickCount64() + 60000ULL;
-        return;
-    }
-    g_mailBusy = true;
-    // 第八轮：收信改走自带 IMAP（能发 ID 命令，网易系不再报 67）
-    std::vector<std::wstring> chkUids;
-    std::vector<std::string> chkRaws;
-    std::wstring chkErr;
-    bool okCheck = ImapFetchRecent(g_mailHost, g_mailPort, g_mailAddr, g_mailPass, true, 30, &chkUids, &chkRaws, &chkErr);
-    g_mailBusy = false;
-
+static void MailCheckApply(MailJob* j) {
     time_t now = time(NULL); struct tm* lt = localtime(&now);
     wchar_t tb[32]; swprintf(tb, 32, L"%02d:%02d", lt ? lt->tm_hour : 0, lt ? lt->tm_min : 0);
     std::wstring tm = tb;
 
-    if (!okCheck) {
-        g_mailStatus = L"检查失败：" + chkErr + L"（" + tm + L"）";
+    if (!j->ok) {
+        g_mailStatus = L"检查失败：" + j->err + L"（" + tm + L"）";
         BootMark(L"mail_fail_imap");
     } else {
-        int cnt = (int)chkRaws.size();
-        std::wstring lastFrom, lastSubj;
+        int cnt = (int)j->raws.size();
         if (cnt > 0) {
-            lastFrom = MailHeadValue(chkRaws.back(), "From");
-            lastSubj = MailHeadValue(chkRaws.back(), "Subject");
-        }
-        if (cnt > 0) {
+            std::wstring lastFrom = MailHeadValue(j->raws.back(), "From");
+            std::wstring lastSubj = MailHeadValue(j->raws.back(), "Subject");
             g_mailStatus = std::wstring(L"未读 ") + std::to_wstring(cnt) + L" 封（检查于 " + tm + L"）";
-            std::wstring nm = MailFromName(lastFrom);
-            g_mailLast = L"最新：" + MailCut(nm, 18) + L" · " + MailCut(lastSubj.empty() ? L"(无主题)" : lastSubj, 26);
+            g_mailLast = L"最新：" + MailCut(MailFromName(lastFrom), 18) + L" · " + MailCut(lastSubj.empty() ? L"(无主题)" : lastSubj, 26);
             std::wstring sig = lastFrom + L"|" + lastSubj;
             if (sig != g_mailSig) {
                 g_mailSig = sig;
                 if (g_mailOn) {
-                    std::wstring say = L"你有新邮件，来自" + MailCut(MailFromName(lastFrom), 12)
-                                     + L"，主题是" + MailCut(lastSubj, 30);
-                    SpeakSay(say, false);
+                    SpeakSay(L"你有新邮件，来自" + MailCut(MailFromName(lastFrom), 12) + L"，主题是" + MailCut(lastSubj, 30), false);
                     ShowBubble(L"📮 新邮件：" + MailCut(lastSubj.empty() ? L"(无主题)" : lastSubj, 24), 150);
                     BootMark(L"mail_new");
                 }
@@ -8199,6 +8193,24 @@ static void MailCheck(bool manual) {
         BootMark(L"mail_ok");
     }
     g_mailNext = GetTickCount64() + 300000ULL;   // 5 分钟后再自动看一眼
+    if (g_mailWnd) RenderGlassSheet(g_mailWnd);
+}
+static void MailCheck(bool manual) {
+    if (g_mailBusy) return;
+    if (g_mailAddr.empty() || g_mailPass.empty() || g_mailHost.empty()) {
+        g_mailStatus = L"还没填全：地址 / 授权码 / 服务器";
+        if (g_mailWnd) RenderGlassSheet(g_mailWnd);
+        if (manual) ShowBubble(L"先在面板里把邮箱地址和授权码填上", 130);
+        g_mailNext = GetTickCount64() + 60000ULL;
+        return;
+    }
+    MailJob* j = new MailJob;
+    j->kind = 1;
+    j->manual = manual;
+    j->host = g_mailHost; j->port = g_mailPort; j->addr = g_mailAddr; j->pass = g_mailPass;
+    if (!MailJobStart(j)) { if (manual) ShowBubble(L"上一件邮件的事还没做完，稍等一下", 110); return; }
+    g_mailBusy = true;
+    g_mailStatus = L"正在检查未读…";
     if (g_mailWnd) RenderGlassSheet(g_mailWnd);
 }
 static void MailTick() {   // 挂在主定时器上，靠时间戳节流，不额外开定时器
@@ -8566,46 +8578,28 @@ static void MailParseUidList(const std::string& raw, std::vector<std::wstring>& 
     }
 }
 // 拉一次列表：SEARCH → 逐封整封 → 存缓存
-static void MailListRefresh(bool manual) {
-    if (g_mailFetching) return;
-    if (g_mailAddr.empty() || g_mailPass.empty() || g_mailHost.empty()) {
-        g_mailListMsg = L"还没填全：先在大橘邮箱面板填邮箱地址和授权码";
-        if (g_mailListWnd) RenderGlassSheet(g_mailListWnd);
-        if (manual) ShowBubble(L"先把邮箱地址和授权码填上", 130);
-        return;
-    }
-    g_mailFetching = true;
-    g_mailListMsg = L"正在连服务器拉最近邮件…（最多十几秒）";
-    if (g_mailListWnd) RenderGlassSheet(g_mailListWnd);
-
-    // 第八轮：一次连接把自己拉完（自带 IMAP，能发 ID，网易也能收）
-    std::vector<std::wstring> uids;
-    std::vector<std::string> raws;
-    std::wstring ierr;
-    bool okList = ImapFetchRecent(g_mailHost, g_mailPort, g_mailAddr, g_mailPass, false, IDC_ML_ROWMAX, &uids, &raws, &ierr);
-    if (!okList) {
-        g_mailListMsg = L"拉取失败：" + ierr;
-        g_mailFetching = false;
+static void MailListApply(MailJob* j) {
+    if (!j->ok) {
+        g_mailListMsg = L"拉取失败：" + j->err;
         if (g_mailListWnd) RenderGlassSheet(g_mailListWnd);
         return;
     }
-    if (raws.empty()) {
+    if (j->raws.empty()) {
         g_mailListMsg = L"信箱是空的（一封都没有）";
-        g_mailFetching = false;
         if (g_mailListWnd) RenderGlassSheet(g_mailListWnd);
         return;
     }
 
     g_mailItems.clear();
     int fail = 0;
-    for (size_t k = 0; k < raws.size(); ++k) {         // 服务器端已经按「新→旧」返回
-        std::string msg = raws[k];
+    for (size_t k = 0; k < j->raws.size(); ++k) {          // 服务器端已经按「新→旧」返回
+        std::string msg = j->raws[k];
         if (msg.empty()) { ++fail; continue; }
         std::string head, body;
         MailSplitHead(msg, head, body);
         auto fs = MailHeadFields(head);
         MailItem it;
-        it.uid = uids[k];
+        it.uid = j->uids[k];
         it.from = MailHeadText(MailFieldOf(fs, "from"));
         it.subj = MailHeadText(MailFieldOf(fs, "subject"));
         it.date = MailHeadText(MailFieldOf(fs, "date"));
@@ -8615,14 +8609,13 @@ static void MailListRefresh(bool manual) {
         if (txt.empty()) txt = L"（这封没有可显示的纯文本正文，可能是图片或附件邮件）";
         it.body = txt;
         it.bodyLoaded = true;
-        it.spam = MailSpamJudge(it.from, it.subj, txt);   // 第五轮：拉下来就判一次，列表里标 [广告]
+        it.spam = MailSpamJudge(it.from, it.subj, txt);     // 拉下来就判一次，列表里标 [广告]
         g_mailItems.push_back(it);
         EnsureDirPath(MailAccDir(g_mailAcc) + L"mailbody\\");
         WriteUtf8File(MailBodyPath(it.uid), txt);
     }
     if (g_mailItems.empty()) {
         g_mailListMsg = L"拉取失败：一封都没取到（" + std::to_wstring(fail) + L" 封出错）";
-        g_mailFetching = false;
         if (g_mailListWnd) RenderGlassSheet(g_mailListWnd);
         return;
     }
@@ -8631,9 +8624,26 @@ static void MailListRefresh(bool manual) {
     wchar_t tb[32]; swprintf(tb, 32, L"%02d:%02d", st.wHour, st.wMinute);
     g_mailListMsg = L"最近 " + std::to_wstring(g_mailItems.size()) + L" 封（" + tb + L" 拉的）";
     if (fail) g_mailListMsg += L"，另有 " + std::to_wstring(fail) + L" 封出错";
-    g_mailFetching = false;
     BootMark(L"mail_list_ok");
-    if (manual) ShowBubble(L"邮件拉好了，点一封看全文", 130);
+    if (j->manual) ShowBubble(L"邮件拉好了，点一封看全文", 130);
+    if (g_mailListWnd) RenderGlassSheet(g_mailListWnd);
+}
+// 拉一次列表：网络部分在工作线程，解析与落盘回到界面线程
+static void MailListRefresh(bool manual) {
+    if (g_mailFetching) return;
+    if (g_mailAddr.empty() || g_mailPass.empty() || g_mailHost.empty()) {
+        g_mailListMsg = L"还没填全：先在大橘邮箱面板填邮箱地址和授权码";
+        if (g_mailListWnd) RenderGlassSheet(g_mailListWnd);
+        if (manual) ShowBubble(L"先把邮箱地址和授权码填上", 130);
+        return;
+    }
+    MailJob* j = new MailJob;
+    j->kind = 2;
+    j->manual = manual;
+    j->host = g_mailHost; j->port = g_mailPort; j->addr = g_mailAddr; j->pass = g_mailPass;
+    if (!MailJobStart(j)) { if (manual) ShowBubble(L"上一件邮件的事还没做完，稍等一下", 110); return; }
+    g_mailFetching = true;
+    g_mailListMsg = L"正在后台拉最近邮件…（界面不用等）";
     if (g_mailListWnd) RenderGlassSheet(g_mailListWnd);
 }
 // ---------- 发邮件（SMTP 走 curl，和收信共用同一套账号/授权码） ----------
@@ -8648,8 +8658,10 @@ static std::string MailB64Enc(const std::string& in) {
     while (out.size() % 4) out.push_back('=');
     return out;
 }
-static bool MailSend(const std::wstring& to, const std::wstring& subj, const std::wstring& body, std::wstring& why) {
-    if (g_mailAddr.empty() || g_mailPass.empty() || g_mailSmtpHost.empty()) {
+static bool MailSend(const std::wstring& fromAddr, const std::wstring& pass,
+                     const std::wstring& smtpHost, int smtpPort,
+                     const std::wstring& to, const std::wstring& subj, const std::wstring& body, std::wstring& why) {
+    if (fromAddr.empty() || pass.empty() || smtpHost.empty()) {
         why = L"先在「设置」页填好邮箱地址、授权码和 SMTP 服务器（填完点保存）";
         return false;
     }
@@ -8657,7 +8669,7 @@ static bool MailSend(const std::wstring& to, const std::wstring& subj, const std
     std::wstring eml = DP(L"mail_send.eml"), cfg = DP(L"mail_send.tmp"), outp = DP(L"mail_send_out.tmp");
     {
         std::string m;
-        m += "From: <" + MailUtf8(g_mailAddr) + ">\r\n";
+        m += "From: <" + MailUtf8(fromAddr) + ">\r\n";
         m += "To: <" + MailUtf8(to) + ">\r\n";
         m += "Subject: =?UTF-8?B?" + MailB64Enc(MailUtf8(subj.empty() ? L"（无主题）" : subj)) + "?=\r\n";
         m += "MIME-Version: 1.0\r\n";
@@ -8676,12 +8688,12 @@ static bool MailSend(const std::wstring& to, const std::wstring& subj, const std
     }
     {
         std::string c;
-        c += "url = \"smtps://" + MailUtf8(g_mailSmtpHost) + ":" + std::to_string(g_mailSmtpPort) + "\"\r\n";
-        std::string u = MailUtf8(g_mailAddr) + ":" + MailUtf8(g_mailPass);
+        c += "url = \"smtps://" + MailUtf8(smtpHost) + ":" + std::to_string(smtpPort) + "\"\r\n";
+        std::string u = MailUtf8(fromAddr) + ":" + MailUtf8(pass);
         std::string esc;
         for (char ch : u) { if (ch == '"' || ch == '\\') esc += '\\'; esc += ch; }
         c += "user = \"" + esc + "\"\r\n";
-        c += "mail-from = \"" + MailUtf8(g_mailAddr) + "\"\r\n";
+        c += "mail-from = \"" + MailUtf8(fromAddr) + "\"\r\n";
         c += "mail-rcpt = \"" + MailUtf8(to) + "\"\r\n";
         c += "upload-file = \"" + MailUtf8(eml) + "\"\r\n";
         c += "silent\r\nmax-time = 45\r\n";
@@ -8705,6 +8717,52 @@ static bool MailSend(const std::wstring& to, const std::wstring& subj, const std
         return false;
     }
     return true;
+}
+
+// ---------- 邮件后台任务：网络都在工作线程，界面线程只起任务 + 收结果 ----------
+static volatile LONG g_mailJobRunning = 0;      // 同一时刻只跑一个网络任务，避免两条连接互相拖慢
+static HANDLE g_mailJobThread = NULL;
+
+static DWORD WINAPI MailJobProc(LPVOID p) {
+    MailJob* j = (MailJob*)p;
+    if (j->kind == 3)
+        j->ok = MailSend(j->addr, j->pass, j->smtpHost, j->smtpPort, j->to, j->subj, j->body, j->err);
+    else
+        j->ok = ImapFetchRecent(j->host, j->port, j->addr, j->pass, j->kind == 1,
+                                j->kind == 1 ? 30 : IDC_ML_ROWMAX, &j->uids, &j->raws, &j->err);
+    if (g_hwnd) {
+        PostMessageW(g_hwnd, WM_APP_MAILJOB, 0, (LPARAM)j);
+    } else {                                     // 主窗已经没了（正在退出）
+        delete j;
+        InterlockedExchange(&g_mailJobRunning, 0);
+    }
+    return 0;
+}
+static bool MailJobStart(MailJob* j) {
+    if (InterlockedCompareExchange(&g_mailJobRunning, 1, 0) != 0) { delete j; return false; }
+    g_mailJobThread = CreateThread(NULL, 0, MailJobProc, j, 0, NULL);
+    if (!g_mailJobThread) { delete j; InterlockedExchange(&g_mailJobRunning, 0); return false; }
+    return true;
+}
+static void MailSendApply(MailJob* j) {
+    if (j->ok) {
+        g_mcBody.clear();
+        g_mcSubj.clear();
+        g_mcStatus = L"发出去了（SMTP 已接收），正文已清空";
+    } else {
+        g_mcStatus = j->err;
+    }
+    ShowBubble(g_mcStatus.c_str(), 200);
+    if (g_mailListWnd) RenderGlassSheet(g_mailListWnd);
+}
+// 界面线程统一收尾：复位忙碌标志，按任务类型落地结果
+static void MailJobDone(MailJob* j) {
+    InterlockedExchange(&g_mailJobRunning, 0);
+    if (g_mailJobThread) { CloseHandle(g_mailJobThread); g_mailJobThread = NULL; }
+    if (j->kind == 1) { g_mailBusy = false; MailCheckApply(j); }
+    else if (j->kind == 2) { g_mailFetching = false; MailListApply(j); }
+    else MailSendApply(j);
+    delete j;
 }
 
 // 点开某一封：正文优先用内存，其次本地缓存
@@ -14515,13 +14573,17 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     }
                     if (id == IDC_MC_SEND) {
                         g_editTarget = 0;
-                        g_mcStatus = L"正在发送…";
-                        RenderGlassSheet(hwnd);
-                        std::wstring why;
-                        bool ok = MailSend(g_mcTo, g_mcSubj, g_mcBody, why);
-                        g_mcStatus = ok ? L"发出去了（SMTP 已接收）" : why;
-                        if (ok) { g_mcBody.clear(); g_mcSubj.clear(); g_mcStatus = L"发出去了（SMTP 已接收），正文已清空"; }
-                        ShowBubble(g_mcStatus.c_str(), 200);
+                        MailJob* j = new MailJob;
+                        j->kind = 3;
+                        j->addr = g_mailAddr; j->pass = g_mailPass;
+                        j->smtpHost = g_mailSmtpHost; j->smtpPort = g_mailSmtpPort;
+                        j->to = g_mcTo; j->subj = g_mcSubj; j->body = g_mcBody;
+                        if (!MailJobStart(j)) {
+                            g_mcStatus = L"上一件邮件的事还没做完，稍等一下";
+                            RenderGlassSheet(hwnd);
+                            return 0;
+                        }
+                        g_mcStatus = L"正在后台发送…（窗口可以继续用）";
                         RenderGlassSheet(hwnd);
                         return 0;
                     }
@@ -15572,6 +15634,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (g_noteWnd && IsWindow(g_noteWnd)) RenderGlassSheet(g_noteWnd);
                 ShowBubble(L"翻译完成，已保存", 90);
             }
+            return 0;
+        }
+        case WM_APP_MAILJOB: {                 // 邮件后台任务完成：结果在这里落地，界面线程独写全局
+            MailJob* j = (MailJob*)lp;
+            if (j) MailJobDone(j);
             return 0;
         }
         case WM_APP_MENU:

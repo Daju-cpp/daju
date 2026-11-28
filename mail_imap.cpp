@@ -45,6 +45,7 @@ struct Tls {
     SecPkgContext_StreamSizes sizes = {};
     std::string plain;        // 已解密、还没被消费的字节
     std::wstring err;
+    bool preGreeted = false;  // 143 走 STARTTLS 时，服务器问候语在升级前就读掉了
 
 
     void closeTls() {
@@ -80,7 +81,31 @@ struct Tls {
         }
         freeaddrinfo(res);
         if (s == INVALID_SOCKET) { err = L"连不上服务器（网络不通或被拦）"; return false; }
+        if (port == 993) return handshake(host);       // 993 = 连上即 TLS
+        // 143 / 其它端口：明文问候 → STARTTLS → 就地升级为 TLS
+        std::string greet, resp;
+        if (!rawReadLine(greet)) { err = L"服务器没有回应（明文连接）"; return false; }
+        if (!sendRaw("a0 STARTTLS\r\n", 13)) { err = L"发 STARTTLS 失败"; return false; }
+        if (!rawReadLine(resp)) { err = L"STARTTLS 没有回应"; return false; }
+        if (resp.find("OK") == std::string::npos) { err = L"服务器不支持 STARTTLS：" + U2W(resp); return false; }
+        plain.clear();                                 // 开始 TLS 时缓冲里不能留明文
+        preGreeted = true;
         return handshake(host);
+    }
+
+    // 明文阶段读一行（升级 TLS 之前用）
+    bool rawReadLine(std::string& line) {
+        size_t pos;
+        while ((pos = plain.find('\n')) == std::string::npos) {
+            char raw[4096];
+            int r = ::recv(s, raw, sizeof(raw), 0);
+            if (r <= 0) return false;
+            plain.append(raw, (size_t)r);
+        }
+        line.assign(plain.data(), pos);
+        plain.erase(0, pos + 1);
+        while (!line.empty() && line.back() == '\r') line.pop_back();
+        return true;
     }
 
     bool sendRaw(const void* p, int n) {
@@ -269,7 +294,7 @@ bool ImapFetchRecent(const std::wstring& host, int port, const std::wstring& use
     auto fail = [&](const std::wstring& e) { if (errOut) *errOut = e; return false; };
     if (!tls.connect(host, port)) return fail(tls.err.empty() ? L"连接失败" : tls.err);
     std::string line;
-    if (!tls.readLine(line)) return fail(L"服务器没有回应（TLS 已连上）");
+    if (!tls.preGreeted && !tls.readLine(line)) return fail(L"服务器没有回应（TLS 已连上）");
 
     std::string cmd;
     std::wstring tr;                       // 调试用：协议往来摘要
