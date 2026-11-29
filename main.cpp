@@ -6845,10 +6845,16 @@ static void DrawSkinSheet(Graphics& g, int W, int H) {
     float us = g_uiScale; if (us < 0.70f) us = 0.70f; if (us > 1.20f) us = 1.20f;
     int total = SkinItemCount();
     int base = g_skinPage * L.capacity;
-    int labelH = (int)(26 * us); if (labelH < 20) labelH = 20;
-    Font fn(L"Microsoft YaHei UI", 12.5f * us, FontStyleRegular, UnitPixel);
-    Font fc(L"Microsoft YaHei UI", 12.5f * us, FontStyleBold, UnitPixel);
+    int lh = (int)(L.tileW * 0.18); if (lh < 18) lh = 18; if (lh > 34) lh = 34;
+    float fs = 12.5f * us;
+    if (fs > (float)L.tileW * 0.135f) fs = (float)L.tileW * 0.135f;   // 小窗磁贴小，字号跟着压
+    if (fs < 9.0f) fs = 9.0f;
+    Font fn(L"Microsoft YaHei UI", fs, FontStyleRegular, UnitPixel);
+    Font fc(L"Microsoft YaHei UI", fs, FontStyleBold, UnitPixel);
     StringFormat fmid; fmid.SetAlignment(StringAlignmentCenter); fmid.SetLineAlignment(StringAlignmentCenter);
+    // 名字一行显示、超出就省略号，否则「夜色蓝猫（blucat）」这种长名会折行溢出卡片
+    fmid.SetTrimming(StringTrimmingEllipsisCharacter);
+    fmid.SetFormatFlags(StringFormatFlagsNoWrap);
     for (int slot = 0; slot < L.capacity; ++slot) {
         int item = base + slot;
         if (item >= total) break;
@@ -6863,7 +6869,7 @@ static void DrawSkinSheet(Graphics& g, int W, int H) {
         g.DrawPath(&pen, &p);
 
         // 预览图：正方形，居中放在上半部分
-        int imgTop = box.top + 6, imgBottom = box.bottom - labelH - 2;
+        int imgTop = box.top + 6, imgBottom = box.bottom - lh - 2;
         int imgH = imgBottom - imgTop;
         int imgW = box.right - box.left - 16;
         int side = (imgW < imgH ? imgW : imgH);
@@ -6876,7 +6882,7 @@ static void DrawSkinSheet(Graphics& g, int W, int H) {
         std::wstring name = SkinItemName(item);
         if (name.empty()) continue;
         if (cur) name = L"● " + name;
-        RectF rf((float)box.left + 6, (float)(box.bottom - labelH), (float)(box.right - box.left) - 12, (float)labelH);
+        RectF rf((float)box.left + 4, (float)(box.bottom - lh - 2), (float)(box.right - box.left) - 8, (float)lh);
         SolidBrush tb(cur ? Color(255, 200, 84, 30) : Color(255, 70, 60, 50));
         g.DrawString(name.c_str(), -1, (cur ? &fc : &fn), rf, &fmid, &tb);
     }
