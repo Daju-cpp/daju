@@ -1,4 +1,4 @@
-﻿#ifndef RESOURCE_H
+#ifndef RESOURCE_H
 #define RESOURCE_H
 
 // 图标
@@ -357,10 +357,13 @@
 // build29.9+ 第五轮：两个邮件窗口改成真窗口（自绘三钮 / 拖动 / 边缘缩放）
 #define IDC_MV_MIN        3311
 #define IDC_MV_MAX        3312
+#define IDC_MV_TRANS      3313  // 读信窗：翻译 / 看原文 切换
 #define IDC_ML_MIN        3293
 #define IDC_ML_MAX        3294
 #define IDC_ML_ROWMAX2    12    // 窗口拉高后最多铺 12 行
-#define IDC_ML_SPAMSHOW   3295  // 列表窗：显示/隐藏被判为广告的邮件
+#define IDC_ML_SPAMSHOW   3295  // 列表窗：显示/隐藏被判为广告的邮件
+#define IDC_ML_PREV       3296  // 列表翻到更早一页
+#define IDC_ML_NEXT       3297  // 翻回较新一页
 // 多邮箱账户（最多 3 个）
 #define IDC_MAIL_ACC0     3320
 #define IDC_MAIL_ACC1     3321

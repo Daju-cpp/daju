@@ -480,6 +480,7 @@ static int g_weatherLastHour = -1;      // 上次播报的小时（-1=首次立�
 #define WM_APP_BOOTDEFER  (WM_APP + 12)  // 消息循环起来之后再做的启动项
 #define WM_APP_VISHEAL    (WM_APP + 13)  // 主窗被面板 SW_HIDE 后无人恢复时，由自检兜底显示
 #define WM_APP_MAILJOB    (WM_APP + 20)  // 邮件后台任务完成（lParam = new MailJob*，界面线程回收）
+#define WM_APP_MAILTRANS  (WM_APP + 21)  // 邮件翻译完成（wParam=1 成功 / 0 失败，lParam=new std::wstring）
 static HWND g_weatherBar = NULL;        // 天气小条窗口
 static std::wstring g_barTemp, g_barHum, g_barUV, g_barDesc;   // 小条数据
 static std::vector<int> g_barHours, g_barTemps;                // 24 小时折线（整点小时 + 温度）
@@ -6696,6 +6697,10 @@ static std::vector<MailItem> g_mailItems;
 static std::vector<std::wstring> g_mailBodyLines;   // 当前这封折行后的正文（读信窗滚动用）
 static std::vector<std::wstring> g_mailLinks;      // 正文里抽出来的网址（读信窗上排按钮，点了就跳）
 static std::wstring g_mailBodyRaw;                  // 未折行的正文：窗口改宽改高时按新宽度重排
+static std::wstring g_mailTransRaw;                 // 译文（未折行）；空 = 还没翻译过
+static bool g_mailShowTrans = false;                // 读信窗此刻显示的是译文
+static bool g_mailTransBusy = false;                // 翻译请求在跑
+static int  g_mlPage = 0;                           // 列表翻页：0=最新一页，往旧翻 +1
 static int  g_mailSel = -1;                        // 正在看第几封（对应 g_mailItems 下标）
 static int  g_mailScr = 0;                         // 读信窗已上翻多少行
 static std::wstring g_mailListMsg = L"还没拉过，点「刷新」收一次";
@@ -6786,13 +6791,17 @@ static const std::vector<GlassCtrl>& MailListControls() {
         // 最大化后窗口能到 1900+ 宽，右栏若直接拉到 W-20，收件人/主题/正文会被摊成几条超长横条，
         // 按钮也被拉长（这就是"拉伸太大"的来源）。右栏宽度封顶 640，多出来的宽度留白。
         if (rx1 - rx0 > 640) rx1 = rx0 + 640;
-        // 左列：状态 + 邮件行 + 底部两钮
-        v.push_back({GC::LABEL, IDC_ML_STATUS, {20,80,x1,104}, L"", NULL});
+        // 左列：状态（右侧给两个翻页钮留位）+ 邮件行 + 底部两钮
+        v.push_back({GC::LABEL, IDC_ML_STATUS, {20,80,x1-160,104}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_ML_PREV,  {x1-156,80,x1-84,104}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_ML_NEXT,  {x1-80,80,x1,104}, L"", NULL});
         int rowsTop = 110;
         int rows = (H - BOTTOM - rowsTop) / ROW_H;
         if (rows > IDC_ML_ROWMAX2) rows = IDC_ML_ROWMAX2;
         if (rows < 3) rows = 3;
         g_mlRows = rows;
+        // 窗口变矮/广告开关变化后页数会缩水，别让 g_mlPage 停在一个空页上
+        if (g_mlPage > 0 && g_mlPage * rows >= MailVisibleCount()) g_mlPage = 0;
         for (int i = 0; i < rows; ++i)
             v.push_back({GC::BUTTON, IDC_ML_ROW0 + i, {20, rowsTop + i * ROW_H, x1, rowsTop + 30 + i * ROW_H}, L"", NULL});
         int lHalf = 20 + (leftW - 8) / 2;
@@ -6864,10 +6873,14 @@ static const std::vector<GlassCtrl>& MailViewControls() {
     v.push_back({GC::BUTTON, IDC_MV_LINK0, {20, linkTop, 20 + lw, linkTop + 30}, L"", NULL});
     v.push_back({GC::BUTTON, IDC_MV_LINK1, {20 + lw + 8, linkTop, 20 + lw * 2 + 8, linkTop + 30}, L"", NULL});
     v.push_back({GC::BUTTON, IDC_MV_LINK2, {20 + lw * 2 + 16, linkTop, W - 20, linkTop + 30}, L"", NULL});
-    v.push_back({GC::BUTTON, IDC_MV_UP,    {20,H-52,108,H-18}, L"上翻", NULL});
-    v.push_back({GC::BUTTON, IDC_MV_DOWN,  {114,H-52,202,H-18}, L"下翻", NULL});
-    v.push_back({GC::BUTTON, IDC_MV_COPY,  {208,H-52,318,H-18}, L"复制正文", NULL});
-    v.push_back({GC::BUTTON, IDC_MV_BACK,  {W-250,H-52,W-140,H-18}, L"返回列表", NULL});
+    // 底排：窗口最小 640 宽，按 96/76/102/… 固定宽度排，剩下的给「返回列表」，不再是统一拉伸
+    int backL = W - 250;
+    if (backL < 300) backL = 300;
+    v.push_back({GC::BUTTON, IDC_MV_UP,    {20,H-52,96,H-18},   L"上翻", NULL});
+    v.push_back({GC::BUTTON, IDC_MV_DOWN,  {100,H-52,176,H-18}, L"下翻", NULL});
+    v.push_back({GC::BUTTON, IDC_MV_COPY,  {180,H-52,282,H-18}, L"复制正文", NULL});
+    v.push_back({GC::BUTTON, IDC_MV_TRANS, {286,H-52,backL-8,H-18}, L"", NULL});
+    v.push_back({GC::BUTTON, IDC_MV_BACK,  {backL,H-52,W-140,H-18}, L"返回列表", NULL});
     return v;
 }
 static std::wstring MailLinkLabel(int i) {
@@ -6875,6 +6888,31 @@ static std::wstring MailLinkLabel(int i) {
     return L"打开：" + MailClipText(g_mailLinks[(size_t)i], 28);
 }
 static const int MAIL_VIEW_ROWS = 16;              // 兼容旧引用：实际用 g_mvRows（随窗口高度算）
+// 正文里有没有中文：没有就翻成中文，有就翻成英文（邮件大多是英文，默认落到中文）
+static bool MailHasCjk(const std::wstring& s) {
+    for (wchar_t c : s) if (c >= 0x4E00 && c <= 0x9FFF) return true;
+    return false;
+}
+static std::wstring MailTransBtnText() {
+    if (g_mailTransBusy) return L"翻译中…";
+    if (g_mailShowTrans && !g_mailTransRaw.empty()) return L"看原文";
+    if (!g_mailTransRaw.empty()) return L"看译文";
+    return MailHasCjk(g_mailBodyRaw) ? L"翻译成英文" : L"翻译成中文";
+}
+// 列表翻页：共几页
+static int MailPageCount() {
+    int rows = g_mlRows > 0 ? g_mlRows : IDC_ML_ROWMAX;
+    int n = MailVisibleCount();
+    int pages = (n + rows - 1) / rows;
+    return pages < 1 ? 1 : pages;
+}
+static std::wstring MailPageBtnText(bool older) {
+    int pages = MailPageCount();
+    if (pages <= 1) return older ? L"更早" : L"较新";
+    int idx = older ? g_mlPage : g_mlPage;
+    if (older) return (idx + 1 < pages) ? L"更早 ⟵" : L"到头了";
+    return (idx > 0) ? L"⟶ 较新" : L"最新";
+}
 static std::wstring MailViewTitleText() {
     if (g_mailSel < 0 || g_mailSel >= (int)g_mailItems.size()) return L"邮件";
     const MailItem& it = g_mailItems[g_mailSel];
@@ -8544,7 +8582,7 @@ static void MailListLoadCache() {
         it.spam = p.size() > 4 && p[4] == L"1";
         it.bodyLoaded = false;
         if (!it.uid.empty()) g_mailItems.push_back(it);
-        if ((int)g_mailItems.size() >= IDC_ML_ROWMAX2) break;
+        if ((int)g_mailItems.size() >= 400) break;      // 缓存里留 400 封，列表按页翻
     }
     if (!g_mailItems.empty() && g_mailListMsg == L"还没拉过，点「刷新」收一次")
         g_mailListMsg = L"上次拉到的 " + std::to_wstring(g_mailItems.size()) + L" 封（本地缓存），点「刷新」收新的";
@@ -8607,6 +8645,7 @@ static void MailListApply(MailJob* j) {
     }
 
     g_mailItems.clear();
+    g_mlPage = 0;                                       // 收到新邮件就回最新一页
     int fail = 0;
     for (size_t k = 0; k < j->raws.size(); ++k) {          // 服务器端已经按「新→旧」返回
         std::string msg = j->raws[k];
@@ -8638,7 +8677,7 @@ static void MailListApply(MailJob* j) {
     MailListSaveCache();
     SYSTEMTIME st; GetLocalTime(&st);
     wchar_t tb[32]; swprintf(tb, 32, L"%02d:%02d", st.wHour, st.wMinute);
-    g_mailListMsg = L"最近 " + std::to_wstring(g_mailItems.size()) + L" 封（" + tb + L" 拉的）";
+    g_mailListMsg = L"收了最近 " + std::to_wstring(g_mailItems.size()) + L" 封（" + tb + L" 拉的）；更早的用「更早」翻页";
     if (fail) g_mailListMsg += L"，另有 " + std::to_wstring(fail) + L" 封出错";
     BootMark(L"mail_list_ok");
     if (j->manual) ShowBubble(L"邮件拉好了，点一封看全文", 130);
@@ -8751,7 +8790,7 @@ static DWORD WINAPI MailJobProc(LPVOID p) {
         j->ok = MailSend(j->addr, j->pass, j->smtpHost, j->smtpPort, j->to, j->subj, j->body, j->err);
     else
         j->ok = ImapFetchRecent(j->host, j->port, j->addr, j->pass, j->kind == 1,
-                                j->kind == 1 ? 30 : IDC_ML_ROWMAX, &j->uids, &j->raws, &j->err);
+                                j->kind == 1 ? 30 : 30, &j->uids, &j->raws, &j->err);   // 一次收最近 30 封，列表按页翻，旧的也能翻到
     if (g_hwnd && IsWindow(g_hwnd)) {
         PostMessageW(g_hwnd, WM_APP_MAILJOB, 0, (LPARAM)j);
     } else {                                     // 主窗已经没了（正在退出），自己收尾，别把标志留在真上
@@ -8820,7 +8859,9 @@ static void MailRewrap(int widthPx) {
     int units = (widthPx - 40) / 7;
     if (units < 40) units = 40;
     int keep = g_mailScr;
-    MailWrapInto(g_mailBodyRaw, (size_t)units, g_mailBodyLines);
+    // 现在显示译文时按译文折行，切回原文就按原文——两边各自保留，来回切换不丢
+    MailWrapInto(g_mailShowTrans && !g_mailTransRaw.empty() ? g_mailTransRaw : g_mailBodyRaw,
+                 (size_t)units, g_mailBodyLines);
     int rows = g_mvRows > 0 ? g_mvRows : MAIL_VIEW_ROWS;
     int maxScr = (int)g_mailBodyLines.size() - rows; if (maxScr < 0) maxScr = 0;
     g_mailScr = keep > maxScr ? maxScr : keep;
@@ -8863,6 +8904,8 @@ static void MailBodyLoad(int idx) {
     g_mailBodyLines.clear();
     g_mailLinks.clear();
     g_mailBodyRaw.clear();
+    g_mailTransRaw.clear();          // 换了一封：上一封的译文不能留着
+    g_mailShowTrans = false;
     g_mailScr = 0;
     if (idx < 0 || idx >= (int)g_mailItems.size()) return;
     MailItem& it = g_mailItems[(size_t)idx];
@@ -8875,6 +8918,68 @@ static void MailBodyLoad(int idx) {
     g_mailBodyRaw = it.body;
     MailRewrap(g_mvW);
     MailExtractLinks(it.body, g_mailLinks);
+}
+
+// ---------- 邮件翻译 ----------
+// 口径：优先走已经配好的大橘 AI（云端 DeepSeek / 本地 Ollama），没配就退回 MyMemory 免费接口，
+// 这样没填 Key 的用户也能用。译文只放在内存和当前会话里，不写回本地缓存（原文永远保留）。
+static std::wstring MailTransChunk(const std::wstring& seg, bool toZh, std::wstring& err) {
+    std::wstring pair = toZh ? L"en|zh-CN" : L"zh-CN|en-GB";
+    std::wstring url = L"https://api.mymemory.translated.net/get?q=" + UrlEncodeW(seg) + L"&langpair=" + pair;
+    std::wstring raw = HttpGet(url.c_str());
+    if (raw.empty()) { err = L"翻译服务器没有回应"; return L""; }
+    return ExtractJsonStr(raw, L"translatedText");
+}
+static std::wstring MailTranslateText(const std::wstring& text, bool toZh, std::wstring& err) {
+    AiConfig cfg = g_aiCfg;
+    bool aiUsable = AiModeIsCloud() ? !cfg.apiKey.empty() : !cfg.baseUrl.empty();
+    // 云端欠费就不再往外发，直接把原因带回去
+    if (aiUsable && !AiSendDisabled()) {
+        std::wstring sys = L"你是翻译工具。把用户给的邮件正文翻译成目标语言，保留段落与换行，"
+                           L"不要解释、不要加标题、不要复述原文，只输出译文。";
+        std::wstring ask = (toZh ? L"请把下面这封邮件翻成简体中文：\n\n" : L"Please translate this email into English:\n\n") + text;
+        std::wstring out = AiChat(cfg, sys, ask, err);
+        if (!out.empty()) return out;
+        if (err.empty()) err = L"大橘 AI 没有返回内容";
+    }
+    // 免费接口兜底：单次别塞太长，按 300 字切段，段间保留换行
+    std::wstring all;
+    size_t p = 0;
+    while (p < text.size()) {
+        size_t n = text.size() - p;
+        if (n > 300) n = 300;
+        std::wstring seg = text.substr(p, n);
+        p += n;
+        std::wstring tr = MailTransChunk(seg, toZh, err);
+        if (tr.empty()) continue;             // 这一段没翻出来就跳过，别让整封都失败
+        all += tr;
+        if (p < text.size() && !all.empty() && all.back() != L'\n') all += L"\n";
+    }
+    return all;
+}
+static DWORD WINAPI MailTransThreadProc(LPVOID p) {
+    std::wstring* in = (std::wstring*)p;
+    std::wstring text = *in;
+    delete in;
+    std::wstring err;
+    std::wstring out = MailTranslateText(text, !MailHasCjk(text), err);
+    if (out.empty() && err.empty()) err = L"没拿到译文";
+    std::wstring* res = new std::wstring(out.empty() ? err : out);
+    if (g_hwnd) {
+        if (!PostMessageW(g_hwnd, WM_APP_MAILTRANS, out.empty() ? 0 : 1, (LPARAM)res)) delete res;
+    } else delete res;
+    return 0;
+}
+static void MailTranslateStart() {
+    if (g_mailTransBusy) return;
+    std::wstring text = g_mailBodyRaw;
+    if (text.empty()) return;
+    if (text.size() > 2000) text = text.substr(0, 2000) + L"\n…（这封比较长，本次只翻了前面这一段）";
+    g_mailTransBusy = true;
+    std::wstring* p = new std::wstring(text);
+    HANDLE h = CreateThread(NULL, 0, MailTransThreadProc, (LPVOID)p, 0, NULL);
+    if (!h) { delete p; g_mailTransBusy = false; return; }
+    CloseHandle(h);
 }
 
 // ---------- 网页跳转设置 ----------
@@ -10415,7 +10520,7 @@ static void RenderGlassSheet(HWND hwnd, const RECT* forceRect) {
             }
             // 邮件列表行与状态、读信窗标题/发件人/正文
             if (kind == SheetKind::MAILLIST && c.id >= IDC_ML_ROW0 && c.id < IDC_ML_ROW0 + IDC_ML_ROWMAX2) {
-                int ri = c.id - IDC_ML_ROW0;
+                int ri = g_mlPage * (g_mlRows > 0 ? g_mlRows : IDC_ML_ROWMAX) + (c.id - IDC_ML_ROW0);
                 if (ri >= MailVisibleCount() && ri > 0) continue;        // 没有邮件的那几行不画空格子
                 GlassCtrl t = c; t.text = MailRowText(ri); DrawGlassCtrl(g, t); continue;
             }
@@ -10485,6 +10590,12 @@ static void RenderGlassSheet(HWND hwnd, const RECT* forceRect) {
             }
             if (kind == SheetKind::MAILVIEW && c.id == IDC_MV_TEXT) {
                 GlassCtrl t = c; t.text = MailViewBodyText(); DrawGlassCtrl(g, t); continue;
+            }
+            if (kind == SheetKind::MAILVIEW && c.id == IDC_MV_TRANS) {
+                GlassCtrl t = c; t.text = MailTransBtnText(); DrawGlassCtrl(g, t); continue;
+            }
+            if (kind == SheetKind::MAILLIST && (c.id == IDC_ML_PREV || c.id == IDC_ML_NEXT)) {
+                GlassCtrl t = c; t.text = MailPageBtnText(c.id == IDC_ML_PREV); DrawGlassCtrl(g, t); continue;
             }
             if (kind == SheetKind::MAILVIEW && c.id >= IDC_MV_LINK0 && c.id <= IDC_MV_LINK2) {
                 std::wstring lb = MailLinkLabel(c.id - IDC_MV_LINK0);
@@ -11010,11 +11121,16 @@ static void CreateMailViewSheet() {
         listMax = g_mlMax;
         if (listMax && g_mlPrev.right - g_mlPrev.left >= 420 && g_mlPrev.bottom - g_mlPrev.top >= 300)
             g_mvPrev = g_mlPrev;                       // 读信窗还原时回到列表窗的还原矩形
-        ShowWindow(g_mailListWnd, SW_HIDE);            // 读信窗盖住列表，返回时再放出来
+        // 关键：先建好看信窗、能看见了，再把列表藏起来。
+        // 原来先 SW_HIDE 再建窗，中间那几十毫秒屏幕上什么都没有，就是"点一下闪一下露桌面"。
     }
     g_mailViewWnd = CreateMailSheetWindow(L"大橘邮箱 · 读信", 760, 620, SheetKind::MAILVIEW,
                                           L"View", g_mvPrev, g_mvMax,
                                           hasList ? &lr : nullptr, hasList ? (listMax ? 1 : 0) : -1);
+    if (hasList && g_mailListWnd && IsWindow(g_mailListWnd)) {
+        ShowWindow(g_mailListWnd, SW_HIDE);            // 读信窗已经盖在上面了，这时候藏列表不会露桌面
+        MailWinRemember(L"List", g_mailListWnd, g_mlMax);
+    }
     if (hasList) MailWinRemember(L"View", g_mailViewWnd, g_mvMax);
 }
 // 尺寸变化（窗口创建 / 最大化 / 还原 / 大橘的家切换）后统一收尾：
@@ -14616,7 +14732,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 if (id == IDC_MAILTAB_LIST || id == IDC_MAILTAB_COMP || id == IDC_MAILTAB_SET) {
                     g_mailTab = (id == IDC_MAILTAB_SET) ? 1 : 0;   // 两个页签：邮箱 / 设置
                     g_editTarget = 0;
-                    if (g_mailTab == 0) MailListLoadCache();
+                    if (g_mailTab == 0) { MailListLoadCache(); if (g_mlPage >= MailPageCount()) g_mlPage = 0; }
                     RenderGlassSheet(hwnd);
                     return 0;
                 }
@@ -14650,8 +14766,16 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     RenderGlassSheet(hwnd);
                     return 0;
                 }
+                if (g_mailTab == 0 && (id == IDC_ML_PREV || id == IDC_ML_NEXT)) {
+                    int pages = MailPageCount();
+                    if (id == IDC_ML_PREV) { if (g_mlPage + 1 < pages) g_mlPage++; }
+                    else                   { if (g_mlPage > 0) g_mlPage--; }
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                }
                 if (g_mailTab == 0 && id >= IDC_ML_ROW0 && id < IDC_ML_ROW0 + IDC_ML_ROWMAX2) {
-                    int row = id - IDC_ML_ROW0;
+                    int slot = id - IDC_ML_ROW0;
+                    int row = g_mlPage * (g_mlRows > 0 ? g_mlRows : IDC_ML_ROWMAX) + slot;
                     std::vector<int> vis = MailVisibleIdx();
                     if (row >= (int)vis.size()) { ShowBubble(L"这一行还没有邮件，点「刷新」收一次", 110); return 0; }
                     g_mailSel = vis[(size_t)row];       // 行号 → 真实邮件下标（广告会被跳过）
@@ -14663,6 +14787,21 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             } else if (kind == SheetKind::MAILVIEW) {
                 if (id == IDC_MV_MIN) { MailWinRemember(L"View", hwnd, g_mvMax); ShowWindow(hwnd, SW_MINIMIZE); return 0; }
                 if (id == IDC_MV_MAX) { MailToggleMax(hwnd, true); return 0; }
+                if (id == IDC_MV_TRANS) {
+                    if (g_mailTransBusy) { ShowBubble(L"正在翻译，等它回来", 90); return 0; }
+                    if (!g_mailTransRaw.empty()) {           // 已经有译文：在原文 / 译文之间来回切
+                        g_mailShowTrans = !g_mailShowTrans;
+                        g_mailScr = 0;
+                        MailRewrap(g_mvW);
+                        RenderGlassSheet(hwnd);
+                        ShowBubble(g_mailShowTrans ? L"现在看的是译文" : L"现在看的是原文", 100);
+                        return 0;
+                    }
+                    MailTranslateStart();
+                    RenderGlassSheet(hwnd);
+                    ShowBubble(L"正在翻译这封…（返回列表后也不会中断）", 140);
+                    return 0;
+                }
                 if (id >= IDC_MV_LINK0 && id <= IDC_MV_LINK2) {
                     int li = id - IDC_MV_LINK0;
                     if (li < (int)g_mailLinks.size()) {
@@ -14699,14 +14838,17 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 }
                 if (id == IDC_MV_BACK) {
                     MailWinRemember(L"View", hwnd, g_mvMax);
+                    // 先把列表放出来（盖在同一块区域），再销毁读信窗，中间不留空档
+                    if (g_mailListWnd && IsWindow(g_mailListWnd)) { ShowWindow(g_mailListWnd, SW_SHOW); SetForegroundWindow(g_mailListWnd); }
                     DestroyWindow(hwnd);
-                    if (g_mailListWnd && IsWindow(g_mailListWnd)) { ShowWindow(g_mailListWnd, SW_SHOW); SetForegroundWindow(g_mailListWnd); RenderGlassSheet(g_mailListWnd); }
+                    if (g_mailListWnd && IsWindow(g_mailListWnd)) RenderGlassSheet(g_mailListWnd);
                     return 0;
                 }
                 if (id == IDC_MV_CLOSE) {
                     MailWinRemember(L"View", hwnd, g_mvMax);
+                    if (g_mailListWnd && IsWindow(g_mailListWnd)) ShowWindow(g_mailListWnd, SW_SHOW);
                     DestroyWindow(hwnd);
-                    if (g_mailListWnd && IsWindow(g_mailListWnd)) { ShowWindow(g_mailListWnd, SW_SHOW); RenderGlassSheet(g_mailListWnd); }
+                    if (g_mailListWnd && IsWindow(g_mailListWnd)) RenderGlassSheet(g_mailListWnd);
                     return 0;
                 }
                 return 0;
@@ -15700,6 +15842,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_MAILJOB: {                 // 邮件后台任务完成：结果在这里落地，界面线程独写全局
             MailJob* j = (MailJob*)lp;
             if (j) MailJobDone(j);
+            return 0;
+        }
+        case WM_APP_MAILTRANS: {               // 邮件翻译完成：只在这里写 g_mailTransRaw，避免跨线程写串
+            std::wstring* out = (std::wstring*)lp;
+            g_mailTransBusy = false;
+            if (out) {
+                if (wp == 1) {
+                    g_mailTransRaw = *out;
+                    g_mailShowTrans = true;
+                    g_mailScr = 0;
+                    MailRewrap(g_mvW);
+                    ShowBubble(L"译文好了，点按钮可以在原文/译文之间切", 150);
+                } else {
+                    ShowBubble(L"翻译没成：" + *out, 300);
+                }
+                delete out;
+            }
+            if (g_mailViewWnd && IsWindow(g_mailViewWnd)) RenderGlassSheet(g_mailViewWnd);
             return 0;
         }
         case WM_APP_MENU:
