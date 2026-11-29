@@ -16608,7 +16608,7 @@ static DWORD WINAPI CrashWriterThread(LPVOID) {
     wchar_t line[1024];
 
     line[0] = 0; wcat(line, L"Daju Desktop Pet crash log"); WLineFile(name, line);
-    line[0] = 0; wcat(line, L"version=v9.0-build29.9"); WLineFile(name, line);
+    line[0] = 0; wcat(line, L"version="); wcat(line, kAppVerStr); wcat(line, L" ("); wcat(line, kBuildTag); wcat(line, L")"); WLineFile(name, line);
 
     line[0] = 0;
     wcat(line, L"time="); wdec(line, st.wYear); wch(line, L'-');
