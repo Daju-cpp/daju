@@ -4,19 +4,14 @@
 ; 两个版本可以同时装在同一台机器上，互不覆盖。
 
 #define MyAppName "大橘桌面宠物 T 版本"
-#define MyAppVersion "9.0 build29.9T"
+#define MyAppVersion "DajuT_1"
 #define MyAppExe "DajuT.exe"
 #define MyAppId "{{B9E4D72C-1A35-4F80-9C64-7D2E5A8B3F21}"
-
-; 构建根目录：默认本机 C:\DesktopPetT；别的机器上编译用 /DTSrcRoot=<你的路径> 覆盖
-#ifndef TSrcRoot
-#define TSrcRoot "C:\DesktopPetT"
-#endif
 
 [Setup]
 AppId={#MyAppId}
 AppName={#MyAppName}
-AppVersion=9.0 build29.9T
+AppVersion=DajuT_1
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher=大橘
 DefaultDirName={code:GetDefaultDir}
@@ -29,21 +24,21 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 Compression=lzma2/normal
 SolidCompression=yes
-OutputDir={#TSrcRoot}\大橘附件\安装包
-OutputBaseFilename=大橘桌面宠物_T版_安装包_v9.0_build29.9T
-SetupIconFile={#TSrcRoot}\assets\daju.ico
+OutputDir=C:\DesktopPetT\大橘附件\安装包
+OutputBaseFilename=大橘桌面宠物_T版_安装包_DajuT_1
+SetupIconFile=C:\DesktopPetT\assets\daju.ico
 WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-VersionInfoVersion=9.0.29.8
+VersionInfoVersion=9.0.30.0
 VersionInfoDescription={#MyAppName} 安装程序
 VersionInfoCompany=大橘
 VersionInfoProductName={#MyAppName}
 AppMutex=Local\DajuDesktopPetT_Singleton
 ; build29.9：改为开源 —— 源码 MIT，安装时展示 LICENSE（含素材范围说明），不再使用独立 EULA
-LicenseFile={#TSrcRoot}\installer\LICENSE.txt
+LicenseFile=C:\DesktopPetT\installer\LICENSE.txt
 
 [Languages]
 Name: "chs"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
@@ -52,7 +47,7 @@ Name: "chs"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："; Flags: checkedonce
 
 [Files]
-Source: "{#TSrcRoot}\dist\{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "C:\DesktopPetT\dist\{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; WorkingDir: "{app}"; Comment: "桌面萌宠 T 版（精简稳定线）"

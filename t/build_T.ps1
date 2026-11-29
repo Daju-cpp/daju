@@ -5,11 +5,9 @@
 #   3. 产物是 dist\DajuT.exe，绝不覆盖主线 dist\Daju.exe
 # 4GB 内存机器：必须每个 cpp 单独编译，不能一次丢给 g++（cc1plus 会 OOM）
 param(
-    [string]$root = "",
-    [string]$toolRoot = ""
+    [string]$root = "C:\DesktopPetT",
+    [string]$toolRoot = "C:\DesktopPet"
 )
-if (-not $root) { $root = if ($env:DAJU_T_ROOT) { $env:DAJU_T_ROOT } else { "C:\DesktopPetT" } }
-if (-not $toolRoot) { $toolRoot = if ($env:DAJU_ROOT) { $env:DAJU_ROOT } else { "C:\DesktopPet" } }
 
 $gpp = Join-Path $toolRoot "toolchain\root\ucrt64\bin\g++.exe"
 $wr  = Join-Path $toolRoot "toolchain\root\ucrt64\bin\windres.exe"

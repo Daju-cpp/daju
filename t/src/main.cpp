@@ -1,6 +1,6 @@
 // ============================================================
-//  大橘 桌面宠物 T 版 v9.0 · build29.9T (C++ / Win32 + GDI+)
-//  【版本口径】对外显示统一为 "v9.0 · build29.9T"：面板左下角、崩溃日志里的
+//  大橘 桌面宠物 T 版 DajuT_1 (C++ / Win32 + GDI+)
+//  【版本口径】对外显示统一为 "DajuT_1"：面板左下角、崩溃日志里的
 //  version=v9.0-build29.9T 三处一致。下面代码注释里的 build17 / build22 / build24
 //  是"这条改动首次出现在哪一版"的溯源标记，build23h…build23r 是 build23「整治修复版」
 //  批次内的补丁序号 —— 两者都按原样保留，不随对外版本号改写，否则会丢掉改动来源。
@@ -477,7 +477,7 @@ static std::wstring SkinRoot();                  // 定义在 g_dataDir 就位�
 static void SkinMsg(HWND owner, bool quiet, const wchar_t* text, UINT flags);
 static void LogEvent(const std::wstring& what); // 定义在托盘区，这里前置
 // T 版（build29.3T）：从 build29.2 分出的精简稳定线 —— 不含浏览器 / AI / 保险箱，只留宠物本体
-static const wchar_t* kAppVerStr = L"v9.0 · build29.9T";
+static const wchar_t* kAppVerStr = L"DajuT_1";
 static ULONGLONG g_pomoLastSec = (ULONGLONG)-1;   // 面板倒计时按秒重绘的节流标记
 static void SavePomoCfg();
 static void LoadPomoCfg();
@@ -12917,3 +12917,4 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     TerminateProcess(GetCurrentProcess(), 0);
     return (int)msg.wParam;
 }
+

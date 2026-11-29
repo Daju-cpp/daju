@@ -24,8 +24,8 @@ IDR_SQUAT2   RCDATA "..\\assets\\squat_2.png"
 // 版本资源：对外名称「大橘桌面宠物 T」，可执行文件名 DajuT.exe，
 // 与主线 Daju.exe 完全独立，两者可同时运行（互斥名与数据目录均已分开）。
 1 VERSIONINFO
-FILEVERSION     9,0,29,9
-PRODUCTVERSION  9,0,29,9
+FILEVERSION     9,0,30,0
+PRODUCTVERSION  9,0,30,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -38,12 +38,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "大橘"
             VALUE "FileDescription",  "大橘桌面宠物 T"
-            VALUE "FileVersion",      "9.0.29.9"
+            VALUE "FileVersion",      "9.0.30.0"
             VALUE "InternalName",     "DajuT"
             VALUE "LegalCopyright",   "大橘桌面宠物"
             VALUE "OriginalFilename", "DajuT.exe"
             VALUE "ProductName",      "大橘桌面宠物 T"
-            VALUE "ProductVersion",   "9.0 · build29.9T"
+            VALUE "ProductVersion",   "DajuT_1"
         END
     END
     BLOCK "VarFileInfo"
@@ -51,3 +51,4 @@ BEGIN
         VALUE "Translation", 0x0804, 1200
     END
 END
+

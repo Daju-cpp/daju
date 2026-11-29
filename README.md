@@ -25,21 +25,23 @@ This repository holds the **source layer only**. Installers (about 230 MB), the 
 | `test/` harness sources | `test/*.exe`, `test/obj/`, `test/reports/` |
 | build scripts, docs | `%LOCALAPPDATA%\DajuPet` (config, vault, browser profile) |
 
-## Downloads: two packages, one result
+## Downloads: four packages, one result
 
 | Package | Size | Behaviour |
 | --- | --- | --- |
 | `DajuSetup_Daju_1.exe` | 241 MB | **Full build, recommended.** The bundled fixed-version WebView2 runtime ships *inside* the installer, so the browser works right after setup — no download during installation and none afterwards. |
+| `DajuSetup_Lite_Daju_1.exe` | 4.8 MB | **Lite build.** No bundled runtime — it uses the WebView2 that is already on the machine; the browser is unavailable if there is none. |
+| `DajuSetupT_DajuT_1.exe` | 4.0 MB | **T line installer.** Pet only: browser, AI and vault are cut at runtime, with its own registry root and hotkeys. |
 | `DajuSetup_Net_Daju_1.exe` | 0.32 MB | **Online stub.** A small launcher that fetches the full package from Releases (mirror channel first, then direct, then the release API) and starts the same installer once it has landed. |
 
-Both packages end in exactly the same installation; only the moment the big download happens differs. Get them from [Daju-download releases](https://github.com/Daju-cpp/Daju-download/releases); check `SHA256SUMS.txt` there.
+The first two and the online stub end in exactly the same installation; only the moment the big download happens differs. Get them from the `daju1-build30` release page. Get them from [Daju-download releases](https://github.com/Daju-cpp/Daju-download/releases); check `SHA256SUMS.txt` there.
 
 ## Two builds (main line / T line)
 
 The repository carries two lines that are meant to run side by side:
 
 - **Main line** (repository root) — `Daju.exe`, `Daju_1`, browser / AI / vault included
-- **T line** (`t/`) — `DajuT.exe`, `v9.0 · build29.9T`, pet only: browser, AI and vault are unreachable at runtime, with its own registry root (`DajuPetT`), its own mutex and its own hotkeys (`Ctrl+Alt+Shift+…`)
+- **T line** (`t/`) — `DajuT.exe`, `DajuT_1`, pet only: browser, AI and vault are unreachable at runtime, with its own registry root (`DajuPetT`), its own mutex and its own hotkeys (`Ctrl+Alt+Shift+…`)
 
 Neither replaces the other. Details, build steps and the reason each feature is cut at runtime rather than deleted: [`t/README.md`](t/README.md).
 
@@ -116,6 +118,7 @@ Active development. The full regression harness in `test/` was last green on bui
 ## License
 
 MIT.
+
 
 
 
