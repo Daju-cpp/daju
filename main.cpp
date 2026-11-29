@@ -1,4 +1,4 @@
-﻿// ============================================================
+// ============================================================
 //  大橘 桌面宠物 v9.0 · build29.9 (C++ / Win32 + GDI+)
 //  【版本口径】对外显示统一为 "v9.0 · build29.9"：面板左下角、崩溃日志里的
 //  version 与这里三处一致。改动来源以 _archive\builds 里的备份和《大橘更新史》为准，
@@ -1319,9 +1319,9 @@ static bool TtsEnsure();                                             // 同上�
 static int  g_ttsVoiceIdx = 0;
 static std::vector<std::wstring> g_ttsVoiceNames;
 static std::vector<IDispatch*>   g_ttsVoiceTokens;
-static void RenderGlassSheet(HWND hwnd);   // 前向声明（定义在 HomeControls 之后）
+static void RenderGlassSheet(HWND hwnd, const RECT* forceRect = nullptr);   // forceRect：按指定矩形出图并一次性提交（分层窗单帧放大用）
 static void CreateHomeSheet();             // 投喂动画结束后自动把大面板放回来
-static void RenderGlassSheet(HWND hwnd);   // 前向声明（定义在面板绘制区）
+static void RenderGlassSheet(HWND hwnd, const RECT* forceRect);   // 前向声明（定义在面板绘制区）
 static ULONGLONG FtToI64(const FILETIME& f) {
     return ((ULONGLONG)f.dwHighDateTime << 32) | (ULONGLONG)f.dwLowDateTime;
 }
@@ -6772,6 +6772,9 @@ static const std::vector<GlassCtrl>& MailListControls() {
         if (leftW > 470) leftW = 470;
         int x1 = 20 + leftW;                    // 列表列右边界
         int rx0 = x1 + 24, rx1 = W - 20;        // 写信列左右边界
+        // 最大化后窗口能到 1900+ 宽，右栏若直接拉到 W-20，收件人/主题/正文会被摊成几条超长横条，
+        // 按钮也被拉长（这就是"拉伸太大"的来源）。右栏宽度封顶 640，多出来的宽度留白。
+        if (rx1 - rx0 > 640) rx1 = rx0 + 640;
         // 左列：状态 + 邮件行 + 底部两钮
         v.push_back({GC::LABEL, IDC_ML_STATUS, {20,80,x1,104}, L"", NULL});
         int rowsTop = 110;
@@ -6974,7 +6977,7 @@ static void ApplyMailPreset(int id) {
     }
 }
 
-// b20：地址和服务商不匹配是真实踩过的坑（账户2 填了 daju2@163.com 却配 smtp.qq.com）。
+// b20：地址和服务商不匹配是真实踩过的坑（账户2 填了 daju2@example.com 却配 smtp.qq.com）。
 // 已知域名就给出对应 IMAP/SMTP，保存时提醒一句，避免"看着填好了、其实永远收不到"。
 struct MailProv { const wchar_t* dom; const wchar_t* imap; int iport; const wchar_t* smtp; int sport; const wchar_t* name; };
 static const MailProv* MailProvByAddr(const std::wstring& addr) {
@@ -10096,7 +10099,21 @@ static void DrawGlassCtrl(Graphics& g, const GlassCtrl& c) {
         Pen pen(off ? Color(255,205,196,190) : (hover ? Color(255,235,120,60) : Color(255,200,140,90)), hover ? 2.0f : 1.0f);
         g.DrawPath(&pen, &p);
         SolidBrush tb(off ? Color(255,150,140,132) : Color(255,80,50,30));
-        g.DrawString(c.text.c_str(), -1, &f, rf, &fC, &tb);
+        // 输入类字段左对齐（原来一律居中：正文/收件人/主题的文字会从框正中间冒出来）。
+        // 正文是多行，额外用顶部对齐 + 内边距，第一行贴左上角。
+        bool fieldSingle = (c.id == IDC_MC_TO || c.id == IDC_MC_SUBJ
+                            || c.id == IDC_MAIL_ADDR || c.id == IDC_MAIL_PASS || c.id == IDC_MAIL_HOST
+                            || c.id == IDC_MAIL_PORT || c.id == IDC_MAIL_SMTP || c.id == IDC_MAIL_SMTP_PORT);
+        bool fieldMulti  = (c.id == IDC_MC_BODY);
+        if (fieldMulti) {
+            RectF trf((float)(lx + 10), (float)(ly + 6), (float)(lw - 20), (float)(lh - 12));
+            g.DrawString(c.text.c_str(), -1, &f, trf, &fMN, &tb);
+        } else if (fieldSingle) {
+            RectF trf((float)(lx + 10), (float)ly, (float)(lw - 20), (float)lh);
+            g.DrawString(c.text.c_str(), -1, &f, trf, &fL, &tb);
+        } else {
+            g.DrawString(c.text.c_str(), -1, &f, rf, &fC, &tb);
+        }
         break;
     }
     case GC::EDIT: {
@@ -10274,11 +10291,15 @@ static const std::vector<GlassCtrl>& WeatherControls() {
     }
     return v;
 }
-static void RenderGlassSheet(HWND hwnd) {
+static void RenderGlassSheet(HWND hwnd, const RECT* forceRect) {
     TracePhase(PH_SHEET_PAINT);
     SheetKind kind = GetSheetKind(hwnd);
     if (kind == SheetKind::NONE) return;
     RECT wr; GetWindowRect(hwnd, &wr);
+    // 放大/还原专用：直接把「目标矩形」当窗口矩形来出图，交由末尾的 UpdateLayeredWindow
+    // 一次性完成「挪位 + 改尺寸 + 换位图」。原来的做法是先 SetWindowPos 再重绘，
+    // 中间会有一帧「窗口已跳到左上角、位图还是旧尺寸」，肉眼就是先扑左上角再变大。
+    if (forceRect) wr = *forceRect;
     int w = wr.right - wr.left, h = wr.bottom - wr.top;
     Bitmap* bg = GetPanelBg(hwnd);
     if (!bg || bg->GetWidth() < w || bg->GetHeight() < h) {   // 没有/尺寸不够就按本窗口重捕获
@@ -10958,8 +10979,18 @@ static void CreateMailListSheet() {
 // 读信窗沿用列表窗的矩形与大小态（点开一封邮件不该缩成小窗）
 static void CreateMailViewSheet() {
     if (g_mailSel < 0 || g_mailSel >= (int)g_mailItems.size()) { ShowBubble(L"先点一封邮件", 100); return; }
-    if (g_mailViewWnd && IsWindow(g_mailViewWnd)) DestroyWindow(g_mailViewWnd);
     MailBodyLoad(g_mailSel);
+    // 读信窗已经开着再点下一封：就地换正文重绘，不再 DestroyWindow 重建。
+    // 原来"点一封就销毁重建"，重建那一瞬分层位图不存在，桌面会透出来闪一下。
+    if (g_mailViewWnd && IsWindow(g_mailViewWnd)) {
+        RECT cr; GetClientRect(g_mailViewWnd, &cr);
+        g_mvW = cr.right; g_mvH = cr.bottom;
+        MailRewrap(g_mvW);
+        RenderGlassSheet(g_mailViewWnd);
+        ShowWindow(g_mailViewWnd, SW_SHOW);
+        SetForegroundWindow(g_mailViewWnd);
+        return;
+    }
     bool hasList = (g_mailListWnd && IsWindow(g_mailListWnd));
     RECT lr = { 0, 0, 0, 0 };
     bool listMax = false;
@@ -11006,28 +11037,30 @@ static void MailToggleMax(HWND hwnd, bool isView) {
     bool& flag = isView ? g_mvMax : g_mlMax;
     RECT& prev = isView ? g_mvPrev : g_mlPrev;
     RECT cur; GetWindowRect(hwnd, &cur);
+    RECT t;
     if (!flag) {
         PrepFullBg(hwnd);                               // 只有放大需要整幅工作区底图，缩小时沿用就行
         prev = cur;
-        RECT wa; WorkAreaPhysical(wa);
+        WorkAreaPhysical(t);
         flag = true;
-        SetWindowPos(hwnd, NULL, wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-        SheetRepaintNow(hwnd);                         // 一步全屏，立刻按新尺寸重绘
     } else {
-        RECT t = prev;
+        t = prev;
         if (t.right - t.left < 420 || t.bottom - t.top < 300) {
             RECT wa; WorkAreaPhysical(wa);
-            int w = 760, h = 620;
-            int lx = wa.left + ((wa.right - wa.left) - w) / 2;
-            int ly = wa.top + ((wa.bottom - wa.top) - h) / 2;
-            t = { lx, ly, lx + w, ly + h };
+            int w2 = 760, h2 = 620;
+            int lx = wa.left + ((wa.right - wa.left) - w2) / 2;
+            int ly = wa.top + ((wa.bottom - wa.top) - h2) / 2;
+            t = { lx, ly, lx + w2, ly + h2 };
         }
         flag = false;
-        SetWindowPos(hwnd, NULL, t.left, t.top, t.right - t.left, t.bottom - t.top,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-        SheetRepaintNow(hwnd);
     }
+    // 关键：先把布局尺寸切到目标尺寸，再让 RenderGlassSheet 按「目标矩形」出整幅位图。
+    // 末尾的 UpdateLayeredWindow 本来就同时负责挪窗口、改窗口尺寸、换位图，
+    // 所以这里不再调 SetWindowPos —— 原来是「先挪到左上角，下一帧再撑大」，肉眼就是先扑左上角。
+    int nw = t.right - t.left, nh = t.bottom - t.top;
+    if (isView) { g_mvW = nw; g_mvH = nh; MailRewrap(nw); }
+    else        { g_mlW = nw; g_mlH = nh; }
+    RenderGlassSheet(hwnd, &t);
     MailWinRemember(isView ? L"View" : L"List", hwnd, flag);
 }
 
@@ -14949,7 +14982,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                         const wchar_t* suf = MailSuffix();
                         if (suf && !g_mailAddr.empty() && g_mailAddr.find(L'@') == std::wstring::npos
                             && g_mailAddr.size() + wcslen(suf) + 1 < 96) {
-                            // 有人习惯把点写成 "@" 的位置（如 17361645508.163.com），这里把尾巴上的域名修成 @域名
+                            // 有人习惯把点写成 "@" 的位置（如 13800000000.163.com），这里把尾巴上的域名修成 @域名
                             std::wstring tail = std::wstring(L".") + suf;
                             if (g_mailAddr.size() > tail.size()
                                 && g_mailAddr.compare(g_mailAddr.size() - tail.size(), tail.size(), tail) == 0) {
@@ -16609,5 +16642,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     TerminateProcess(GetCurrentProcess(), 0);
     return (int)msg.wParam;
 }
+
+
 
 
