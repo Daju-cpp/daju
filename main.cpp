@@ -11174,27 +11174,40 @@ static int HitGlass(HWND hwnd, POINT pt) {
     return 0;
 }
 
-// 小弹窗（改名 / 右键菜单）的命中：这些窗口在 125% 缩放下收到的消息坐标会被放大 1.25 倍，
-// 直接用会点「删除」落到「取消」上（实测：点 (130,97) 判成了 close）。这里三种坐标都试一遍：
-// 原样 / 按 DPI 缩回去 / 按 DPI 再放大，先命中的算。
-static int SkinPopupHit(HWND hwnd, const std::vector<GlassCtrl>& list, POINT pt) {
+// 皮肤相关面板（皮肤本体 / 右键小菜单 / 改名窗）的命中换算。
+// 实测结论：125% 缩放下弹出面板实际是设计尺寸的 1.25 倍（设计 260x170 实际 325x212），
+// 系统送来的鼠标坐标同样是放大后的客户区坐标，而控件矩形是按设计尺寸排的。
+// 于是「点删除(视觉 y 约 122)」按原样去比会落到下方的「取消(120-148)」上，点重命名又落到删除上。
+// 之前那种「先按原样试、不中再 /k、再 *k」的猜法，只要第一档不中就永远串到邻居按钮上——
+// 用户看到的「点不同选项都乱套」就是这么来的。这里改成按窗口自报的客户区尺寸算一次确定比例，不猜。
+static int SkinPopupHit(HWND hwnd, const std::vector<GlassCtrl>& list, POINT pt, int layoutW, int layoutH) {
     auto match = [&](POINT p) -> int {
         for (const auto& c : list)
             if (PtInRect(&c.r, p) && (c.type == GC::BUTTON || c.type == GC::EDIT)) return c.id;
         return 0;
     };
-    int id = match(pt);
-    if (id) return id;
-    double k = (double)GetDpiForWindow(hwnd) / 96.0;
-    if (k > 1.01) {
-        POINT s = { (LONG)(pt.x / k), (LONG)(pt.y / k) };
-        id = match(s); if (id) return id;
-        POINT m = { (LONG)(pt.x * k), (LONG)(pt.y * k) };
-        id = match(m); if (id) return id;
+    RECT cr; GetClientRect(hwnd, &cr);
+    int cw = cr.right, ch = cr.bottom;
+    int hit = 0;
+    // 1) 客户区实测尺寸 != 布局尺寸：按比例一次换算（客户区是 325x212、布局 260x170 时比例正好 0.8）
+    if (layoutW > 0 && layoutH > 0 && cw > 0 && ch > 0 && (cw != layoutW || ch != layoutH))
+        hit = match(POINT{ (LONG)((long long)pt.x * layoutW / cw), (LONG)((long long)pt.y * layoutH / ch) });
+    // 2) 客户区就是布局尺寸：坐标本来就对，直接比
+    if (!hit) hit = match(pt);
+    // 3) 兜底：坐标明显超出布局范围（客户区报的是设计尺寸、消息坐标却被整倍放大）
+    if (!hit && layoutW > 0 && layoutH > 0 && (pt.x >= layoutW || pt.y >= layoutH)) {
+        double k = (double)GetDpiForWindow(hwnd) / 96.0;
+        if (k > 1.01) hit = match(POINT{ (LONG)(pt.x / k), (LONG)(pt.y / k) });
     }
-    return 0;
+    {   // 实测留痕：出问题能直接看出是客户区不等于布局尺寸，还是坐标本来就对不上
+        FILE* f = NULL;
+        if (_wfopen_s(&f, L"C:\\DesktopPet\\dbg_hit.txt", L"a") == 0 && f) {
+            fprintf(f, "lay=%dx%d cli=%dx%d raw=%ld,%ld hit=%d\n", layoutW, layoutH, cw, ch, (long)pt.x, (long)pt.y, hit);
+            fclose(f);
+        }
+    }
+    return hit;
 }
-
 // 面板窗口统一按「设计物理尺寸」下发并居中。
 // 实测结论（两次对照：PowerShell 侧 SetWindowPos 与进程内 SetWindowPos 落点不同）：
 //   本进程是 per-monitor aware，进程内 SetWindowPos 收到的是物理像素、1:1 落地；
@@ -14732,7 +14745,8 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             break;
         }
         case WM_LBUTTONDOWN: {
-            POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            POINT raw = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };   // 折算前的原始客户区坐标（皮肤类面板的命中换算用这个）
+            POINT pt = raw;
             {   // 125% 缩放下系统送来的鼠标坐标会被放大 1.25 倍（实测点 (130,97) 送来 (163,121)），
                 // 不折算回来点按钮就会落到旁边那个上——右键菜单点「删除」变「取消」就是这个原因
                 double k = (double)GetDpiForWindow(hwnd) / 96.0;
@@ -14757,8 +14771,9 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             HideBrSuggest();   // 点面板任何位置都先收起地址栏下拉（点下拉本身走 listbox 自己的消息）
             int id = HitGlass(hwnd, pt);
             SheetKind kind = GetSheetKind(hwnd);
-            if (kind == SheetKind::SKNMENU) id = SkinPopupHit(hwnd, SkinMenuControls(), pt);
-            if (kind == SheetKind::SKINNAME) id = SkinPopupHit(hwnd, SkinNameControls(), pt);
+            if (kind == SheetKind::SKIN)     id = SkinPopupHit(hwnd, SkinControls(), raw, g_skinW, g_skinH);
+            if (kind == SheetKind::SKNMENU)  id = SkinPopupHit(hwnd, SkinMenuControls(), raw, 260, 170);
+            if (kind == SheetKind::SKINNAME) id = SkinPopupHit(hwnd, SkinNameControls(), raw, 320, 150);
             if (id == IDC_AL_HOUR || id == IDC_AL_MIN || id == IDC_TODO_HOUR || id == IDC_TODO_MIN || id == IDC_TODO_TEXT || id == IDC_ANNIV_MMDD || id == IDC_ANNIV_TEXT
                 || id == IDC_AI_INPUT) {
                 g_editTarget = id; g_focusEdit = hwnd; g_editLen = 0; SetFocus(hwnd); RenderGlassSheet(hwnd); return 0;
