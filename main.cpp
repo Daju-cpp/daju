@@ -1,6 +1,6 @@
 // ============================================================
-//  大橘 桌面宠物 Daju_2 · Build 30 (C++ / Win32 + GDI+)
-//  【版本口径】对外只显示 "Daju_2"（面板左下角、菜单、备份包、安装包）；Build 号
+//  大橘 桌面宠物 Daju_1 · Build 30 (C++ / Win32 + GDI+)
+//  【版本口径】对外只显示 "Daju_1"（面板左下角、菜单、备份包、安装包）；Build 号
 //  （Build 30 · 261129-1）不对外露面，只写在 kBuildTag、boot.log 与仓库里可查。
 //  改动来源以 _archive\builds 里的备份和《大橘更新史》为准，
 //  代码注释只写"为什么这样写"，不再逐条标注首次出现在哪一版。
@@ -515,7 +515,7 @@ static int  g_pomoTodayMin = 0;          // 今日累计专注分钟
 static int  g_pomoTodayDate = 0;         // 累计归属日期 yyyymmdd（跨天自动清零）
 static HWND g_pomoWnd = NULL;
 static HWND g_overviewWnd = NULL;        // 今日总览面板
-static const wchar_t* kAppVerStr = L"Daju_2";   // 面板左下角/菜单/备份包共用。对外只显示这个，
+static const wchar_t* kAppVerStr = L"Daju_1";   // 面板左下角/菜单/备份包共用。对外只显示这个，
                                                  // Build 号一律不露（Build 30 只在代码库与本文件里查）
 static const wchar_t* kBuildTag = L"build30 · 261129-1";  // 内部 build 代号（2026-11-29 当天第 1 次改版），
                                                           // 只写进日志/备份清单，界面不显示
@@ -14544,7 +14544,6 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         case WM_RBUTTONUP: {   // 标签条右键菜单（只对 BROWSER 有效，其他面板维持原样）
             if (GetSheetKind(hwnd) == SheetKind::SKIN) {
-                // 皮肤面板：右键任一套皮肤 → 改名（内建那套不给改，它不来自皮肤目录）
                 POINT cli = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
                 SkinLayout L = SkinLayoutCalc();
                 int slot = -1;
@@ -14552,6 +14551,9 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     RECT b = SkinSlotRect(L, i);
                     if (PtInRect(&b, cli)) { slot = i; break; }
                 }
+                { FILE* f = fopen("C:\\DesktopPet\\dbg_rclick.txt", "a");
+                  if (f) { fprintf(f, "RUP pt=%d,%d slot=%d cap=%d page=%d n=%d W=%d H=%d\n",
+                                    (int)cli.x, (int)cli.y, slot, L.capacity, g_skinPage, SkinItemCount(), L.W, L.H); fclose(f); } }
                 if (slot >= 0) {
                     int item = g_skinPage * L.capacity + slot;
                     if (item >= 1 && item < SkinItemCount()) { CreateSkinNameSheet(g_skinsList[item - 1]); return 0; }
@@ -17339,6 +17341,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     TerminateProcess(GetCurrentProcess(), 0);
     return (int)msg.wParam;
 }
+
 
 
 

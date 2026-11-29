@@ -44,12 +44,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "大橘"
             VALUE "FileDescription",  "大橘桌面宠物"
-            VALUE "FileVersion",      "Daju_2"
+            VALUE "FileVersion",      "Daju_1"
             VALUE "InternalName",     "Daju"
             VALUE "LegalCopyright",   "大橘桌面宠物"
             VALUE "OriginalFilename", "Daju.exe"
             VALUE "ProductName",      "大橘桌面宠物"
-            VALUE "ProductVersion",   "Daju_2"
+            VALUE "ProductVersion",   "Daju_1"
         END
     END
     BLOCK "VarFileInfo"
@@ -57,4 +57,5 @@ BEGIN
         VALUE "Translation", 0x0804, 1200
     END
 END
+
 
