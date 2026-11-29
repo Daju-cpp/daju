@@ -994,6 +994,32 @@ static void SkinSetCustomName(const std::wstring& dirName, const std::wstring& n
     RegCloseKey(k);
 }
 
+// 改名前把「原始文件设定名」存一份，方便「默认名」按钮原样恢复（改完 ini 里的旧名就没了）
+static std::wstring SkinNameDefault(const std::wstring& dirName);   // 定义在下面
+static void SkinSaveDefName(const std::wstring& dirName) {
+    if (dirName.empty()) return;
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet\\SkinNames", 0, NULL, 0,
+                        KEY_SET_VALUE | KEY_QUERY_VALUE, NULL, &k, NULL) != ERROR_SUCCESS) return;
+    std::wstring key = L"def_" + dirName;
+    wchar_t cur[256] = {0}; DWORD sz = sizeof(cur) - 2, type = REG_SZ;
+    bool have = RegQueryValueExW(k, key.c_str(), NULL, &type, (BYTE*)cur, &sz) == ERROR_SUCCESS && cur[0];
+    if (!have) {
+        std::wstring d = SkinNameDefault(dirName);
+        RegSetValueExW(k, key.c_str(), 0, REG_SZ, (const BYTE*)d.c_str(), (DWORD)((d.size() + 1) * sizeof(wchar_t)));
+    }
+    RegCloseKey(k);
+}
+static std::wstring SkinLoadDefName(const std::wstring& dirName) {
+    HKEY k; std::wstring out;
+    if (dirName.empty()) return out;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet\\SkinNames", 0, KEY_READ, &k) != ERROR_SUCCESS) return out;
+    wchar_t buf[256] = {0}; DWORD sz = sizeof(buf) - 2, type = REG_SZ;
+    if (RegQueryValueExW(k, (L"def_" + dirName).c_str(), NULL, &type, (BYTE*)buf, &sz) == ERROR_SUCCESS && buf[0]) out = buf;
+    RegCloseKey(k);
+    return out;
+}
+
 // 皮肤目录里 skin.ini 的 name= 优先，其次用目录名（这是「文件设定名」，改名窗的默认值就用它）
 static std::wstring SkinNameDefault(const std::wstring& dirName) {
     std::wstring ini = SkinRoot() + dirName + L"\\skin.ini";
@@ -1025,6 +1051,60 @@ static std::wstring SkinDisplayName(const std::wstring& dirName) {
     std::wstring custom = SkinCustomName(dirName);
     if (!custom.empty()) return custom;
     return SkinNameDefault(dirName);
+}
+
+// 真正把新名字写回皮肤目录里的 skin.ini（name= 那一行），这样导出/别的程序读到也是新名字
+static void SkinWriteIniName(const std::wstring& dirName, const std::wstring& name) {
+    if (dirName.empty()) return;
+    std::wstring ini = SkinRoot() + dirName + L"\\skin.ini";
+    std::string utf8;
+    if (!name.empty()) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, name.c_str(), -1, NULL, 0, NULL, NULL);
+        if (n > 0) { utf8.resize(n - 1); WideCharToMultiByte(CP_UTF8, 0, name.c_str(), -1, &utf8[0], n, NULL, NULL); }
+    }
+    std::string all;
+    HANDLE f = CreateFileW(ini.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        char buf[1024] = {0}; DWORD got = 0;
+        ReadFile(f, buf, sizeof(buf) - 1, &got, NULL); CloseHandle(f);
+        all.assign(buf, got);
+    }
+    // 逐行改写 name= ；没有这行就在最前面补一行
+    std::string out, line;
+    bool done = false;
+    size_t pos = 0;
+    while (pos <= all.size()) {
+        size_t e = all.find('\n', pos);
+        line = all.substr(pos, (e == std::string::npos) ? std::string::npos : e - pos);
+        if (line.find("name=") == 0) { out += "name=" + utf8 + "\n"; done = true; }
+        else if (!line.empty()) out += line + (e == std::string::npos ? "" : "\n");
+        else if (e != std::string::npos) out += "\n";
+        if (e == std::string::npos) break;
+        pos = e + 1;
+    }
+    if (!done) out = "name=" + utf8 + "\n" + out;
+    HANDLE w = CreateFileW(ini.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (w != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0; WriteFile(w, out.c_str(), (DWORD)out.size(), &wr, NULL); CloseHandle(w);
+    }
+}
+
+static void FreeSkinThumbs();   // 定义在缩略图那一段，这里先声明
+
+// 改名落地：写进皮肤目录的 skin.ini（真改文件），同时存一份注册表覆盖值让界面立刻跟着变。
+// 传空字符串 = 恢复成改名前文件里那个名字。
+static void SkinCommitName(const std::wstring& dir, const std::wstring& t) {
+    if (dir.empty()) return;
+    if (t.empty()) {
+        std::wstring def = SkinLoadDefName(dir);
+        if (!def.empty()) SkinWriteIniName(dir, def);
+        SkinSetCustomName(dir, L"");
+    } else {
+        SkinSaveDefName(dir);
+        SkinWriteIniName(dir, t);
+        SkinSetCustomName(dir, t);
+    }
+    FreeSkinThumbs();
 }
 
 // 导入 .daju-skin（ZIP）：解到临时目录，找到真正的皮肤根后再搬进 data\skins\<包名>\
@@ -11094,6 +11174,27 @@ static int HitGlass(HWND hwnd, POINT pt) {
     return 0;
 }
 
+// 小弹窗（改名 / 右键菜单）的命中：这些窗口在 125% 缩放下收到的消息坐标会被放大 1.25 倍，
+// 直接用会点「删除」落到「取消」上（实测：点 (130,97) 判成了 close）。这里三种坐标都试一遍：
+// 原样 / 按 DPI 缩回去 / 按 DPI 再放大，先命中的算。
+static int SkinPopupHit(HWND hwnd, const std::vector<GlassCtrl>& list, POINT pt) {
+    auto match = [&](POINT p) -> int {
+        for (const auto& c : list)
+            if (PtInRect(&c.r, p) && (c.type == GC::BUTTON || c.type == GC::EDIT)) return c.id;
+        return 0;
+    };
+    int id = match(pt);
+    if (id) return id;
+    double k = (double)GetDpiForWindow(hwnd) / 96.0;
+    if (k > 1.01) {
+        POINT s = { (LONG)(pt.x / k), (LONG)(pt.y / k) };
+        id = match(s); if (id) return id;
+        POINT m = { (LONG)(pt.x * k), (LONG)(pt.y * k) };
+        id = match(m); if (id) return id;
+    }
+    return 0;
+}
+
 // 面板窗口统一按「设计物理尺寸」下发并居中。
 // 实测结论（两次对照：PowerShell 侧 SetWindowPos 与进程内 SetWindowPos 落点不同）：
 //   本进程是 per-monitor aware，进程内 SetWindowPos 收到的是物理像素、1:1 落地；
@@ -14602,9 +14703,16 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     cli.y = (LONG)((double)cli.y * L.H / chh);
                 }
                 int slot = -1;
-                for (int i = 0; i < L.capacity; ++i) {
-                    RECT b = SkinSlotRect(L, i);
-                    if (PtInRect(&b, cli)) { slot = i; break; }
+                double kk = (double)GetDpiForWindow(hwnd) / 96.0;
+                for (int pass = 0; pass < 3 && slot < 0; ++pass) {
+                    POINT q = cli;
+                    if (pass == 1 && kk > 1.01) { q.x = (LONG)(cli.x / kk); q.y = (LONG)(cli.y / kk); }
+                    else if (pass == 2 && kk > 1.01) { q.x = (LONG)(cli.x * kk); q.y = (LONG)(cli.y * kk); }
+                    else if (pass > 0) break;
+                    for (int i = 0; i < L.capacity; ++i) {
+                        RECT b = SkinSlotRect(L, i);
+                        if (PtInRect(&b, q)) { slot = i; cli = q; break; }
+                    }
                 }
                 if (slot >= 0) {
                     int item = g_skinPage * L.capacity + slot;
@@ -14649,6 +14757,8 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             HideBrSuggest();   // 点面板任何位置都先收起地址栏下拉（点下拉本身走 listbox 自己的消息）
             int id = HitGlass(hwnd, pt);
             SheetKind kind = GetSheetKind(hwnd);
+            if (kind == SheetKind::SKNMENU) id = SkinPopupHit(hwnd, SkinMenuControls(), pt);
+            if (kind == SheetKind::SKINNAME) id = SkinPopupHit(hwnd, SkinNameControls(), pt);
             if (id == IDC_AL_HOUR || id == IDC_AL_MIN || id == IDC_TODO_HOUR || id == IDC_TODO_MIN || id == IDC_TODO_TEXT || id == IDC_ANNIV_MMDD || id == IDC_ANNIV_TEXT
                 || id == IDC_AI_INPUT) {
                 g_editTarget = id; g_focusEdit = hwnd; g_editLen = 0; SetFocus(hwnd); RenderGlassSheet(hwnd); return 0;
@@ -15216,16 +15326,14 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     size_t a = t.find_first_not_of(L" \t　");
                     size_t b = t.find_last_not_of(L" \t　");
                     t = (a == std::wstring::npos) ? std::wstring() : t.substr(a, b - a + 1);
-                    SkinSetCustomName(g_sknDir, t);
-                    FreeSkinThumbs();
-                    if (t.empty()) ShowBubble(L"名字改回文件里那个了", 120);
+                    SkinCommitName(g_sknDir, t);
+                    if (t.empty()) ShowBubble(L"名字改回改名前那个了", 120);
                     else ShowBubble(L"改好了：" + t, 120);
                     DestroyWindow(hwnd); return 0;
                 }
                 if (id == IDC_SKN_DEF) {
-                    SkinSetCustomName(g_sknDir, L"");      // 直接回到 skin.ini 的 name=
-                    FreeSkinThumbs();
-                    ShowBubble(L"名字改回文件里那个了", 120);
+                    SkinCommitName(g_sknDir, L"");         // 回到改名前文件里那个名字
+                    ShowBubble(L"名字改回改名前那个了", 120);
                     DestroyWindow(hwnd); return 0;
                 }
                 if (id == IDC_SKN_CLOSE) { DestroyWindow(hwnd); return 0; }
@@ -15738,9 +15846,8 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     size_t a = t.find_first_not_of(L" \t　");
                     size_t b = t.find_last_not_of(L" \t　");
                     t = (a == std::wstring::npos) ? std::wstring() : t.substr(a, b - a + 1);
-                    SkinSetCustomName(g_sknDir, t);
-                    FreeSkinThumbs();
-                    ShowBubble(t.empty() ? L"名字改回文件里那个了" : L"改好了：" + t, 120);
+                    SkinCommitName(g_sknDir, t);
+                    ShowBubble(t.empty() ? L"名字改回改名前那个了" : L"改好了：" + t, 120);
                     DestroyWindow(hwnd); return 0;
                 }
                 else if (ch >= 32 && g_sknText.size() < 40) {
