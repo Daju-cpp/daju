@@ -14754,11 +14754,9 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         case WM_LBUTTONDOWN: {
             POINT raw = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };   // 折算前的原始客户区坐标（皮肤类面板的命中换算用这个）
             POINT pt = raw;
-            {   // 125% 缩放下系统送来的鼠标坐标会被放大 1.25 倍（实测点 (130,97) 送来 (163,121)），
-                // 不折算回来点按钮就会落到旁边那个上——右键菜单点「删除」变「取消」就是这个原因
-                double k = (double)GetDpiForWindow(hwnd) / 96.0;
-                if (k > 1.01) { pt.x = (LONG)(pt.x / k); pt.y = (LONG)(pt.y / k); }
-            }
+            // 实测（dbg_click.txt）：本进程里面板客户区就是设计尺寸 460x604，鼠标消息坐标也在这个尺度，
+            // 不需要任何 DPI 折算。之前那段 ÷GetDpiForWindow/96 会把 y=125（正好落在「大橘的家」116-146）
+            // 压成 y=100，落进上一格「投喂食物」80-110 —— 用户点「大橘的家」结果变成抚摸/投喂的就是它。
             SheetKind mk0 = GetSheetKind(hwnd);
             if (mk0 == SheetKind::MAILVIEW || mk0 == SheetKind::MAILLIST) {
                 // 无边框窗口：贴边 7px 拖一下就是缩放（自己实现，不依赖系统厚边框）
