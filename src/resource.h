@@ -306,6 +306,9 @@
 #define IDC_SKN_OK        3251  // 确定
 #define IDC_SKN_DEF       3252  // 恢复文件里的默认名
 #define IDC_SKN_CLOSE     3253  // 取消 / 关闭
+#define IDC_SKNM_RENAME   3260  // 右键小菜单：重命名
+#define IDC_SKNM_DEL      3261  // 右键小菜单：删除这套皮肤（按两次才真删）
+#define IDC_SKNM_CLOSE    3262  // 右键小菜单：取消
 #define IDM_BROWSER       232   // 大橘菜单 → 大橘浏览器
 #define IDC_BR_CLOSE      1130  // 浏览器面板右上角关闭钮（本体绘制）
 #define IDC_BR_MAX        1131  // 浏览器面板右上角最大化 / 还原钮（本体绘制）
