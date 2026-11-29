@@ -1251,7 +1251,14 @@ display:flex;align-items:center;justify-content:center}
 document.getElementById('u').textContent=decodeURIComponent("__URL__");
 document.getElementById('w').textContent=decodeURIComponent("__WHY__");
 </script></body></html>)HTML";
-    std::wstring u = EscapeJs(UrlEncode(url)), w = EscapeJs(UrlEncode(why));
+    // 2026-11-29 巡检：UrlEncode 把空格编成 '+'，而页面用 decodeURIComponent 还原（它只认 %XX，
+    // 不把 '+' 当空格），于是错误页的“原因”里所有空格都显示成加号。实测截图证据：
+    // "域名解析不到（DNS+查不到这台主机）"、"服务没响应+/+端口没开"。
+    // 这里把 '+' 换成 %20，JS 解码后就恢复成空格；只动错误页的这两处，不影响搜索词编码。
+    std::wstring u = UrlEncode(url), w = UrlEncode(why);
+    ReplaceAll(u, L"+", L"%20");
+    ReplaceAll(w, L"+", L"%20");
+    u = EscapeJs(u); w = EscapeJs(w);
     size_t p1 = h.find(L"__URL__");
     if (p1 != std::wstring::npos) h.replace(p1, 7, u);
     size_t p2 = h.find(L"__WHY__");
