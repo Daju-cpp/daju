@@ -6718,6 +6718,17 @@ static POINT g_mailResizePt = {0,0};
 static std::wstring MailClipText(const std::wstring& s, size_t n) {
     return s.size() <= n ? s : s.substr(0, n) + L"…";
 }
+// 从 URL 里取出站点名（协议头之后到第一个 / 之前），点链接前给用户看一眼到底要去哪个站
+static std::wstring MailDomainOf(const std::wstring& u) {
+    size_t a = u.find(L"://");
+    size_t b = (a == std::wstring::npos) ? 0 : a + 3;
+    size_t e = u.find_first_of(L"/?#", b);
+    std::wstring d = u.substr(b, (e == std::wstring::npos ? u.size() : e) - b);
+    if (!d.empty() && d[0] == L'@') d.erase(0, 1);          // mailto:xxx@域名 的写法
+    size_t at = d.find(L'@');
+    if (at != std::wstring::npos) d = d.substr(at + 1);
+    return d.empty() ? u : d;
+}
 static std::wstring MailShortFrom(const std::wstring& f) {
     size_t a = f.find(L'<');
     std::wstring s = (a == std::wstring::npos) ? f : f.substr(0, a);
@@ -14656,6 +14667,12 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     int li = id - IDC_MV_LINK0;
                     if (li < (int)g_mailLinks.size()) {
                         std::wstring u = g_mailLinks[(size_t)li];
+                        // 邮件里的链接最容易成钓鱼入口：先把完整地址和站点摆出来，默认按钮是"不打开"
+                        std::wstring msg = L"这封邮件里的链接：\n\n" + u +
+                                           L"\n\n站点：" + MailDomainOf(u) +
+                                           L"\n\n不认识的站点就别点。要打开吗？";
+                        if (MessageBoxW(hwnd, msg.c_str(), L"确认打开链接",
+                                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return 0;
                         OpenWebUrl(u);          // 按「网页跳转」设置走：默认在大橘浏览器里打开
                         ShowBubble(L"正在打开：" + MailClipText(u, 40), 120);
                     }
