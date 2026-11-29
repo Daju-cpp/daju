@@ -1,4 +1,4 @@
-﻿// ============================================================
+// ============================================================
 //  大橘 桌面宠物 v9.0 · build29.9 (C++ / Win32 + GDI+)
 //  【版本口径】对外显示统一为 "v9.0 · build29.9"：面板左下角、崩溃日志里的
 //  version 与这里三处一致。改动来源以 _archive\builds 里的备份和《大橘更新史》为准，
@@ -480,6 +480,7 @@ static int g_weatherLastHour = -1;      // 上次播报的小时（-1=首次立�
 #define WM_APP_BOOTDEFER  (WM_APP + 12)  // 消息循环起来之后再做的启动项
 #define WM_APP_VISHEAL    (WM_APP + 13)  // 主窗被面板 SW_HIDE 后无人恢复时，由自检兜底显示
 #define WM_APP_MAILJOB    (WM_APP + 20)  // 邮件后台任务完成（lParam = new MailJob*，界面线程回收）
+#define WM_APP_MAILTRANS  (WM_APP + 21)  // 邮件翻译完成（wParam=1 成功 / 0 失败，lParam=new std::wstring）
 static HWND g_weatherBar = NULL;        // 天气小条窗口
 static std::wstring g_barTemp, g_barHum, g_barUV, g_barDesc;   // 小条数据
 static std::vector<int> g_barHours, g_barTemps;                // 24 小时折线（整点小时 + 温度）
@@ -794,6 +795,16 @@ static void BootMark(const wchar_t* tag);   // 启动/调试时间轴（定义�
 static std::wstring g_skinName;      // 当前皮肤目录名（空 = 内建）
 static std::vector<std::wstring> g_skinsList;   // 皮肤面板打开时刷新的已装皮肤列表
 static HWND g_skinWnd = NULL;                   // 皮肤面板窗口
+// Daju_1 改版：皮肤面板支持最大化 + 磁贴视图。布局随尺寸/视图/页码重算，和「大橘的家」同一套做法。
+static int  g_skinW = 460, g_skinH = 400;       // 面板当前客户区尺寸
+static bool g_skinMax = false;                  // true = 贴满工作区
+static bool g_skinTile = false;                 // true = 磁贴（缩略图方块）视图
+static int  g_skinPage = 0;                     // 装太多皮肤时的翻页号
+static float g_skinScale = 1.10f;               // 最大化时字号/控件等比放大一点点
+static RECT g_skinPrevRect = {0,0,0,0};         // 最大化前的矩形（还原用）
+static void PrepFullBg(HWND hwnd);              // 皮肤面板最大化要用（定义在后）
+static void SheetRepaintNow(HWND hwnd);
+static void ApplySkinLayout();
 static HWND g_volWnd = NULL;                    // 音量小窗（选档位）
 static HWND g_ttsWnd = NULL;                    // 人声播报小窗（音色/音调/语速）
 static std::wstring SkinRoot();   // 定义在 g_dataDir 之后（约 2075 行）
@@ -1319,9 +1330,9 @@ static bool TtsEnsure();                                             // 同上�
 static int  g_ttsVoiceIdx = 0;
 static std::vector<std::wstring> g_ttsVoiceNames;
 static std::vector<IDispatch*>   g_ttsVoiceTokens;
-static void RenderGlassSheet(HWND hwnd);   // 前向声明（定义在 HomeControls 之后）
+static void RenderGlassSheet(HWND hwnd, const RECT* forceRect = nullptr);   // forceRect：按指定矩形出图并一次性提交（分层窗单帧放大用）
 static void CreateHomeSheet();             // 投喂动画结束后自动把大面板放回来
-static void RenderGlassSheet(HWND hwnd);   // 前向声明（定义在面板绘制区）
+static void RenderGlassSheet(HWND hwnd, const RECT* forceRect);   // 前向声明（定义在面板绘制区）
 static ULONGLONG FtToI64(const FILETIME& f) {
     return ((ULONGLONG)f.dwHighDateTime << 32) | (ULONGLONG)f.dwLowDateTime;
 }
@@ -6599,29 +6610,291 @@ static void LeaveFocus(HWND hwnd);
 // 大橘口袋控件清单定义在窗口过程之后，渲染分发要先用到，这里前置
 static const std::vector<GlassCtrl>& PocketControls();
 
-// 右键一级菜单（毛玻璃面板）控件清单
-// ---------- 大橘皮肤面板（460×400） ----------
-// 第 0 行固定是「内建大橘」，后面按 data\skins 下实际存在的目录顺序排；文字在绘制时动态拼（带「当前」标记）
+// ================= 大橘皮肤面板（Daju_1 改版） =================
+// 这一版解决「皮肤装多了列表就装不下、后面几套根本看不见」的问题，改动三件事：
+//   1) 加「最大化 / 还原」：和「大橘之家」「大橘邮箱」同一套做法 —— 按物理工作区一步到位、
+//      PrepFullBg 抓整幅底图、SheetRepaintNow 重排重绘，不做拉伸动画。
+//      最大化时字号/行高按 g_skinScale 等比放大一点点（按钮也跟着变大一档），一屏能铺下 20 多套。
+//   2) 加「磁贴视图」：每套皮肤一块带预览图的方块磁贴，点哪块换哪套；装十几套时比长条列表好找。
+//   3) 装不下的部分用「上一页 / 下一页」翻页，行 id 与磁贴 id 都是连续段，
+//      布局只由 SkinLayoutCalc 算一次，绘制 / 命中 / 点击三处共用，不会各画各的。
+struct SkinLayout {
+    int W, H, padX;
+    int headTop, headH;
+    int contentTop, contentBottom;
+    int footTop, footBottom;
+    int rowH, listRows;                              // 列表模式
+    int tileW, tileH, tileGap, tileCols, tileRows;   // 磁贴模式
+    int capacity;                                    // 一页能放几个（含「内建大橘」）
+};
+
+static SkinLayout SkinLayoutCalc() {
+    SkinLayout L = SkinLayout();
+    int W = (g_skinW > 200) ? g_skinW : 460;
+    int H = (g_skinH > 200) ? g_skinH : 400;
+    L.W = W; L.H = H;
+    if (!g_skinMax) {
+        // 小窗：保持原版 460×400 的骨架，只是把标题行右侧让出两个按钮的位置
+        L.padX = 20; L.headTop = 8; L.headH = 30;
+        L.contentTop = 44; L.contentBottom = 236;
+        L.footTop = 246; L.footBottom = 276;
+        if (g_skinTile) {
+            // 小窗磁贴也走正方形：先按高度定边长（两行），再看宽度能排几列，能多放就多放
+            int areaW = W - L.padX * 2;
+            int areaH = L.contentBottom - L.contentTop;
+            L.tileGap = 8;
+            int side = (areaH - L.tileGap) / 2;
+            L.tileW = side; L.tileH = side;
+            L.tileCols = (areaW + L.tileGap) / (side + L.tileGap);
+            L.tileRows = (areaH + L.tileGap) / (side + L.tileGap);
+            if (L.tileCols < 1) L.tileCols = 1;
+            if (L.tileRows < 1) L.tileRows = 1;
+        } else {
+            L.rowH = 32; L.listRows = 6;
+        }
+    } else {
+        float sc = g_skinScale;
+        L.padX = (int)(24 * sc); L.headTop = (int)(14 * sc); L.headH = (int)(34 * sc);
+        L.contentTop = (int)(64 * sc);
+        L.footBottom = H - (int)(18 * sc);
+        L.footTop = L.footBottom - (int)(42 * sc);
+        L.contentBottom = L.footTop - (int)(14 * sc);
+        if (g_skinTile) {
+            L.tileGap = (int)(14 * sc);
+            L.tileW = (int)(176 * sc); L.tileH = L.tileW;   // 方块磁贴
+            L.tileCols = (W - L.padX * 2 + L.tileGap) / (L.tileW + L.tileGap);
+            if (L.tileCols < 1) L.tileCols = 1;
+            L.tileRows = (L.contentBottom - L.contentTop + L.tileGap) / (L.tileH + L.tileGap);
+            if (L.tileRows < 1) L.tileRows = 1;
+        } else {
+            L.rowH = (int)(40 * sc); L.listRows = 0;
+        }
+    }
+    if (g_skinTile) {
+        // 上限 24（磁贴 id 段只有 24 个），超出就整行砍，别出现半截的末行
+        if (L.tileCols * L.tileRows > IDC_SKIN_ROWMAX) {
+            L.tileRows = IDC_SKIN_ROWMAX / L.tileCols;
+            if (L.tileRows < 1) L.tileRows = 1;
+        }
+        L.capacity = L.tileCols * L.tileRows;
+    } else {
+        if (L.listRows <= 0) L.listRows = (L.contentBottom - L.contentTop) / (L.rowH > 0 ? L.rowH : 1);
+        if (L.listRows < 1) L.listRows = 1;
+        L.capacity = L.listRows;
+    }
+    if (L.capacity > IDC_SKIN_ROWMAX) L.capacity = IDC_SKIN_ROWMAX;
+    if (L.capacity < 1) L.capacity = 1;
+    return L;
+}
+// slot = 本页里的第几格（0 起）→ 该格的屏幕矩形
+static RECT SkinSlotRect(const SkinLayout& L, int slot) {
+    if (g_skinTile) {
+        int col = slot % L.tileCols, row = slot / L.tileCols;
+        int x = L.padX + col * (L.tileW + L.tileGap);
+        int y = L.contentTop + row * (L.tileH + L.tileGap);
+        RECT r = { x, y, x + L.tileW, y + L.tileH };
+        return r;
+    }
+    int y = L.contentTop + slot * L.rowH;
+    RECT r = { L.padX, y, L.W - L.padX, y + L.rowH - 4 };
+    return r;
+}
+static int SkinItemCount() { return 1 + (int)g_skinsList.size(); }
+static int SkinPageCount() {
+    SkinLayout L = SkinLayoutCalc();
+    int n = SkinItemCount();
+    return (n + L.capacity - 1) / L.capacity;
+}
+static std::wstring SkinItemName(int item) {
+    if (item == 0) return L"内建大橘";
+    int k = item - 1;
+    if (k < 0 || k >= (int)g_skinsList.size()) return L"";
+    std::wstring disp = SkinDisplayName(g_skinsList[k]);
+    // 两个目录的 skin.ini name= 撞名时（比如 blucat 和「夜色蓝猫」都叫夜色蓝猫），
+    // 光看名字分不清是哪一个：第一份保留显示名，后面的直接显示目录名，稳定不随选中变化
+    for (size_t i = 0; i < g_skinsList.size(); ++i) {
+        if ((int)i == k) continue;
+        if (SkinDisplayName(g_skinsList[i]) == disp) {
+            // 目录名和显示名不一样的那一份改用目录名区分（blucat ↔ 夜色蓝猫 这类），
+            // 目录名本就等于显示名的那一份保持原样，两边永远能分清
+            if (g_skinsList[k] != disp) return g_skinsList[k];
+            break;
+        }
+    }
+    return disp;
+}
+static bool SkinItemIsCurrent(int item) {
+    if (item == 0) return g_skinName.empty();
+    int k = item - 1;
+    if (k < 0 || k >= (int)g_skinsList.size()) return false;
+    return g_skinName == g_skinsList[k];
+}
+static std::wstring SkinRowText(int idx) {
+    std::wstring disp = SkinItemName(idx);
+    if (disp.empty()) return disp;
+    if (SkinItemIsCurrent(idx)) disp += L"（当前）";
+    return disp;
+}
+
+// 磁贴预览图缓存：按「皮肤目录名 + 边长」缓存，换皮肤/关面板时统一释放。
+struct SkinThumbEntry { std::wstring key; int size; Bitmap* bmp; };
+static std::vector<SkinThumbEntry> g_skinThumbs;
+static void FreeSkinThumbs() {
+    for (size_t i = 0; i < g_skinThumbs.size(); ++i) if (g_skinThumbs[i].bmp) delete g_skinThumbs[i].bmp;
+    g_skinThumbs.clear();
+}
+static Bitmap* SkinThumbBmp(const std::wstring& dirName, int size) {
+    if (size < 24) size = 24;
+    if (size > 256) size = 256;
+    for (size_t i = 0; i < g_skinThumbs.size(); ++i)
+        if (g_skinThumbs[i].size == size && g_skinThumbs[i].key == dirName) return g_skinThumbs[i].bmp;
+    Bitmap* src = NULL;
+    if (dirName.empty()) {
+        src = g_idle0 ? g_idle0 : g_happy;          // 内建大橘：用内建待机帧当预览
+    } else {
+        std::wstring dir = SkinRoot() + dirName + L"\\";
+        std::wstring p = SkinPicPath(dir, L"idle0");
+        if (p.empty()) p = SkinPicPath(dir, L"squat2");
+        if (p.empty()) p = SkinPicPath(dir, L"walk0");
+        if (!p.empty()) src = LoadPngFile(p);
+    }
+    Bitmap* out = NULL;
+    if (src) {
+        out = new Bitmap(size, size, PixelFormat32bppPARGB);
+        Graphics gs(out);
+        gs.Clear(Color(0, 0, 0, 0));
+        gs.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        double sw = (double)src->GetWidth(), sh = (double)src->GetHeight();
+        if (sw > 0 && sh > 0) {
+            double k = (size * 0.94) / (sw > sh ? sw : sh);   // 留一点边，别顶满
+            int dw = (int)(sw * k), dh = (int)(sh * k);
+            if (dw < 1) dw = 1; if (dh < 1) dh = 1;
+            gs.DrawImage(src, RectF((float)((size - dw) / 2), (float)((size - dh) / 2), (float)dw, (float)dh),
+                         0, 0, (float)src->GetWidth(), (float)src->GetHeight(), UnitPixel);
+        }
+        if (!dirName.empty()) delete src;               // 内建帧是全局对象，不能删
+    }
+    SkinThumbEntry e; e.key = dirName; e.size = size; e.bmp = out;
+    g_skinThumbs.push_back(e);
+    return out;
+}
+
+// 皮肤面板控件清单：尺寸 / 视图 / 页码 / 皮肤数任一变化就重建（绘制与命中共用）
 static const std::vector<GlassCtrl>& SkinControls() {
     static std::vector<GlassCtrl> v;
-    if (v.empty()) {
-        v.push_back({GC::LABEL, 0, {20,12,300,36}, L"大橘皮肤", NULL});
-        for (int i = 0; i < 6; ++i)
-            v.push_back({GC::BUTTON, IDC_SKIN_ROW0 + i, {20, 44 + 32 * i, 440, 74 + 32 * i}, L"", NULL});
-        v.push_back({GC::BUTTON, IDC_SKIN_IMPORT, {20,246,220,276}, L"导入皮肤包", NULL});
-        v.push_back({GC::BUTTON, IDC_SKIN_DIR,    {240,246,440,276}, L"打开皮肤目录", NULL});
-        v.push_back({GC::BUTTON, IDC_SKIN_CLOSE,  {20,318,440,352}, L"关闭", NULL});
+    static int bw = -999, bh = -999, bp = -1, bi = -1;
+    static bool bmax = false, btile = false;
+    if (!v.empty() && bw == g_skinW && bh == g_skinH && bmax == g_skinMax
+        && btile == g_skinTile && bp == g_skinPage && bi == (int)g_skinsList.size()) return v;
+    v.clear();
+    bw = g_skinW; bh = g_skinH; bmax = g_skinMax; btile = g_skinTile;
+    bp = g_skinPage; bi = (int)g_skinsList.size();
+
+    SkinLayout L = SkinLayoutCalc();
+    float sc = g_skinMax ? g_skinScale : 1.0f;
+    int btnH = L.headH;
+    int bwMax  = (int)(140 * sc); if (bwMax > 170) bwMax = 170;
+    int bwTile = (int)(120 * sc); if (bwTile > 150) bwTile = 150;
+    int gapBtn = (int)(8 * sc);   if (gapBtn < 6) gapBtn = 6;
+    RECT rMax  = { L.W - L.padX - bwMax, L.headTop, L.W - L.padX, L.headTop + btnH };
+    RECT rTile = { rMax.left - gapBtn - bwTile, L.headTop, rMax.left - gapBtn, L.headTop + btnH };
+
+    v.push_back({GC::LABEL, 0, { L.padX, L.headTop, rTile.left - gapBtn, L.headTop + btnH },
+                 L"大橘皮肤", NULL});
+    v.push_back({GC::BUTTON, IDC_SKIN_TILE, rTile, g_skinTile ? L"列表" : L"磁贴", NULL});
+    v.push_back({GC::BUTTON, IDC_SKIN_MAXTGL, rMax, g_skinMax ? L"还原" : L"最大化", NULL});
+
+    // 内容区：列表行 或 磁贴块，一页最多 capacity 个
+    int total = SkinItemCount();
+    int base = g_skinPage * L.capacity;
+    for (int slot = 0; slot < L.capacity; ++slot) {
+        if (base + slot >= total) break;
+        RECT r = SkinSlotRect(L, slot);
+        if (g_skinTile) v.push_back({GC::BUTTON, IDC_SKIN_TILE0 + slot, r, L"", NULL});
+        else           v.push_back({GC::BUTTON, IDC_SKIN_ROW0 + slot, r, L"", NULL});
+    }
+
+    // 底栏
+    if (!g_skinMax) {
+        v.push_back({GC::BUTTON, IDC_SKIN_IMPORT, {20, 246, 220, 276}, L"导入皮肤包", NULL});
+        v.push_back({GC::BUTTON, IDC_SKIN_DIR,    {240, 246, 440, 276}, L"打开皮肤目录", NULL});
+        // 小窗一页放不下时给翻页（原来 6 行 + 底栏占满，装到第 7 套就再也点不到）
+        if (SkinPageCount() > 1) {
+            wchar_t pg[32] = {0};
+            swprintf_s(pg, 32, L"%d / %d", g_skinPage + 1, SkinPageCount());
+            v.push_back({GC::BUTTON, IDC_SKIN_PREV, {20, 282, 170, 312}, L"上一页", NULL});
+            v.push_back({GC::LABEL,  0,            {190, 282, 270, 312}, pg, NULL});
+            v.push_back({GC::BUTTON, IDC_SKIN_NEXT, {290, 282, 440, 312}, L"下一页", NULL});
+        }
+        v.push_back({GC::BUTTON, IDC_SKIN_CLOSE,  {20, 318, 440, 352}, L"关闭", NULL});
+    } else {
+        int fh = L.footBottom - L.footTop;
+        int wImp = (int)(150 * sc), wDir = (int)(170 * sc), wPg = (int)(84 * sc);
+        RECT rImp = { L.padX, L.footTop, L.padX + wImp, L.footTop + fh };
+        RECT rDir = { rImp.right + gapBtn, L.footTop, rImp.right + gapBtn + wDir, L.footTop + fh };
+        v.push_back({GC::BUTTON, IDC_SKIN_IMPORT, rImp, L"导入皮肤包", NULL});
+        v.push_back({GC::BUTTON, IDC_SKIN_DIR,    rDir, L"打开皮肤目录", NULL});
+        RECT rClose = { L.W - L.padX - wImp, L.footTop, L.W - L.padX, L.footTop + fh };
+        v.push_back({GC::BUTTON, IDC_SKIN_CLOSE, rClose, L"关闭", NULL});
+        if (SkinPageCount() > 1) {
+            RECT rNext = { rClose.left - gapBtn - wPg, L.footTop, rClose.left - gapBtn, L.footTop + fh };
+            RECT rPrev = { rNext.left - gapBtn - wPg, L.footTop, rNext.left - gapBtn, L.footTop + fh };
+            v.push_back({GC::BUTTON, IDC_SKIN_PREV, rPrev, L"上一页", NULL});
+            v.push_back({GC::BUTTON, IDC_SKIN_NEXT, rNext, L"下一页", NULL});
+        }
     }
     return v;
 }
-static std::wstring SkinRowText(int idx) {
-    if (idx == 0) return g_skinName.empty() ? L"内建大橘（当前）" : L"内建大橘";
-    int k = idx - 1;
-    if (k < 0 || k >= (int)g_skinsList.size()) return L"";
-    std::wstring disp = SkinDisplayName(g_skinsList[k]);
-    if (g_skinName == g_skinsList[k]) disp += L"（当前）";
-    return disp;
+// 磁贴视图的方块（图片 + 名字 + 当前标记）：控件环里画的是空壳按钮，外观在这里补
+static void DrawSkinSheet(Graphics& g, int W, int H) {
+    if (!g_skinTile) return;
+    SkinLayout L = SkinLayoutCalc();
+    float us = g_uiScale; if (us < 0.70f) us = 0.70f; if (us > 1.20f) us = 1.20f;
+    int total = SkinItemCount();
+    int base = g_skinPage * L.capacity;
+    int lh = (int)(L.tileW * 0.18); if (lh < 18) lh = 18; if (lh > 34) lh = 34;
+    float fs = 12.5f * us;
+    if (fs > (float)L.tileW * 0.135f) fs = (float)L.tileW * 0.135f;   // 小窗磁贴小，字号跟着压
+    if (fs < 9.0f) fs = 9.0f;
+    Font fn(L"Microsoft YaHei UI", fs, FontStyleRegular, UnitPixel);
+    Font fc(L"Microsoft YaHei UI", fs, FontStyleBold, UnitPixel);
+    StringFormat fmid; fmid.SetAlignment(StringAlignmentCenter); fmid.SetLineAlignment(StringAlignmentCenter);
+    // 名字一行显示、超出就省略号，否则「夜色蓝猫（blucat）」这种长名会折行溢出卡片
+    fmid.SetTrimming(StringTrimmingEllipsisCharacter);
+    fmid.SetFormatFlags(StringFormatFlagsNoWrap);
+    for (int slot = 0; slot < L.capacity; ++slot) {
+        int item = base + slot;
+        if (item >= total) break;
+        RECT box = SkinSlotRect(L, slot);
+        bool cur = SkinItemIsCurrent(item);
+        bool hov = (g_hoverId == IDC_SKIN_TILE0 + slot);
+        GraphicsPath p;
+        AddRoundedRect(p, (float)box.left, (float)box.top, (float)(box.right - box.left), (float)(box.bottom - box.top), 12.0f);
+        SolidBrush fill(hov ? Color(255, 252, 238, 222) : (cur ? Color(255, 255, 243, 229) : Color(225, 255, 255, 255)));
+        g.FillPath(&fill, &p);
+        Pen pen(cur ? Color(255, 235, 120, 60) : Color(150, 240, 180, 140), cur ? 2.2f : 1.0f);
+        g.DrawPath(&pen, &p);
+
+        // 预览图：正方形，居中放在上半部分
+        int imgTop = box.top + 6, imgBottom = box.bottom - lh - 2;
+        int imgH = imgBottom - imgTop;
+        int imgW = box.right - box.left - 16;
+        int side = (imgW < imgH ? imgW : imgH);
+        if (side < 24) side = 24;
+        Bitmap* th = SkinThumbBmp(item == 0 ? std::wstring() : g_skinsList[item - 1], side);
+        if (th) {
+            g.DrawImage(th, (int)(box.left + (box.right - box.left - side) / 2), imgTop + (imgH - side) / 2, side, side);
+        }
+        // 名字（当前的那套加个橙点 + 加粗）
+        std::wstring name = SkinItemName(item);
+        if (name.empty()) continue;
+        if (cur) name = L"● " + name;
+        RectF rf((float)box.left + 4, (float)(box.bottom - lh - 2), (float)(box.right - box.left) - 8, (float)lh);
+        SolidBrush tb(cur ? Color(255, 200, 84, 30) : Color(255, 70, 60, 50));
+        g.DrawString(name.c_str(), -1, (cur ? &fc : &fn), rf, &fmid, &tb);
+    }
 }
+
 
 // ---------- 音量小窗（点菜单「音量」弹出，4 档任选） ----------
 static const std::vector<GlassCtrl>& VolControls() {
@@ -6696,6 +6969,10 @@ static std::vector<MailItem> g_mailItems;
 static std::vector<std::wstring> g_mailBodyLines;   // 当前这封折行后的正文（读信窗滚动用）
 static std::vector<std::wstring> g_mailLinks;      // 正文里抽出来的网址（读信窗上排按钮，点了就跳）
 static std::wstring g_mailBodyRaw;                  // 未折行的正文：窗口改宽改高时按新宽度重排
+static std::wstring g_mailTransRaw;                 // 译文（未折行）；空 = 还没翻译过
+static bool g_mailShowTrans = false;                // 读信窗此刻显示的是译文
+static bool g_mailTransBusy = false;                // 翻译请求在跑
+static int  g_mlPage = 0;                           // 列表翻页：0=最新一页，往旧翻 +1
 static int  g_mailSel = -1;                        // 正在看第几封（对应 g_mailItems 下标）
 static int  g_mailScr = 0;                         // 读信窗已上翻多少行
 static std::wstring g_mailListMsg = L"还没拉过，点「刷新」收一次";
@@ -6717,6 +6994,17 @@ static POINT g_mailResizePt = {0,0};
 
 static std::wstring MailClipText(const std::wstring& s, size_t n) {
     return s.size() <= n ? s : s.substr(0, n) + L"…";
+}
+// 从 URL 里取出站点名（协议头之后到第一个 / 之前），点链接前给用户看一眼到底要去哪个站
+static std::wstring MailDomainOf(const std::wstring& u) {
+    size_t a = u.find(L"://");
+    size_t b = (a == std::wstring::npos) ? 0 : a + 3;
+    size_t e = u.find_first_of(L"/?#", b);
+    std::wstring d = u.substr(b, (e == std::wstring::npos ? u.size() : e) - b);
+    if (!d.empty() && d[0] == L'@') d.erase(0, 1);          // mailto:xxx@域名 的写法
+    size_t at = d.find(L'@');
+    if (at != std::wstring::npos) d = d.substr(at + 1);
+    return d.empty() ? u : d;
 }
 static std::wstring MailShortFrom(const std::wstring& f) {
     size_t a = f.find(L'<');
@@ -6772,13 +7060,20 @@ static const std::vector<GlassCtrl>& MailListControls() {
         if (leftW > 470) leftW = 470;
         int x1 = 20 + leftW;                    // 列表列右边界
         int rx0 = x1 + 24, rx1 = W - 20;        // 写信列左右边界
-        // 左列：状态 + 邮件行 + 底部两钮
-        v.push_back({GC::LABEL, IDC_ML_STATUS, {20,80,x1,104}, L"", NULL});
+        // 最大化后窗口能到 1900+ 宽，右栏若直接拉到 W-20，收件人/主题/正文会被摊成几条超长横条，
+        // 按钮也被拉长（这就是"拉伸太大"的来源）。右栏宽度封顶 640，多出来的宽度留白。
+        if (rx1 - rx0 > 640) rx1 = rx0 + 640;
+        // 左列：状态（右侧给两个翻页钮留位）+ 邮件行 + 底部两钮
+        v.push_back({GC::LABEL, IDC_ML_STATUS, {20,80,x1-160,104}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_ML_PREV,  {x1-156,80,x1-84,104}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_ML_NEXT,  {x1-80,80,x1,104}, L"", NULL});
         int rowsTop = 110;
         int rows = (H - BOTTOM - rowsTop) / ROW_H;
         if (rows > IDC_ML_ROWMAX2) rows = IDC_ML_ROWMAX2;
         if (rows < 3) rows = 3;
         g_mlRows = rows;
+        // 窗口变矮/广告开关变化后页数会缩水，别让 g_mlPage 停在一个空页上
+        if (g_mlPage > 0 && g_mlPage * rows >= MailVisibleCount()) g_mlPage = 0;
         for (int i = 0; i < rows; ++i)
             v.push_back({GC::BUTTON, IDC_ML_ROW0 + i, {20, rowsTop + i * ROW_H, x1, rowsTop + 30 + i * ROW_H}, L"", NULL});
         int lHalf = 20 + (leftW - 8) / 2;
@@ -6850,10 +7145,14 @@ static const std::vector<GlassCtrl>& MailViewControls() {
     v.push_back({GC::BUTTON, IDC_MV_LINK0, {20, linkTop, 20 + lw, linkTop + 30}, L"", NULL});
     v.push_back({GC::BUTTON, IDC_MV_LINK1, {20 + lw + 8, linkTop, 20 + lw * 2 + 8, linkTop + 30}, L"", NULL});
     v.push_back({GC::BUTTON, IDC_MV_LINK2, {20 + lw * 2 + 16, linkTop, W - 20, linkTop + 30}, L"", NULL});
-    v.push_back({GC::BUTTON, IDC_MV_UP,    {20,H-52,108,H-18}, L"上翻", NULL});
-    v.push_back({GC::BUTTON, IDC_MV_DOWN,  {114,H-52,202,H-18}, L"下翻", NULL});
-    v.push_back({GC::BUTTON, IDC_MV_COPY,  {208,H-52,318,H-18}, L"复制正文", NULL});
-    v.push_back({GC::BUTTON, IDC_MV_BACK,  {W-250,H-52,W-140,H-18}, L"返回列表", NULL});
+    // 底排：窗口最小 640 宽，按 96/76/102/… 固定宽度排，剩下的给「返回列表」，不再是统一拉伸
+    int backL = W - 250;
+    if (backL < 300) backL = 300;
+    v.push_back({GC::BUTTON, IDC_MV_UP,    {20,H-52,96,H-18},   L"上翻", NULL});
+    v.push_back({GC::BUTTON, IDC_MV_DOWN,  {100,H-52,176,H-18}, L"下翻", NULL});
+    v.push_back({GC::BUTTON, IDC_MV_COPY,  {180,H-52,282,H-18}, L"复制正文", NULL});
+    v.push_back({GC::BUTTON, IDC_MV_TRANS, {286,H-52,backL-8,H-18}, L"", NULL});
+    v.push_back({GC::BUTTON, IDC_MV_BACK,  {backL,H-52,W-140,H-18}, L"返回列表", NULL});
     return v;
 }
 static std::wstring MailLinkLabel(int i) {
@@ -6861,6 +7160,31 @@ static std::wstring MailLinkLabel(int i) {
     return L"打开：" + MailClipText(g_mailLinks[(size_t)i], 28);
 }
 static const int MAIL_VIEW_ROWS = 16;              // 兼容旧引用：实际用 g_mvRows（随窗口高度算）
+// 正文里有没有中文：没有就翻成中文，有就翻成英文（邮件大多是英文，默认落到中文）
+static bool MailHasCjk(const std::wstring& s) {
+    for (wchar_t c : s) if (c >= 0x4E00 && c <= 0x9FFF) return true;
+    return false;
+}
+static std::wstring MailTransBtnText() {
+    if (g_mailTransBusy) return L"翻译中…";
+    if (g_mailShowTrans && !g_mailTransRaw.empty()) return L"看原文";
+    if (!g_mailTransRaw.empty()) return L"看译文";
+    return MailHasCjk(g_mailBodyRaw) ? L"翻译成英文" : L"翻译成中文";
+}
+// 列表翻页：共几页
+static int MailPageCount() {
+    int rows = g_mlRows > 0 ? g_mlRows : IDC_ML_ROWMAX;
+    int n = MailVisibleCount();
+    int pages = (n + rows - 1) / rows;
+    return pages < 1 ? 1 : pages;
+}
+static std::wstring MailPageBtnText(bool older) {
+    int pages = MailPageCount();
+    if (pages <= 1) return older ? L"更早" : L"较新";
+    int idx = older ? g_mlPage : g_mlPage;
+    if (older) return (idx + 1 < pages) ? L"更早 ⟵" : L"到头了";
+    return (idx > 0) ? L"⟶ 较新" : L"最新";
+}
 static std::wstring MailViewTitleText() {
     if (g_mailSel < 0 || g_mailSel >= (int)g_mailItems.size()) return L"邮件";
     const MailItem& it = g_mailItems[g_mailSel];
@@ -8530,7 +8854,7 @@ static void MailListLoadCache() {
         it.spam = p.size() > 4 && p[4] == L"1";
         it.bodyLoaded = false;
         if (!it.uid.empty()) g_mailItems.push_back(it);
-        if ((int)g_mailItems.size() >= IDC_ML_ROWMAX2) break;
+        if ((int)g_mailItems.size() >= 400) break;      // 缓存里留 400 封，列表按页翻
     }
     if (!g_mailItems.empty() && g_mailListMsg == L"还没拉过，点「刷新」收一次")
         g_mailListMsg = L"上次拉到的 " + std::to_wstring(g_mailItems.size()) + L" 封（本地缓存），点「刷新」收新的";
@@ -8593,6 +8917,7 @@ static void MailListApply(MailJob* j) {
     }
 
     g_mailItems.clear();
+    g_mlPage = 0;                                       // 收到新邮件就回最新一页
     int fail = 0;
     for (size_t k = 0; k < j->raws.size(); ++k) {          // 服务器端已经按「新→旧」返回
         std::string msg = j->raws[k];
@@ -8624,7 +8949,7 @@ static void MailListApply(MailJob* j) {
     MailListSaveCache();
     SYSTEMTIME st; GetLocalTime(&st);
     wchar_t tb[32]; swprintf(tb, 32, L"%02d:%02d", st.wHour, st.wMinute);
-    g_mailListMsg = L"最近 " + std::to_wstring(g_mailItems.size()) + L" 封（" + tb + L" 拉的）";
+    g_mailListMsg = L"收了最近 " + std::to_wstring(g_mailItems.size()) + L" 封（" + tb + L" 拉的）；更早的用「更早」翻页";
     if (fail) g_mailListMsg += L"，另有 " + std::to_wstring(fail) + L" 封出错";
     BootMark(L"mail_list_ok");
     if (j->manual) ShowBubble(L"邮件拉好了，点一封看全文", 130);
@@ -8737,7 +9062,7 @@ static DWORD WINAPI MailJobProc(LPVOID p) {
         j->ok = MailSend(j->addr, j->pass, j->smtpHost, j->smtpPort, j->to, j->subj, j->body, j->err);
     else
         j->ok = ImapFetchRecent(j->host, j->port, j->addr, j->pass, j->kind == 1,
-                                j->kind == 1 ? 30 : IDC_ML_ROWMAX, &j->uids, &j->raws, &j->err);
+                                j->kind == 1 ? 30 : 30, &j->uids, &j->raws, &j->err);   // 一次收最近 30 封，列表按页翻，旧的也能翻到
     if (g_hwnd && IsWindow(g_hwnd)) {
         PostMessageW(g_hwnd, WM_APP_MAILJOB, 0, (LPARAM)j);
     } else {                                     // 主窗已经没了（正在退出），自己收尾，别把标志留在真上
@@ -8806,7 +9131,9 @@ static void MailRewrap(int widthPx) {
     int units = (widthPx - 40) / 7;
     if (units < 40) units = 40;
     int keep = g_mailScr;
-    MailWrapInto(g_mailBodyRaw, (size_t)units, g_mailBodyLines);
+    // 现在显示译文时按译文折行，切回原文就按原文——两边各自保留，来回切换不丢
+    MailWrapInto(g_mailShowTrans && !g_mailTransRaw.empty() ? g_mailTransRaw : g_mailBodyRaw,
+                 (size_t)units, g_mailBodyLines);
     int rows = g_mvRows > 0 ? g_mvRows : MAIL_VIEW_ROWS;
     int maxScr = (int)g_mailBodyLines.size() - rows; if (maxScr < 0) maxScr = 0;
     g_mailScr = keep > maxScr ? maxScr : keep;
@@ -8849,6 +9176,8 @@ static void MailBodyLoad(int idx) {
     g_mailBodyLines.clear();
     g_mailLinks.clear();
     g_mailBodyRaw.clear();
+    g_mailTransRaw.clear();          // 换了一封：上一封的译文不能留着
+    g_mailShowTrans = false;
     g_mailScr = 0;
     if (idx < 0 || idx >= (int)g_mailItems.size()) return;
     MailItem& it = g_mailItems[(size_t)idx];
@@ -8861,6 +9190,68 @@ static void MailBodyLoad(int idx) {
     g_mailBodyRaw = it.body;
     MailRewrap(g_mvW);
     MailExtractLinks(it.body, g_mailLinks);
+}
+
+// ---------- 邮件翻译 ----------
+// 口径：优先走已经配好的大橘 AI（云端 DeepSeek / 本地 Ollama），没配就退回 MyMemory 免费接口，
+// 这样没填 Key 的用户也能用。译文只放在内存和当前会话里，不写回本地缓存（原文永远保留）。
+static std::wstring MailTransChunk(const std::wstring& seg, bool toZh, std::wstring& err) {
+    std::wstring pair = toZh ? L"en|zh-CN" : L"zh-CN|en-GB";
+    std::wstring url = L"https://api.mymemory.translated.net/get?q=" + UrlEncodeW(seg) + L"&langpair=" + pair;
+    std::wstring raw = HttpGet(url.c_str());
+    if (raw.empty()) { err = L"翻译服务器没有回应"; return L""; }
+    return ExtractJsonStr(raw, L"translatedText");
+}
+static std::wstring MailTranslateText(const std::wstring& text, bool toZh, std::wstring& err) {
+    AiConfig cfg = g_aiCfg;
+    bool aiUsable = AiModeIsCloud() ? !cfg.apiKey.empty() : !cfg.baseUrl.empty();
+    // 云端欠费就不再往外发，直接把原因带回去
+    if (aiUsable && !AiSendDisabled()) {
+        std::wstring sys = L"你是翻译工具。把用户给的邮件正文翻译成目标语言，保留段落与换行，"
+                           L"不要解释、不要加标题、不要复述原文，只输出译文。";
+        std::wstring ask = (toZh ? L"请把下面这封邮件翻成简体中文：\n\n" : L"Please translate this email into English:\n\n") + text;
+        std::wstring out = AiChat(cfg, sys, ask, err);
+        if (!out.empty()) return out;
+        if (err.empty()) err = L"大橘 AI 没有返回内容";
+    }
+    // 免费接口兜底：单次别塞太长，按 300 字切段，段间保留换行
+    std::wstring all;
+    size_t p = 0;
+    while (p < text.size()) {
+        size_t n = text.size() - p;
+        if (n > 300) n = 300;
+        std::wstring seg = text.substr(p, n);
+        p += n;
+        std::wstring tr = MailTransChunk(seg, toZh, err);
+        if (tr.empty()) continue;             // 这一段没翻出来就跳过，别让整封都失败
+        all += tr;
+        if (p < text.size() && !all.empty() && all.back() != L'\n') all += L"\n";
+    }
+    return all;
+}
+static DWORD WINAPI MailTransThreadProc(LPVOID p) {
+    std::wstring* in = (std::wstring*)p;
+    std::wstring text = *in;
+    delete in;
+    std::wstring err;
+    std::wstring out = MailTranslateText(text, !MailHasCjk(text), err);
+    if (out.empty() && err.empty()) err = L"没拿到译文";
+    std::wstring* res = new std::wstring(out.empty() ? err : out);
+    if (g_hwnd) {
+        if (!PostMessageW(g_hwnd, WM_APP_MAILTRANS, out.empty() ? 0 : 1, (LPARAM)res)) delete res;
+    } else delete res;
+    return 0;
+}
+static void MailTranslateStart() {
+    if (g_mailTransBusy) return;
+    std::wstring text = g_mailBodyRaw;
+    if (text.empty()) return;
+    if (text.size() > 2000) text = text.substr(0, 2000) + L"\n…（这封比较长，本次只翻了前面这一段）";
+    g_mailTransBusy = true;
+    std::wstring* p = new std::wstring(text);
+    HANDLE h = CreateThread(NULL, 0, MailTransThreadProc, (LPVOID)p, 0, NULL);
+    if (!h) { delete p; g_mailTransBusy = false; return; }
+    CloseHandle(h);
 }
 
 // ---------- 网页跳转设置 ----------
@@ -9994,7 +10385,8 @@ static void DrawGlassCtrl(Graphics& g, const GlassCtrl& c) {
         init = true;
     }
     // 大面板在小屏 / 高缩放下按 g_uiScale 整体缩字号；其他面板 g_uiScale 恒为 1，排版与原来一致。
-    float us = g_uiScale; if (us < 0.70f) us = 0.70f; if (us > 1.0f) us = 1.0f;
+    // 皮肤面板最大化时允许放大到 1.10，按钮与字号一起大一号。
+    float us = g_uiScale; if (us < 0.70f) us = 0.70f; if (us > 1.20f) us = 1.20f;
     Font f(L"Microsoft YaHei UI", 14.0f * us, FontStyleRegular, UnitPixel);
     int lx = c.r.left, ly = c.r.top, lw = c.r.right - c.r.left, lh = c.r.bottom - c.r.top;
     RectF rf((float)lx, (float)ly, (float)lw, (float)lh);
@@ -10096,7 +10488,21 @@ static void DrawGlassCtrl(Graphics& g, const GlassCtrl& c) {
         Pen pen(off ? Color(255,205,196,190) : (hover ? Color(255,235,120,60) : Color(255,200,140,90)), hover ? 2.0f : 1.0f);
         g.DrawPath(&pen, &p);
         SolidBrush tb(off ? Color(255,150,140,132) : Color(255,80,50,30));
-        g.DrawString(c.text.c_str(), -1, &f, rf, &fC, &tb);
+        // 输入类字段左对齐（原来一律居中：正文/收件人/主题的文字会从框正中间冒出来）。
+        // 正文是多行，额外用顶部对齐 + 内边距，第一行贴左上角。
+        bool fieldSingle = (c.id == IDC_MC_TO || c.id == IDC_MC_SUBJ
+                            || c.id == IDC_MAIL_ADDR || c.id == IDC_MAIL_PASS || c.id == IDC_MAIL_HOST
+                            || c.id == IDC_MAIL_PORT || c.id == IDC_MAIL_SMTP || c.id == IDC_MAIL_SMTP_PORT);
+        bool fieldMulti  = (c.id == IDC_MC_BODY);
+        if (fieldMulti) {
+            RectF trf((float)(lx + 10), (float)(ly + 6), (float)(lw - 20), (float)(lh - 12));
+            g.DrawString(c.text.c_str(), -1, &f, trf, &fMN, &tb);
+        } else if (fieldSingle) {
+            RectF trf((float)(lx + 10), (float)ly, (float)(lw - 20), (float)lh);
+            g.DrawString(c.text.c_str(), -1, &f, trf, &fL, &tb);
+        } else {
+            g.DrawString(c.text.c_str(), -1, &f, rf, &fC, &tb);
+        }
         break;
     }
     case GC::EDIT: {
@@ -10274,11 +10680,15 @@ static const std::vector<GlassCtrl>& WeatherControls() {
     }
     return v;
 }
-static void RenderGlassSheet(HWND hwnd) {
+static void RenderGlassSheet(HWND hwnd, const RECT* forceRect) {
     TracePhase(PH_SHEET_PAINT);
     SheetKind kind = GetSheetKind(hwnd);
     if (kind == SheetKind::NONE) return;
     RECT wr; GetWindowRect(hwnd, &wr);
+    // 放大/还原专用：直接把「目标矩形」当窗口矩形来出图，交由末尾的 UpdateLayeredWindow
+    // 一次性完成「挪位 + 改尺寸 + 换位图」。原来的做法是先 SetWindowPos 再重绘，
+    // 中间会有一帧「窗口已跳到左上角、位图还是旧尺寸」，肉眼就是先扑左上角再变大。
+    if (forceRect) wr = *forceRect;
     int w = wr.right - wr.left, h = wr.bottom - wr.top;
     Bitmap* bg = GetPanelBg(hwnd);
     if (!bg || bg->GetWidth() < w || bg->GetHeight() < h) {   // 没有/尺寸不够就按本窗口重捕获
@@ -10348,11 +10758,14 @@ static void RenderGlassSheet(HWND hwnd) {
         else if (kind == SheetKind::POCKET) list = &PocketControls();
         else if (kind == SheetKind::OVERVIEW) list = &OverviewControls();
         // 只有 HOME 大面板才缩放字号；其余面板 g_uiScale 复位为 1，排版与原版一致
-        g_uiScale = (kind == SheetKind::HOME && g_homeMax) ? g_homeScale : 1.0f;
+        // 「大橘的家」大面板按尺寸整体缩字号；皮肤面板最大化时按 g_skinScale 放大一点点（按钮也跟着大一号）
+        g_uiScale = (kind == SheetKind::HOME && g_homeMax) ? g_homeScale
+                  : ((kind == SheetKind::SKIN && g_skinMax) ? g_skinScale : 1.0f);
         if (list) for (const auto& c : *list) {
             if (kind == SheetKind::NOTEBOOK && c.id == IDC_NOTE_TEXT) continue;
-            if (kind == SheetKind::SKIN && c.id >= IDC_SKIN_ROW0 && c.id <= IDC_SKIN_ROW5) {
-                GlassCtrl t = c; t.text = SkinRowText(c.id - IDC_SKIN_ROW0); DrawGlassCtrl(g, t);
+            if (kind == SheetKind::SKIN && c.id >= IDC_SKIN_ROW0 && c.id < IDC_SKIN_ROW0 + IDC_SKIN_ROWMAX) {
+                int item = g_skinPage * SkinLayoutCalc().capacity + (c.id - IDC_SKIN_ROW0);
+                GlassCtrl t = c; t.text = SkinRowText(item); DrawGlassCtrl(g, t);
                 continue;
             }
             if (kind == SheetKind::VOL && c.id >= IDC_VOL_ROW0 && c.id <= IDC_VOL_ROW3) {
@@ -10383,7 +10796,7 @@ static void RenderGlassSheet(HWND hwnd) {
             }
             // 邮件列表行与状态、读信窗标题/发件人/正文
             if (kind == SheetKind::MAILLIST && c.id >= IDC_ML_ROW0 && c.id < IDC_ML_ROW0 + IDC_ML_ROWMAX2) {
-                int ri = c.id - IDC_ML_ROW0;
+                int ri = g_mlPage * (g_mlRows > 0 ? g_mlRows : IDC_ML_ROWMAX) + (c.id - IDC_ML_ROW0);
                 if (ri >= MailVisibleCount() && ri > 0) continue;        // 没有邮件的那几行不画空格子
                 GlassCtrl t = c; t.text = MailRowText(ri); DrawGlassCtrl(g, t); continue;
             }
@@ -10454,6 +10867,12 @@ static void RenderGlassSheet(HWND hwnd) {
             if (kind == SheetKind::MAILVIEW && c.id == IDC_MV_TEXT) {
                 GlassCtrl t = c; t.text = MailViewBodyText(); DrawGlassCtrl(g, t); continue;
             }
+            if (kind == SheetKind::MAILVIEW && c.id == IDC_MV_TRANS) {
+                GlassCtrl t = c; t.text = MailTransBtnText(); DrawGlassCtrl(g, t); continue;
+            }
+            if (kind == SheetKind::MAILLIST && (c.id == IDC_ML_PREV || c.id == IDC_ML_NEXT)) {
+                GlassCtrl t = c; t.text = MailPageBtnText(c.id == IDC_ML_PREV); DrawGlassCtrl(g, t); continue;
+            }
             if (kind == SheetKind::MAILVIEW && c.id >= IDC_MV_LINK0 && c.id <= IDC_MV_LINK2) {
                 std::wstring lb = MailLinkLabel(c.id - IDC_MV_LINK0);
                 if (lb.empty()) continue;                     // 这封没那么多网址：不画空按钮
@@ -10492,6 +10911,7 @@ static void RenderGlassSheet(HWND hwnd) {
         if (kind == SheetKind::RESOURCE) DrawResourceSheet(g, w, h);
         if (kind == SheetKind::WEATHER) DrawWeatherSheet(g, w, h);
         if (kind == SheetKind::AI) DrawAISheet(g, w, h);
+        if (kind == SheetKind::SKIN) DrawSkinSheet(g, w, h);   // 磁贴视图的缩略图方块
     }
     HBITMAP hbmp = NULL;
     bmp->GetHBITMAP(Color(0,0,0,0), &hbmp);
@@ -10807,7 +11227,26 @@ static void QuitDajuFully() {
 static void CreateSkinSheet() {
     if (g_skinWnd) { SetForegroundWindow(g_skinWnd); return; }
     SkinList(g_skinsList);                       // 每次打开都重扫目录，手工拷进去的皮肤也能看到
-    g_skinWnd = CreateGlassSheet(L"大橘皮肤", 460, 400, SheetKind::SKIN);
+    FreeSkinThumbs();                            // 重扫过目录，旧缩略图（可能已被删的皮肤）一并丢掉
+    g_skinPage = 0;
+    // 上次是大面板还开着就还是大面板（和「大橘之家」一样沿用大小态），磁贴视图也一并沿用
+    g_skinMax = RegGetStrInt(L"SkinMax", 0) != 0;
+    g_skinTile = RegGetStrInt(L"SkinTile", 0) != 0;
+    RECT wa; WorkAreaPhysical(wa);
+    if (wa.right <= wa.left || wa.bottom <= wa.top) { wa.left = 0; wa.top = 0; wa.right = 1920; wa.bottom = 1080; }
+    if (g_skinMax) { g_skinW = wa.right - wa.left; g_skinH = wa.bottom - wa.top; }
+    else           { g_skinW = 460; g_skinH = 400; }
+    // 打开时直接翻到当前那套所在的页，不然装十几套时开面板看到的是第一页、找不到「（当前）」
+    {
+        SkinLayout L0 = SkinLayoutCalc();
+        int curItem = 0;
+        for (size_t i = 0; i < g_skinsList.size(); ++i)
+            if (g_skinsList[i] == g_skinName) { curItem = (int)i + 1; break; }
+        g_skinPage = (L0.capacity > 0) ? curItem / L0.capacity : 0;
+        int pc = SkinPageCount();
+        if (g_skinPage >= pc) g_skinPage = pc > 0 ? pc - 1 : 0;
+    }
+    g_skinWnd = CreateGlassSheet(L"大橘皮肤", g_skinW, g_skinH, SheetKind::SKIN);
 }
 
 // 点菜单「音量」→ 弹出这个小窗口，里面 4 个档位任选（选中项标（当前））
@@ -10958,8 +11397,18 @@ static void CreateMailListSheet() {
 // 读信窗沿用列表窗的矩形与大小态（点开一封邮件不该缩成小窗）
 static void CreateMailViewSheet() {
     if (g_mailSel < 0 || g_mailSel >= (int)g_mailItems.size()) { ShowBubble(L"先点一封邮件", 100); return; }
-    if (g_mailViewWnd && IsWindow(g_mailViewWnd)) DestroyWindow(g_mailViewWnd);
     MailBodyLoad(g_mailSel);
+    // 读信窗已经开着再点下一封：就地换正文重绘，不再 DestroyWindow 重建。
+    // 原来"点一封就销毁重建"，重建那一瞬分层位图不存在，桌面会透出来闪一下。
+    if (g_mailViewWnd && IsWindow(g_mailViewWnd)) {
+        RECT cr; GetClientRect(g_mailViewWnd, &cr);
+        g_mvW = cr.right; g_mvH = cr.bottom;
+        MailRewrap(g_mvW);
+        RenderGlassSheet(g_mailViewWnd);
+        ShowWindow(g_mailViewWnd, SW_SHOW);
+        SetForegroundWindow(g_mailViewWnd);
+        return;
+    }
     bool hasList = (g_mailListWnd && IsWindow(g_mailListWnd));
     RECT lr = { 0, 0, 0, 0 };
     bool listMax = false;
@@ -10968,11 +11417,16 @@ static void CreateMailViewSheet() {
         listMax = g_mlMax;
         if (listMax && g_mlPrev.right - g_mlPrev.left >= 420 && g_mlPrev.bottom - g_mlPrev.top >= 300)
             g_mvPrev = g_mlPrev;                       // 读信窗还原时回到列表窗的还原矩形
-        ShowWindow(g_mailListWnd, SW_HIDE);            // 读信窗盖住列表，返回时再放出来
+        // 关键：先建好看信窗、能看见了，再把列表藏起来。
+        // 原来先 SW_HIDE 再建窗，中间那几十毫秒屏幕上什么都没有，就是"点一下闪一下露桌面"。
     }
     g_mailViewWnd = CreateMailSheetWindow(L"大橘邮箱 · 读信", 760, 620, SheetKind::MAILVIEW,
                                           L"View", g_mvPrev, g_mvMax,
                                           hasList ? &lr : nullptr, hasList ? (listMax ? 1 : 0) : -1);
+    if (hasList && g_mailListWnd && IsWindow(g_mailListWnd)) {
+        ShowWindow(g_mailListWnd, SW_HIDE);            // 读信窗已经盖在上面了，这时候藏列表不会露桌面
+        MailWinRemember(L"List", g_mailListWnd, g_mlMax);
+    }
     if (hasList) MailWinRemember(L"View", g_mailViewWnd, g_mvMax);
 }
 // 尺寸变化（窗口创建 / 最大化 / 还原 / 大橘的家切换）后统一收尾：
@@ -10988,6 +11442,7 @@ static void SheetRepaintNow(HWND hwnd) {
     if (kind == SheetKind::MAILVIEW)      { g_mvW = nw; g_mvH = nh; MailRewrap(nw); }
     else if (kind == SheetKind::MAILLIST) { g_mlW = nw; g_mlH = nh; }
     else if (kind == SheetKind::HOME)     { g_homeW = nw; g_homeH = nh; }
+    else if (kind == SheetKind::SKIN)     { g_skinW = nw; g_skinH = nh; }
     else return;
     RenderGlassSheet(hwnd);
 }
@@ -11000,34 +11455,62 @@ static void PrepFullBg(HWND hwnd) {
     Bitmap* b = CaptureBlur(wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top);
     if (b) SetPanelBg(hwnd, b);
 }
+// 皮肤面板 最大化 / 还原：做法与「大橘之家」「大橘邮箱」一致 ——
+// 无边框窗不走 SW_MAXIMIZE（125% 缩放下按逻辑像素算会偏到左上），自己按物理工作区一步到位，
+// 然后 SheetRepaintNow 按新客户区重排重绘（分层窗的位图尺寸只由 UpdateLayeredWindow 决定）。
+static void ApplySkinLayout() {
+    if (!g_skinWnd) return;
+    RECT wa; WorkAreaPhysical(wa);
+    if (wa.right <= wa.left || wa.bottom <= wa.top) { wa.left = 0; wa.top = 0; wa.right = 1920; wa.bottom = 1080; }
+    int tw, th, lx, ly;
+    if (g_skinMax) {
+        tw = wa.right - wa.left; th = wa.bottom - wa.top;
+        lx = wa.left; ly = wa.top;
+    } else {
+        tw = 460; th = 400;
+        lx = wa.left + ((wa.right - wa.left) - tw) / 2;
+        ly = wa.top + ((wa.bottom - wa.top) - th) / 2;
+    }
+    RECT cur; GetWindowRect(g_skinWnd, &cur);
+    bool sameRect = (cur.left == lx && cur.top == ly && cur.right - cur.left == tw && cur.bottom - cur.top == th);
+    if (!sameRect) {
+        if (g_skinMax) PrepFullBg(g_skinWnd);        // 放大会盖满工作区，先抓整幅底图
+        SetWindowPos(g_skinWnd, NULL, lx, ly, tw, th, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    g_skinW = tw; g_skinH = th;
+    SheetRepaintNow(g_skinWnd);
+}
+
 // 最大化 / 还原：无边框窗不能走 SW_MAXIMIZE（125% 下按逻辑像素算会偏到左上），
 // 一律自己按物理工作区算，一步到位 + 立即重绘，不做逐帧动画。
 static void MailToggleMax(HWND hwnd, bool isView) {
     bool& flag = isView ? g_mvMax : g_mlMax;
     RECT& prev = isView ? g_mvPrev : g_mlPrev;
     RECT cur; GetWindowRect(hwnd, &cur);
+    RECT t;
     if (!flag) {
         PrepFullBg(hwnd);                               // 只有放大需要整幅工作区底图，缩小时沿用就行
         prev = cur;
-        RECT wa; WorkAreaPhysical(wa);
+        WorkAreaPhysical(t);
         flag = true;
-        SetWindowPos(hwnd, NULL, wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-        SheetRepaintNow(hwnd);                         // 一步全屏，立刻按新尺寸重绘
     } else {
-        RECT t = prev;
+        t = prev;
         if (t.right - t.left < 420 || t.bottom - t.top < 300) {
             RECT wa; WorkAreaPhysical(wa);
-            int w = 760, h = 620;
-            int lx = wa.left + ((wa.right - wa.left) - w) / 2;
-            int ly = wa.top + ((wa.bottom - wa.top) - h) / 2;
-            t = { lx, ly, lx + w, ly + h };
+            int w2 = 760, h2 = 620;
+            int lx = wa.left + ((wa.right - wa.left) - w2) / 2;
+            int ly = wa.top + ((wa.bottom - wa.top) - h2) / 2;
+            t = { lx, ly, lx + w2, ly + h2 };
         }
         flag = false;
-        SetWindowPos(hwnd, NULL, t.left, t.top, t.right - t.left, t.bottom - t.top,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-        SheetRepaintNow(hwnd);
     }
+    // 关键：先把布局尺寸切到目标尺寸，再让 RenderGlassSheet 按「目标矩形」出整幅位图。
+    // 末尾的 UpdateLayeredWindow 本来就同时负责挪窗口、改窗口尺寸、换位图，
+    // 所以这里不再调 SetWindowPos —— 原来是「先挪到左上角，下一帧再撑大」，肉眼就是先扑左上角。
+    int nw = t.right - t.left, nh = t.bottom - t.top;
+    if (isView) { g_mvW = nw; g_mvH = nh; MailRewrap(nw); }
+    else        { g_mlW = nw; g_mlH = nh; }
+    RenderGlassSheet(hwnd, &t);
     MailWinRemember(isView ? L"View" : L"List", hwnd, flag);
 }
 
@@ -14475,29 +14958,56 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     return 0;
                 }
             } else if (kind == SheetKind::SKIN) {
-                // 皮肤面板：点一行即切换，成功才落注册表
-                if (id >= IDC_SKIN_ROW0 && id <= IDC_SKIN_ROW5) {
-                    int idx = id - IDC_SKIN_ROW0;
-                    std::wstring target;
-                    if (idx >= 1) {
-                        int k = idx - 1;
-                        if (k >= (int)g_skinsList.size()) { RenderGlassSheet(hwnd); return 0; }
-                        target = g_skinsList[k];
-                    }
+                // 皮肤面板：点一行（列表）或一块磁贴（磁贴视图）即切换，成功才落注册表
+                bool isRow  = (id >= IDC_SKIN_ROW0 && id < IDC_SKIN_ROW0 + IDC_SKIN_ROWMAX);
+                bool isTile = (id >= IDC_SKIN_TILE0 && id < IDC_SKIN_TILE0 + IDC_SKIN_TILEMAX);
+                if (isRow || isTile) {
+                    SkinLayout L = SkinLayoutCalc();
+                    int slot = isRow ? (id - IDC_SKIN_ROW0) : (id - IDC_SKIN_TILE0);
+                    int item = g_skinPage * L.capacity + slot;
+                    if (item < 0 || item >= SkinItemCount()) { RenderGlassSheet(hwnd); return 0; }
+                    std::wstring target = (item == 0) ? std::wstring() : g_skinsList[item - 1];
                     std::wstring err;
                     if (ApplySkin(target, err)) {
                         LogEvent(target.empty() ? L"皮肤：切回内建大橘" : (L"皮肤：切换到 " + target));
                         ShowBubble(target.empty() ? L"换回内建大橘啦" : L"换好皮肤啦，看看合不合身", 120);
                         if (g_hwnd) Redraw(g_hwnd);
+                        if (g_skinTile) FreeSkinThumbs();     // 换了皮肤，磁贴标记要重画（缩略图本身不变，留着更快）
                     } else {
                         MessageBoxW(hwnd, err.c_str(), L"大橘皮肤", MB_OK | MB_ICONWARNING);
                     }
                     RenderGlassSheet(hwnd);
                     return 0;
                 }
+                if (id == IDC_SKIN_MAXTGL) {
+                    // 和「大橘之家」「大橘邮箱」同一套放大：记下当前矩形 → 按物理工作区一步到位 → 重排重绘
+                    RECT cur; GetWindowRect(hwnd, &cur);
+                    if (!g_skinMax) { g_skinPrevRect = cur; g_skinMax = true; }
+                    else            { g_skinMax = false; }
+                    TtsRegSet(L"SkinMax", g_skinMax ? L"1" : L"0");     // 下次打开还按这个大小态
+                    ApplySkinLayout();
+                    return 0;
+                }
+                if (id == IDC_SKIN_TILE) {
+                    g_skinTile = !g_skinTile;
+                    g_skinPage = 0;                                   // 换视图回到第一页，免得页码越界
+                    TtsRegSet(L"SkinTile", g_skinTile ? L"1" : L"0");
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                }
+                if (id == IDC_SKIN_PREV || id == IDC_SKIN_NEXT) {
+                    int pc = SkinPageCount();
+                    g_skinPage += (id == IDC_SKIN_NEXT) ? 1 : -1;
+                    if (g_skinPage < 0) g_skinPage = 0;
+                    if (g_skinPage > pc - 1) g_skinPage = (pc > 0 ? pc - 1 : 0);
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                }
                 if (id == IDC_SKIN_IMPORT) {
                     if (ImportSkinPack(hwnd)) {
                         SkinList(g_skinsList);
+                        FreeSkinThumbs();
+                        g_skinPage = 0;
                         ShowBubble(L"皮肤包导进来了，点它的名字就能换", 130);
                     }
                     RenderGlassSheet(hwnd);
@@ -14572,7 +15082,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 if (id == IDC_MAILTAB_LIST || id == IDC_MAILTAB_COMP || id == IDC_MAILTAB_SET) {
                     g_mailTab = (id == IDC_MAILTAB_SET) ? 1 : 0;   // 两个页签：邮箱 / 设置
                     g_editTarget = 0;
-                    if (g_mailTab == 0) MailListLoadCache();
+                    if (g_mailTab == 0) { MailListLoadCache(); if (g_mlPage >= MailPageCount()) g_mlPage = 0; }
                     RenderGlassSheet(hwnd);
                     return 0;
                 }
@@ -14606,8 +15116,16 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     RenderGlassSheet(hwnd);
                     return 0;
                 }
+                if (g_mailTab == 0 && (id == IDC_ML_PREV || id == IDC_ML_NEXT)) {
+                    int pages = MailPageCount();
+                    if (id == IDC_ML_PREV) { if (g_mlPage + 1 < pages) g_mlPage++; }
+                    else                   { if (g_mlPage > 0) g_mlPage--; }
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                }
                 if (g_mailTab == 0 && id >= IDC_ML_ROW0 && id < IDC_ML_ROW0 + IDC_ML_ROWMAX2) {
-                    int row = id - IDC_ML_ROW0;
+                    int slot = id - IDC_ML_ROW0;
+                    int row = g_mlPage * (g_mlRows > 0 ? g_mlRows : IDC_ML_ROWMAX) + slot;
                     std::vector<int> vis = MailVisibleIdx();
                     if (row >= (int)vis.size()) { ShowBubble(L"这一行还没有邮件，点「刷新」收一次", 110); return 0; }
                     g_mailSel = vis[(size_t)row];       // 行号 → 真实邮件下标（广告会被跳过）
@@ -14619,10 +15137,31 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             } else if (kind == SheetKind::MAILVIEW) {
                 if (id == IDC_MV_MIN) { MailWinRemember(L"View", hwnd, g_mvMax); ShowWindow(hwnd, SW_MINIMIZE); return 0; }
                 if (id == IDC_MV_MAX) { MailToggleMax(hwnd, true); return 0; }
+                if (id == IDC_MV_TRANS) {
+                    if (g_mailTransBusy) { ShowBubble(L"正在翻译，等它回来", 90); return 0; }
+                    if (!g_mailTransRaw.empty()) {           // 已经有译文：在原文 / 译文之间来回切
+                        g_mailShowTrans = !g_mailShowTrans;
+                        g_mailScr = 0;
+                        MailRewrap(g_mvW);
+                        RenderGlassSheet(hwnd);
+                        ShowBubble(g_mailShowTrans ? L"现在看的是译文" : L"现在看的是原文", 100);
+                        return 0;
+                    }
+                    MailTranslateStart();
+                    RenderGlassSheet(hwnd);
+                    ShowBubble(L"正在翻译这封…（返回列表后也不会中断）", 140);
+                    return 0;
+                }
                 if (id >= IDC_MV_LINK0 && id <= IDC_MV_LINK2) {
                     int li = id - IDC_MV_LINK0;
                     if (li < (int)g_mailLinks.size()) {
                         std::wstring u = g_mailLinks[(size_t)li];
+                        // 邮件里的链接最容易成钓鱼入口：先把完整地址和站点摆出来，默认按钮是"不打开"
+                        std::wstring msg = L"这封邮件里的链接：\n\n" + u +
+                                           L"\n\n站点：" + MailDomainOf(u) +
+                                           L"\n\n不认识的站点就别点。要打开吗？";
+                        if (MessageBoxW(hwnd, msg.c_str(), L"确认打开链接",
+                                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return 0;
                         OpenWebUrl(u);          // 按「网页跳转」设置走：默认在大橘浏览器里打开
                         ShowBubble(L"正在打开：" + MailClipText(u, 40), 120);
                     }
@@ -14649,14 +15188,17 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 }
                 if (id == IDC_MV_BACK) {
                     MailWinRemember(L"View", hwnd, g_mvMax);
+                    // 先把列表放出来（盖在同一块区域），再销毁读信窗，中间不留空档
+                    if (g_mailListWnd && IsWindow(g_mailListWnd)) { ShowWindow(g_mailListWnd, SW_SHOW); SetForegroundWindow(g_mailListWnd); }
                     DestroyWindow(hwnd);
-                    if (g_mailListWnd && IsWindow(g_mailListWnd)) { ShowWindow(g_mailListWnd, SW_SHOW); SetForegroundWindow(g_mailListWnd); RenderGlassSheet(g_mailListWnd); }
+                    if (g_mailListWnd && IsWindow(g_mailListWnd)) RenderGlassSheet(g_mailListWnd);
                     return 0;
                 }
                 if (id == IDC_MV_CLOSE) {
                     MailWinRemember(L"View", hwnd, g_mvMax);
+                    if (g_mailListWnd && IsWindow(g_mailListWnd)) ShowWindow(g_mailListWnd, SW_SHOW);
                     DestroyWindow(hwnd);
-                    if (g_mailListWnd && IsWindow(g_mailListWnd)) { ShowWindow(g_mailListWnd, SW_SHOW); RenderGlassSheet(g_mailListWnd); }
+                    if (g_mailListWnd && IsWindow(g_mailListWnd)) RenderGlassSheet(g_mailListWnd);
                     return 0;
                 }
                 return 0;
@@ -15139,7 +15681,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (g_clipWnd == hwnd)  g_clipWnd = NULL;
             if (g_pocketWnd == hwnd) g_pocketWnd = NULL;
             if (g_overviewWnd == hwnd) g_overviewWnd = NULL;
-            if (g_skinWnd == hwnd)  g_skinWnd = NULL;
+            if (g_skinWnd == hwnd)  { g_skinWnd = NULL; FreeSkinThumbs(); }
             if (g_volWnd == hwnd)   g_volWnd = NULL;
             if (g_ttsWnd == hwnd)   g_ttsWnd = NULL;    // 语音小窗
             if (g_mailWnd == hwnd)  { g_mailWnd = NULL; g_editTarget = 0; }   // 邮箱小窗
@@ -15650,6 +16192,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_MAILJOB: {                 // 邮件后台任务完成：结果在这里落地，界面线程独写全局
             MailJob* j = (MailJob*)lp;
             if (j) MailJobDone(j);
+            return 0;
+        }
+        case WM_APP_MAILTRANS: {               // 邮件翻译完成：只在这里写 g_mailTransRaw，避免跨线程写串
+            std::wstring* out = (std::wstring*)lp;
+            g_mailTransBusy = false;
+            if (out) {
+                if (wp == 1) {
+                    g_mailTransRaw = *out;
+                    g_mailShowTrans = true;
+                    g_mailScr = 0;
+                    MailRewrap(g_mvW);
+                    ShowBubble(L"译文好了，点按钮可以在原文/译文之间切", 150);
+                } else {
+                    ShowBubble(L"翻译没成：" + *out, 300);
+                }
+                delete out;
+            }
+            if (g_mailViewWnd && IsWindow(g_mailViewWnd)) RenderGlassSheet(g_mailViewWnd);
             return 0;
         }
         case WM_APP_MENU:
@@ -16609,5 +17169,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     TerminateProcess(GetCurrentProcess(), 0);
     return (int)msg.wParam;
 }
+
+
 
 
