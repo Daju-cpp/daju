@@ -14544,16 +14544,21 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         case WM_RBUTTONUP: {   // 标签条右键菜单（只对 BROWSER 有效，其他面板维持原样）
             if (GetSheetKind(hwnd) == SheetKind::SKIN) {
+                // 皮肤面板：右键任一套皮肤 → 改名（内建那套不给改，它不来自皮肤目录）
+                // 消息坐标是物理像素，而布局用设计尺寸（小窗 460×400、最大化=工作区），这里换算一次
                 POINT cli = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
                 SkinLayout L = SkinLayoutCalc();
+                RECT cr; GetClientRect(hwnd, &cr);
+                int cw = cr.right - cr.left, chh = cr.bottom - cr.top;
+                if (cw > 0 && chh > 0 && (cw != L.W || chh != L.H)) {
+                    cli.x = (LONG)((double)cli.x * L.W / cw);
+                    cli.y = (LONG)((double)cli.y * L.H / chh);
+                }
                 int slot = -1;
                 for (int i = 0; i < L.capacity; ++i) {
                     RECT b = SkinSlotRect(L, i);
                     if (PtInRect(&b, cli)) { slot = i; break; }
                 }
-                { FILE* f = fopen("C:\\DesktopPet\\dbg_rclick.txt", "a");
-                  if (f) { fprintf(f, "RUP pt=%d,%d slot=%d cap=%d page=%d n=%d W=%d H=%d\n",
-                                    (int)cli.x, (int)cli.y, slot, L.capacity, g_skinPage, SkinItemCount(), L.W, L.H); fclose(f); } }
                 if (slot >= 0) {
                     int item = g_skinPage * L.capacity + slot;
                     if (item >= 1 && item < SkinItemCount()) { CreateSkinNameSheet(g_skinsList[item - 1]); return 0; }
