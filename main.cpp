@@ -252,7 +252,7 @@ static int  BrFavH();                      // 书签栏高度（0 = 不显示）
 static RECT BrFavPillRect(int idx);        // 书签栏第 idx 个站点矩形；定义在后面
 static HWND g_resWnd   = NULL;
 static int g_hoverId = 0;        // 当前鼠标悬停的控件
-enum class SheetKind { NONE, HOME, ALARM, CALENDAR, NOTEBOOK, MENU, RESOURCE, WEATHER, TODO, ANNIVERSARY, CLIPBOARD, STICKYHIST, AI, AIMODE, FOCUS, TOMATO, POCKET, OVERVIEW, BROWSER, SKIN, SKINNAME, VOL, VOICE, MAIL, QUICKNOTE, MAILLIST, MAILVIEW };
+enum class SheetKind { NONE, HOME, ALARM, CALENDAR, NOTEBOOK, MENU, RESOURCE, WEATHER, TODO, ANNIVERSARY, CLIPBOARD, STICKYHIST, AI, AIMODE, FOCUS, TOMATO, POCKET, OVERVIEW, BROWSER, SKIN, SKINNAME, SKNMENU, VOL, VOICE, MAIL, QUICKNOTE, MAILLIST, MAILVIEW };
 static HFONT g_uiFont = NULL;
 
 static std::map<HWND, Bitmap*>* g_panelBgMap = NULL;   // 每个面板存自己的毛玻璃静态背景
@@ -814,6 +814,10 @@ static HWND g_volWnd = NULL;                    // 音量小窗（选档位）
 static HWND g_sknWnd = NULL;
 static std::wstring g_sknDir;                   // 正在改名的那套皮肤目录
 static std::wstring g_sknText;                  // 输入格里的内容
+static bool g_sknDirty = false;                 // 用户动过输入格没有（没动过就别把预填的文件名存成自定义名）
+static HWND g_sknMenuWnd = NULL;                // 皮肤右键小菜单
+static std::wstring g_sknMenuDir;               // 小菜单针对的那套皮肤目录
+static bool g_sknDelArm = false;                // 删除要按两次：第二次才真删
 static HWND g_ttsWnd = NULL;                    // 人声播报小窗（音色/音调/语速）
 static std::wstring SkinRoot();   // 定义在 g_dataDir 之后（约 2075 行）
 static std::wstring SkinGetSaved() {
@@ -6950,6 +6954,18 @@ static const std::vector<GlassCtrl>& SkinNameControls() {
     return v;
 }
 
+// ---------- 皮肤右键小菜单（右键某套皮肤弹出：重命名 / 删除） ----------
+static const std::vector<GlassCtrl>& SkinMenuControls() {
+    static std::vector<GlassCtrl> v;
+    if (v.empty()) {
+        v.push_back({GC::LABEL, 0, {16, 10, 244, 34}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_SKNM_RENAME, {16, 40, 244, 74}, L"重命名这套皮肤", NULL});
+        v.push_back({GC::BUTTON, IDC_SKNM_DEL,    {16, 80, 244, 114}, L"删除这套皮肤", NULL});
+        v.push_back({GC::BUTTON, IDC_SKNM_CLOSE,  {16, 120, 244, 148}, L"取消", NULL});
+    }
+    return v;
+}
+
 // ---------- 音量小窗（点菜单「音量」弹出，4 档任选） ----------
 static const std::vector<GlassCtrl>& VolControls() {
     static std::vector<GlassCtrl> v;
@@ -10801,6 +10817,7 @@ static void RenderGlassSheet(HWND hwnd, const RECT* forceRect) {
         else if (kind == SheetKind::MENU) list = &MenuControls();
         else if (kind == SheetKind::SKIN) list = &SkinControls();
         else if (kind == SheetKind::SKINNAME) list = &SkinNameControls();
+        else if (kind == SheetKind::SKNMENU) list = &SkinMenuControls();
         else if (kind == SheetKind::VOL) list = &VolControls();
         else if (kind == SheetKind::VOICE) list = &VoiceControls();
         else if (kind == SheetKind::MAIL) list = &MailControls();
@@ -10853,6 +10870,12 @@ static void RenderGlassSheet(HWND hwnd, const RECT* forceRect) {
             }
             if (kind == SheetKind::QUICKNOTE && c.id == IDC_QUICK_TEXT) {
                 GlassCtrl t = c; t.text = g_quickText.empty() ? L"（在这里打一句话，回车就存进便签）" : g_quickText;
+                DrawGlassCtrl(g, t); continue;
+            }
+            if (kind == SheetKind::SKNMENU) {
+                GlassCtrl t = c;
+                if (c.type == GC::LABEL) t.text = SkinDisplayName(g_sknMenuDir);
+                else if (c.id == IDC_SKNM_DEL) t.text = g_sknDelArm ? L"再按一次真的删除" : L"删除这套皮肤";
                 DrawGlassCtrl(g, t); continue;
             }
             // 邮件列表行与状态、读信窗标题/发件人/正文
@@ -11004,6 +11027,7 @@ static int HitGlass(HWND hwnd, POINT pt) {
     else if (kind == SheetKind::MENU) list = &MenuControls();
     else if (kind == SheetKind::SKIN) list = &SkinControls();
     else if (kind == SheetKind::SKINNAME) list = &SkinNameControls();
+    else if (kind == SheetKind::SKNMENU) list = &SkinMenuControls();
     else if (kind == SheetKind::VOL) list = &VolControls();
     else if (kind == SheetKind::VOICE) list = &VoiceControls();
     else if (kind == SheetKind::MAIL) list = &MailControls();
@@ -11318,12 +11342,34 @@ static void SkinShowPetOverPanel() {
     Redraw(g_hwnd);
 }
 
+// 皮肤右键小菜单：列出「重命名 / 删除」，删除要按两次确认（一次误按不至于把皮肤弄没）
+static void CreateSkinMenuSheet(const std::wstring& dir, POINT screenPt) {
+    if (dir.empty()) return;
+    if (g_sknMenuWnd) { DestroyWindow(g_sknMenuWnd); g_sknMenuWnd = NULL; }
+    g_sknMenuDir = dir;
+    g_sknDelArm = false;
+    g_sknMenuWnd = CreateGlassSheet(L"皮肤操作", 260, 170, SheetKind::SKNMENU, g_skinWnd);
+    if (!g_sknMenuWnd) return;
+    // 贴着右键点弹出，别压在鼠标底下；超出工作区就往回挪
+    RECT wa; WorkAreaPhysical(wa);
+    RECT wr; GetWindowRect(g_sknMenuWnd, &wr);
+    int w = wr.right - wr.left, h = wr.bottom - wr.top;
+    int x = screenPt.x + 6, y = screenPt.y + 6;
+    if (x + w > wa.right)  x = screenPt.x - w - 6;
+    if (y + h > wa.bottom) y = screenPt.y - h - 6;
+    if (x < wa.left) x = wa.left;
+    if (y < wa.top)  y = wa.top;
+    SetWindowPos(g_sknMenuWnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+    SetForegroundWindow(g_sknMenuWnd);
+}
+
 // 皮肤改名小窗：打开时把文件设定名填进输入格；留空点确定 = 恢复文件设定名
 static void CreateSkinNameSheet(const std::wstring& dir) {
     if (dir.empty()) return;
     if (g_sknWnd) { DestroyWindow(g_sknWnd); g_sknWnd = NULL; }
     g_sknDir = dir;
-    g_sknText = SkinNameDefault(dir);
+    g_sknText = SkinNameDefault(dir);   // 预填文件里设定的名字，用户直接改就行
+    g_sknDirty = false;
     g_sknWnd = CreateGlassSheet(L"皮肤改名", 320, 150, SheetKind::SKINNAME, g_skinWnd);
     if (g_sknWnd) {
         g_editTarget = IDC_SKN_EDIT; g_focusEdit = g_sknWnd; g_editLen = 0;
@@ -14562,7 +14608,11 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 }
                 if (slot >= 0) {
                     int item = g_skinPage * L.capacity + slot;
-                    if (item >= 1 && item < SkinItemCount()) { CreateSkinNameSheet(g_skinsList[item - 1]); return 0; }
+                    if (item >= 1 && item < SkinItemCount()) {
+                        POINT sp = cli; ClientToScreen(hwnd, &sp);
+                        CreateSkinMenuSheet(g_skinsList[item - 1], sp);
+                        return 0;
+                    }
                 }
                 return 0;
             }
@@ -15162,7 +15212,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     RenderGlassSheet(hwnd); return 0;
                 }
                 if (id == IDC_SKN_OK) {
-                    std::wstring t = g_sknText;
+                    std::wstring t = g_sknDirty ? g_sknText : std::wstring();
                     size_t a = t.find_first_not_of(L" \t　");
                     size_t b = t.find_last_not_of(L" \t　");
                     t = (a == std::wstring::npos) ? std::wstring() : t.substr(a, b - a + 1);
@@ -15179,6 +15229,44 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     DestroyWindow(hwnd); return 0;
                 }
                 if (id == IDC_SKN_CLOSE) { DestroyWindow(hwnd); return 0; }
+                return 0;
+            } else if (kind == SheetKind::SKNMENU) {
+                // 右键小菜单：重命名 / 删除（删除按两次才执行）
+                if (id == IDC_SKNM_RENAME) {
+                    std::wstring dir = g_sknMenuDir;
+                    g_sknMenuDir.clear();
+                    if (g_sknMenuWnd) { HWND h2 = g_sknMenuWnd; g_sknMenuWnd = NULL; DestroyWindow(h2); }
+                    CreateSkinNameSheet(dir);
+                    return 0;
+                }
+                if (id == IDC_SKNM_DEL) {
+                    if (!g_sknDelArm) { g_sknDelArm = true; RenderGlassSheet(hwnd); return 0; }
+                    std::wstring dir = g_sknMenuDir;
+                    std::wstring path = SkinRoot() + dir + L"\\";
+                    bool wasCur = (g_skinName == dir);
+                    RemoveDirTree(path);                  // 真删：整个皮肤目录端掉
+                    SkinSetCustomName(dir, L"");          // 名字记录一并清掉，别留孤值
+                    SkinList(g_skinsList);
+                    FreeSkinThumbs();
+                    g_sknMenuDir.clear();
+                    if (g_sknMenuWnd == hwnd) g_sknMenuWnd = NULL;
+                    DestroyWindow(hwnd);
+                    if (g_skinWnd) {
+                        if (g_skinPage >= SkinPageCount()) g_skinPage = SkinPageCount() - 1;
+                        if (g_skinPage < 0) g_skinPage = 0;
+                        RenderGlassSheet(g_skinWnd);
+                    }
+                    if (wasCur) {                         // 删掉的正是身上这套 → 退回内建大橘
+                        std::wstring err;
+                        ApplySkin(L"", err);
+                        ShowBubble(L"删掉了，先给你换回大橘原皮", 140);
+                    } else {
+                        ShowBubble(L"删掉了：" + dir, 140);
+                    }
+                    Redraw(g_hwnd);
+                    return 0;
+                }
+                if (id == IDC_SKNM_CLOSE) { DestroyWindow(hwnd); return 0; }
                 return 0;
             } else if (kind == SheetKind::VOL) {
                 // 音量小窗。点档位即时生效（并试听一声），窗口留着方便继续换
@@ -15634,9 +15722,12 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
             if (k == SheetKind::SKINNAME) {   // 皮肤改名：回车=确定，Esc 关窗走通用处理
                 wchar_t ch = (wchar_t)wp;
-                if (ch == 8) { if (!g_sknText.empty()) g_sknText.pop_back(); }
+                if (ch == 8) {
+                    if (!g_sknDirty) { g_sknText.clear(); g_sknDirty = true; }   // 预填的文件名，退格一下就整段清掉
+                    else if (!g_sknText.empty()) g_sknText.pop_back();
+                }
                 else if (ch == 13) {
-                    std::wstring t = g_sknText;
+                    std::wstring t = g_sknDirty ? g_sknText : std::wstring();
                     size_t a = t.find_first_not_of(L" \t　");
                     size_t b = t.find_last_not_of(L" \t　");
                     t = (a == std::wstring::npos) ? std::wstring() : t.substr(a, b - a + 1);
@@ -15645,7 +15736,10 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     ShowBubble(t.empty() ? L"名字改回文件里那个了" : L"改好了：" + t, 120);
                     DestroyWindow(hwnd); return 0;
                 }
-                else if (ch >= 32 && g_sknText.size() < 40) g_sknText += ch;
+                else if (ch >= 32 && g_sknText.size() < 40) {
+                    if (!g_sknDirty) { g_sknText.clear(); g_sknDirty = true; }   // 第一次打字就把预填的文件名顶掉
+                    g_sknText += ch;
+                }
                 RenderGlassSheet(hwnd); return 0;
             }
             if (k == SheetKind::QUICKNOTE) {   // 速记窗只有一个输入格，不依赖 g_editTarget（它可能被别的定时逻辑清掉）
@@ -15859,6 +15953,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (g_overviewWnd == hwnd) g_overviewWnd = NULL;
             if (g_skinWnd == hwnd)  { g_skinWnd = NULL; FreeSkinThumbs(); }
             if (g_sknWnd == hwnd)   { g_sknWnd = NULL; if (g_editTarget == IDC_SKN_EDIT) { g_editTarget = 0; g_focusEdit = NULL; } }
+            if (g_sknMenuWnd == hwnd) { g_sknMenuWnd = NULL; g_sknDelArm = false; }
             if (g_volWnd == hwnd)   g_volWnd = NULL;
             if (g_ttsWnd == hwnd)   g_ttsWnd = NULL;    // 语音小窗
             if (g_mailWnd == hwnd)  { g_mailWnd = NULL; g_editTarget = 0; }   // 邮箱小窗
