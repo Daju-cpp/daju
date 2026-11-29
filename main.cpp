@@ -6706,7 +6706,7 @@ static int SkinPageCount() {
     return (n + L.capacity - 1) / L.capacity;
 }
 static std::wstring SkinItemName(int item) {
-    if (item == 0) return L"内建大橘";
+    if (item == 0) return L"大橘原皮";                  // 内建那套改名：大橘 → 大橘原皮
     int k = item - 1;
     if (k < 0 || k >= (int)g_skinsList.size()) return L"";
     std::wstring disp = SkinDisplayName(g_skinsList[k]);
@@ -10892,7 +10892,7 @@ static void RenderGlassSheet(HWND hwnd, const RECT* forceRect) {
             if (kind == SheetKind::MENU && c.id == IDM_VOLUME) { GlassCtrl t = c; t.text = std::wstring(L"音量：") + VolLevelName(g_volLevel); DrawGlassCtrl(g, t); continue; }
             if (kind == SheetKind::MENU && c.id == IDM_VOICE) { GlassCtrl t = c; t.text = g_ttsOn ? L"人声播报：开（点开换音色）" : L"人声播报：关"; DrawGlassCtrl(g, t); continue; }
             if (kind == SheetKind::MENU && c.id == IDM_SILENT) { GlassCtrl t = c; t.text = IsSilent() ? L"静音：已开（全无声）" : L"静音：关"; DrawGlassCtrl(g, t); continue; }
-            if (kind == SheetKind::MENU && c.id == IDM_SKIN) { GlassCtrl t = c; t.text = g_skinName.empty() ? L"大橘皮肤（内建）" : L"皮肤：" + SkinDisplayName(g_skinName); DrawGlassCtrl(g, t); continue; }
+            if (kind == SheetKind::MENU && c.id == IDM_SKIN) { GlassCtrl t = c; t.text = g_skinName.empty() ? L"大橘皮肤（原皮）" : L"皮肤：" + SkinDisplayName(g_skinName); DrawGlassCtrl(g, t); continue; }
             if (kind == SheetKind::MENU && c.id == IDC_MENU_CLOSE) { DrawMenuClose(g, c.r); continue; }
             DrawGlassCtrl(g, c);
             // 键盘焦点框（大面板专用）
@@ -11031,7 +11031,7 @@ static void SheetFitDesign(HWND h, int W, int H, UINT extraFlags) {
 }
 
 // 面板创建通用入口
-static HWND CreateGlassSheet(LPCWSTR title, int W, int H, SheetKind kind) {
+static HWND CreateGlassSheet(LPCWSTR title, int W, int H, SheetKind kind, HWND avoid = NULL) {
     RECT wa; SystemParametersInfo(SPI_GETWORKAREA, 0, &wa, 0);
     int cx = wa.left + (wa.right - wa.left - W) / 2;
     int cy = wa.top + (wa.bottom - wa.top - H) / 2;
@@ -11044,6 +11044,29 @@ static HWND CreateGlassSheet(LPCWSTR title, int W, int H, SheetKind kind) {
     // 原先传设计值会让窗口落地成 1.25 倍，内容只占左上角，屏幕右/下露出空白。
     SheetFitDesign(wnd, W, H, 0);
     SetSheetKind(wnd, kind);
+    // 可选：给一块「别压住它」的窗口（皮肤面板传桌宠本体）。面板默认居中，常常正好盖在猫身上，
+    // 用户换皮肤时看不到本体变化。这里在窗口还没显示、背景还没抓之前先挪到旁边，
+    // 背景抓的是挪完之后的位置，所以毛玻璃底图不会错位。
+    if (avoid && IsWindow(avoid)) {
+        RECT pr, wr, wkr;
+        GetWindowRect(wnd, &pr); GetWindowRect(avoid, &wr); SystemParametersInfo(SPI_GETWORKAREA, 0, &wkr, 0);
+        int pw = pr.right - pr.left, ph = pr.bottom - pr.top, gap = 10;
+        bool hit = !(pr.right + gap < wr.left || wr.right + gap < pr.left ||
+                     pr.bottom + gap < wr.top || wr.bottom + gap < pr.top);
+        if (hit) {
+            int nl = pr.left, nt = pr.top; bool done = false;
+            if (wr.right + gap + pw <= wkr.right)      { nl = wr.right + gap;                       done = true; }
+            else if (wr.left - gap - pw >= wkr.left)   { nl = wr.left - gap - pw;                   done = true; }
+            else if (wr.top - gap - ph >= wkr.top)     { nt = wr.top - gap - ph;                    done = true; }
+            else if (wr.bottom + gap + ph <= wkr.bottom){ nt = wr.bottom + gap;                     done = true; }
+            if (!done) { nl = wkr.left + 12; nt = wkr.top + 12; }     // 实在没地方：靠左上角，猫至少看得见
+            if (nl + pw > wkr.right)  nl = wkr.right - pw - 4;
+            if (nt + ph > wkr.bottom) nt = wkr.bottom - ph - 4;
+            if (nl < wkr.left) nl = wkr.left;
+            if (nt < wkr.top)  nt = wkr.top;
+            SetWindowPos(wnd, NULL, nl, nt, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
     g_hoverId = 0;        // 悬停 id 是全局的：上个面板的 id 会被新面板误当成自己的控件而高亮错行
     // 先隐藏桌宠本体，等桌面重绘后再抓背景。否则桌宠（以及其它置顶小组件）会被捕进面板背景，
     // 在“大橘的家”这种大面板上会看到明显的半透明“鬼影”。
@@ -11224,6 +11247,15 @@ static void QuitDajuFully() {
     if (g_hwnd) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);         // 主窗口 WM_CLOSE → DestroyWindow → PostQuitMessage
 }
 
+// 皮肤面板开着时把本体放回桌面并提到最上层：面板自己也是 HWND_TOPMOST，
+// 本体不提一次就会被盖住，用户点磁贴看不到任何变化（这正是「点了没反应」的来源）。
+static void SkinShowPetOverPanel() {
+    if (!g_hwnd || g_focusActive) return;                 // 专注收缩态本来就不显示本体
+    if (!IsWindowVisible(g_hwnd)) ShowWindow(g_hwnd, SW_SHOW);
+    SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    Redraw(g_hwnd);
+}
+
 static void CreateSkinSheet() {
     if (g_skinWnd) { SetForegroundWindow(g_skinWnd); return; }
     SkinList(g_skinsList);                       // 每次打开都重扫目录，手工拷进去的皮肤也能看到
@@ -11246,7 +11278,11 @@ static void CreateSkinSheet() {
         int pc = SkinPageCount();
         if (g_skinPage >= pc) g_skinPage = pc > 0 ? pc - 1 : 0;
     }
-    g_skinWnd = CreateGlassSheet(L"大橘皮肤", g_skinW, g_skinH, SheetKind::SKIN);
+    g_skinWnd = CreateGlassSheet(L"大橘皮肤", g_skinW, g_skinH, SheetKind::SKIN, g_hwnd);
+    // 修「点皮肤没反应」：CreateGlassSheet 为了抓干净背景会把本体 SW_HIDE 掉，皮肤面板又一直开着，
+    // 用户点磁贴时桌面上根本没有猫可看，只能看到格子里的选中框变，就以为没换皮。
+    // 这里面板一建好就把本体放回来并提到最上层，让每一次点击都能当场看见本体变形。
+    SkinShowPetOverPanel();
 }
 
 // 点菜单「音量」→ 弹出这个小窗口，里面 4 个档位任选（选中项标（当前））
@@ -14969,9 +15005,9 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     std::wstring target = (item == 0) ? std::wstring() : g_skinsList[item - 1];
                     std::wstring err;
                     if (ApplySkin(target, err)) {
-                        LogEvent(target.empty() ? L"皮肤：切回内建大橘" : (L"皮肤：切换到 " + target));
-                        ShowBubble(target.empty() ? L"换回内建大橘啦" : L"换好皮肤啦，看看合不合身", 120);
-                        if (g_hwnd) Redraw(g_hwnd);
+                        LogEvent(target.empty() ? L"皮肤：切回大橘原皮" : (L"皮肤：切换到 " + target));
+                        ShowBubble(target.empty() ? L"换回大橘原皮啦" : L"换好皮肤啦，看看合不合身", 120);
+                        SkinShowPetOverPanel();          // 本体必须当场可见，否则用户以为没换
                         if (g_skinTile) FreeSkinThumbs();     // 换了皮肤，磁贴标记要重画（缩略图本身不变，留着更快）
                     } else {
                         MessageBoxW(hwnd, err.c_str(), L"大橘皮肤", MB_OK | MB_ICONWARNING);
@@ -14986,6 +15022,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     else            { g_skinMax = false; }
                     TtsRegSet(L"SkinMax", g_skinMax ? L"1" : L"0");     // 下次打开还按这个大小态
                     ApplySkinLayout();
+                    SkinShowPetOverPanel();          // 最大化后面板铺满工作区，本体重提一次才不被压住
                     return 0;
                 }
                 if (id == IDC_SKIN_TILE) {
@@ -14993,6 +15030,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     g_skinPage = 0;                                   // 换视图回到第一页，免得页码越界
                     TtsRegSet(L"SkinTile", g_skinTile ? L"1" : L"0");
                     RenderGlassSheet(hwnd);
+                    SkinShowPetOverPanel();
                     return 0;
                 }
                 if (id == IDC_SKIN_PREV || id == IDC_SKIN_NEXT) {
