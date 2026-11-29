@@ -9893,6 +9893,7 @@ static bool ControlChecked(int id) {
 }
 
 static std::wstring ControlText(int id) {
+    if (id == IDC_SKN_EDIT) return g_sknText;    // 皮肤改名输入格
     if (id == IDC_AL_HOUR) { wchar_t b[8]; swprintf(b,8,L"%d",g_alarm.hour); return b; }
     if (id == IDC_AL_MIN)  { wchar_t b[8]; swprintf(b,8,L"%d",g_alarm.minute); return b; }
     if (id == IDC_CLIP_SEARCH) return g_clipSearch.empty() ? std::wstring(L"输入关键词筛选…") : g_clipSearch;
