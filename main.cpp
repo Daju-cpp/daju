@@ -11236,6 +11236,16 @@ static void CreateSkinSheet() {
     if (wa.right <= wa.left || wa.bottom <= wa.top) { wa.left = 0; wa.top = 0; wa.right = 1920; wa.bottom = 1080; }
     if (g_skinMax) { g_skinW = wa.right - wa.left; g_skinH = wa.bottom - wa.top; }
     else           { g_skinW = 460; g_skinH = 400; }
+    // 打开时直接翻到当前那套所在的页，不然装十几套时开面板看到的是第一页、找不到「（当前）」
+    {
+        SkinLayout L0 = SkinLayoutCalc();
+        int curItem = 0;
+        for (size_t i = 0; i < g_skinsList.size(); ++i)
+            if (g_skinsList[i] == g_skinName) { curItem = (int)i + 1; break; }
+        g_skinPage = (L0.capacity > 0) ? curItem / L0.capacity : 0;
+        int pc = SkinPageCount();
+        if (g_skinPage >= pc) g_skinPage = pc > 0 ? pc - 1 : 0;
+    }
     g_skinWnd = CreateGlassSheet(L"大橘皮肤", g_skinW, g_skinH, SheetKind::SKIN);
 }
 
