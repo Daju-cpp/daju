@@ -300,6 +300,12 @@
 #define IDC_SKIN_NEXT     3230  // 下一页
 #define IDC_SKIN_TILE0    3600  // 磁贴第 0 块（3600..3623）
 #define IDC_SKIN_TILEMAX  24
+// 皮肤改名小窗（右键任一套皮肤 → 改名）：名称默认取 skin.ini 的 name=，
+// 改过之后以用户改的为准，不再读文件里那个名字
+#define IDC_SKN_EDIT      3250  // 名字输入格
+#define IDC_SKN_OK        3251  // 确定
+#define IDC_SKN_DEF       3252  // 恢复文件里的默认名
+#define IDC_SKN_CLOSE     3253  // 取消 / 关闭
 #define IDM_BROWSER       232   // 大橘菜单 → 大橘浏览器
 #define IDC_BR_CLOSE      1130  // 浏览器面板右上角关闭钮（本体绘制）
 #define IDC_BR_MAX        1131  // 浏览器面板右上角最大化 / 还原钮（本体绘制）

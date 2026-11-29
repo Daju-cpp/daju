@@ -252,7 +252,7 @@ static int  BrFavH();                      // 书签栏高度（0 = 不显示）
 static RECT BrFavPillRect(int idx);        // 书签栏第 idx 个站点矩形；定义在后面
 static HWND g_resWnd   = NULL;
 static int g_hoverId = 0;        // 当前鼠标悬停的控件
-enum class SheetKind { NONE, HOME, ALARM, CALENDAR, NOTEBOOK, MENU, RESOURCE, WEATHER, TODO, ANNIVERSARY, CLIPBOARD, STICKYHIST, AI, AIMODE, FOCUS, TOMATO, POCKET, OVERVIEW, BROWSER, SKIN, VOL, VOICE, MAIL, QUICKNOTE, MAILLIST, MAILVIEW };
+enum class SheetKind { NONE, HOME, ALARM, CALENDAR, NOTEBOOK, MENU, RESOURCE, WEATHER, TODO, ANNIVERSARY, CLIPBOARD, STICKYHIST, AI, AIMODE, FOCUS, TOMATO, POCKET, OVERVIEW, BROWSER, SKIN, SKINNAME, VOL, VOICE, MAIL, QUICKNOTE, MAILLIST, MAILVIEW };
 static HFONT g_uiFont = NULL;
 
 static std::map<HWND, Bitmap*>* g_panelBgMap = NULL;   // 每个面板存自己的毛玻璃静态背景
@@ -810,6 +810,10 @@ static void PrepFullBg(HWND hwnd);              // 皮肤面板最大化要用�
 static void SheetRepaintNow(HWND hwnd);
 static void ApplySkinLayout();
 static HWND g_volWnd = NULL;                    // 音量小窗（选档位）
+// 皮肤改名小窗（右键任一套皮肤弹出）：名称默认取 skin.ini 的 name=，改过之后只认用户的名字
+static HWND g_sknWnd = NULL;
+static std::wstring g_sknDir;                   // 正在改名的那套皮肤目录
+static std::wstring g_sknText;                  // 输入格里的内容
 static HWND g_ttsWnd = NULL;                    // 人声播报小窗（音色/音调/语速）
 static std::wstring SkinRoot();   // 定义在 g_dataDir 之后（约 2075 行）
 static std::wstring SkinGetSaved() {
@@ -962,8 +966,32 @@ static void SkinList(std::vector<std::wstring>& out) {
     FindClose(hf);
 }
 
-// 皮肤目录里 skin.ini 的 name= 优先，其次用目录名
-static std::wstring SkinDisplayName(const std::wstring& dirName) {
+// 皮肤自定义名：用户改过的名字存注册表 Software\DajuPet\SkinNames\<皮肤目录名>。
+// 有自定义名就以它为准，不再读 skin.ini 里的 name=（删掉即恢复文件设定名）。
+static std::wstring SkinCustomName(const std::wstring& dirName) {
+    if (dirName.empty()) return L"";
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet\\SkinNames", 0, KEY_READ, &k) != ERROR_SUCCESS) return L"";
+    wchar_t buf[128] = {0};
+    DWORD sz = sizeof(buf) - sizeof(wchar_t), type = 0;
+    std::wstring out;
+    if (RegQueryValueExW(k, dirName.c_str(), NULL, &type, (BYTE*)buf, &sz) == ERROR_SUCCESS && buf[0]) out = buf;
+    RegCloseKey(k);
+    return out;
+}
+static void SkinSetCustomName(const std::wstring& dirName, const std::wstring& name) {
+    if (dirName.empty()) return;
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet\\SkinNames", 0, NULL, 0,
+                        KEY_SET_VALUE | KEY_QUERY_VALUE, NULL, &k, NULL) != ERROR_SUCCESS) return;
+    if (name.empty()) RegDeleteValueW(k, dirName.c_str());
+    else RegSetValueExW(k, dirName.c_str(), 0, REG_SZ, (const BYTE*)name.c_str(),
+                        (DWORD)((name.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(k);
+}
+
+// 皮肤目录里 skin.ini 的 name= 优先，其次用目录名（这是「文件设定名」，改名窗的默认值就用它）
+static std::wstring SkinNameDefault(const std::wstring& dirName) {
     std::wstring ini = SkinRoot() + dirName + L"\\skin.ini";
     HANDLE f = CreateFileW(ini.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (f != INVALID_HANDLE_VALUE) {
@@ -987,6 +1015,12 @@ static std::wstring SkinDisplayName(const std::wstring& dirName) {
         }
     }
     return dirName;
+}
+// 面板/菜单里显示的名字：用户改过就用改的，否则用文件设定名
+static std::wstring SkinDisplayName(const std::wstring& dirName) {
+    std::wstring custom = SkinCustomName(dirName);
+    if (!custom.empty()) return custom;
+    return SkinNameDefault(dirName);
 }
 
 // 导入 .daju-skin（ZIP）：解到临时目录，找到真正的皮肤根后再搬进 data\skins\<包名>\
@@ -6754,7 +6788,9 @@ static Bitmap* SkinThumbBmp(const std::wstring& dirName, int size) {
         if (g_skinThumbs[i].size == size && g_skinThumbs[i].key == dirName) return g_skinThumbs[i].bmp;
     Bitmap* src = NULL;
     if (dirName.empty()) {
-        src = g_idle0 ? g_idle0 : g_happy;          // 内建大橘：用内建待机帧当预览
+        // 内建大橘的预览必须现从资源里读：g_idle0 是「当前生效的那套」，
+        // 换了皮肤就被替换，直接用它会让「大橘原皮」那块磁贴显示成正在用的皮肤
+        src = LoadPngResource(IDR_IDLE0);
     } else {
         std::wstring dir = SkinRoot() + dirName + L"\\";
         std::wstring p = SkinPicPath(dir, L"idle0");
@@ -6776,7 +6812,7 @@ static Bitmap* SkinThumbBmp(const std::wstring& dirName, int size) {
             gs.DrawImage(src, RectF((float)((size - dw) / 2), (float)((size - dh) / 2), (float)dw, (float)dh),
                          0, 0, (float)src->GetWidth(), (float)src->GetHeight(), UnitPixel);
         }
-        if (!dirName.empty()) delete src;               // 内建帧是全局对象，不能删
+        delete src;                                     // 两份都是自己 load 出来的，用完就删
     }
     SkinThumbEntry e; e.key = dirName; e.size = size; e.bmp = out;
     g_skinThumbs.push_back(e);
@@ -6899,6 +6935,20 @@ static void DrawSkinSheet(Graphics& g, int W, int H) {
     }
 }
 
+
+// ---------- 皮肤改名小窗（右键任一套皮肤弹出） ----------
+static std::wstring SkinNameDefault(const std::wstring& dir);   // 定义在 SkinDisplayName 之后
+static const std::vector<GlassCtrl>& SkinNameControls() {
+    static std::vector<GlassCtrl> v;
+    if (v.empty()) {
+        v.push_back({GC::LABEL, 0, {20, 14, 300, 38}, L"给这套皮肤起个名字", NULL});
+        v.push_back({GC::EDIT, IDC_SKN_EDIT, {20, 48, 300, 82}, L"", NULL});
+        v.push_back({GC::BUTTON, IDC_SKN_OK,    {20, 96, 120, 128}, L"确定", NULL});
+        v.push_back({GC::BUTTON, IDC_SKN_DEF,   {130, 96, 220, 128}, L"默认名", NULL});
+        v.push_back({GC::BUTTON, IDC_SKN_CLOSE, {230, 96, 300, 128}, L"取消", NULL});
+    }
+    return v;
+}
 
 // ---------- 音量小窗（点菜单「音量」弹出，4 档任选） ----------
 static const std::vector<GlassCtrl>& VolControls() {
@@ -10749,6 +10799,7 @@ static void RenderGlassSheet(HWND hwnd, const RECT* forceRect) {
         else if (kind == SheetKind::CLIPBOARD) list = &ClipControls();
         else if (kind == SheetKind::MENU) list = &MenuControls();
         else if (kind == SheetKind::SKIN) list = &SkinControls();
+        else if (kind == SheetKind::SKINNAME) list = &SkinNameControls();
         else if (kind == SheetKind::VOL) list = &VolControls();
         else if (kind == SheetKind::VOICE) list = &VoiceControls();
         else if (kind == SheetKind::MAIL) list = &MailControls();
@@ -10793,6 +10844,11 @@ static void RenderGlassSheet(HWND hwnd, const RECT* forceRect) {
                                             || c.id == IDC_MAIL_ACCREST)) {
                 GlassCtrl t = c; t.text = MailFieldText(c.id); DrawGlassCtrl(g, t);
                 continue;
+            }
+            if (kind == SheetKind::SKINNAME && c.id == IDC_SKN_EDIT) {
+                GlassCtrl t = c;
+                t.text = g_sknText.empty() ? SkinNameDefault(g_sknDir) : g_sknText;
+                DrawGlassCtrl(g, t); continue;
             }
             if (kind == SheetKind::QUICKNOTE && c.id == IDC_QUICK_TEXT) {
                 GlassCtrl t = c; t.text = g_quickText.empty() ? L"（在这里打一句话，回车就存进便签）" : g_quickText;
@@ -10946,6 +11002,7 @@ static int HitGlass(HWND hwnd, POINT pt) {
     else if (kind == SheetKind::CLIPBOARD) list = &ClipControls();
     else if (kind == SheetKind::MENU) list = &MenuControls();
     else if (kind == SheetKind::SKIN) list = &SkinControls();
+    else if (kind == SheetKind::SKINNAME) list = &SkinNameControls();
     else if (kind == SheetKind::VOL) list = &VolControls();
     else if (kind == SheetKind::VOICE) list = &VoiceControls();
     else if (kind == SheetKind::MAIL) list = &MailControls();
@@ -11258,6 +11315,19 @@ static void SkinShowPetOverPanel() {
     if (!IsWindowVisible(g_hwnd)) ShowWindow(g_hwnd, SW_SHOW);
     SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     Redraw(g_hwnd);
+}
+
+// 皮肤改名小窗：打开时把文件设定名填进输入格；留空点确定 = 恢复文件设定名
+static void CreateSkinNameSheet(const std::wstring& dir) {
+    if (dir.empty()) return;
+    if (g_sknWnd) { DestroyWindow(g_sknWnd); g_sknWnd = NULL; }
+    g_sknDir = dir;
+    g_sknText = SkinNameDefault(dir);
+    g_sknWnd = CreateGlassSheet(L"皮肤改名", 320, 150, SheetKind::SKINNAME, g_skinWnd);
+    if (g_sknWnd) {
+        g_editTarget = IDC_SKN_EDIT; g_focusEdit = g_sknWnd; g_editLen = 0;
+        SetFocus(g_sknWnd);
+    }
 }
 
 static void CreateSkinSheet() {
@@ -14473,6 +14543,20 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             break;
         }
         case WM_RBUTTONUP: {   // 标签条右键菜单（只对 BROWSER 有效，其他面板维持原样）
+            if (GetSheetKind(hwnd) == SheetKind::SKIN) {
+                // 皮肤面板：右键任一套皮肤 → 改名（内建那套不给改，它不来自皮肤目录）
+                POINT cli = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+                int id = HitGlass(hwnd, cli);
+                bool isRow  = (id >= IDC_SKIN_ROW0 && id < IDC_SKIN_ROW0 + IDC_SKIN_ROWMAX);
+                bool isTile = (id >= IDC_SKIN_TILE0 && id < IDC_SKIN_TILE0 + IDC_SKIN_TILEMAX);
+                if (isRow || isTile) {
+                    SkinLayout L = SkinLayoutCalc();
+                    int slot = isRow ? (id - IDC_SKIN_ROW0) : (id - IDC_SKIN_TILE0);
+                    int item = g_skinPage * L.capacity + slot;
+                    if (item >= 1 && item < SkinItemCount()) { CreateSkinNameSheet(g_skinsList[item - 1]); return 0; }
+                }
+                return 0;
+            }
             if (GetSheetKind(hwnd) != SheetKind::BROWSER) break;
             POINT cli = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
             for (int i = 0; i < (int)g_tabs.size(); ++i) {
@@ -15062,6 +15146,31 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 }
                 if (id == IDC_SKIN_CLOSE) { DestroyWindow(hwnd); return 0; }
                 return 0;
+            } else if (kind == SheetKind::SKINNAME) {
+                // 皮肤改名小窗：确定=存自定义名（空则清掉自定义名回到文件设定名）
+                if (id == IDC_SKN_EDIT) {
+                    g_editTarget = IDC_SKN_EDIT; g_focusEdit = hwnd; g_editLen = 0; SetFocus(hwnd);
+                    RenderGlassSheet(hwnd); return 0;
+                }
+                if (id == IDC_SKN_OK) {
+                    std::wstring t = g_sknText;
+                    size_t a = t.find_first_not_of(L" \t　");
+                    size_t b = t.find_last_not_of(L" \t　");
+                    t = (a == std::wstring::npos) ? std::wstring() : t.substr(a, b - a + 1);
+                    SkinSetCustomName(g_sknDir, t);
+                    FreeSkinThumbs();
+                    if (t.empty()) ShowBubble(L"名字改回文件里那个了", 120);
+                    else ShowBubble(L"改好了：" + t, 120);
+                    DestroyWindow(hwnd); return 0;
+                }
+                if (id == IDC_SKN_DEF) {
+                    SkinSetCustomName(g_sknDir, L"");      // 直接回到 skin.ini 的 name=
+                    FreeSkinThumbs();
+                    ShowBubble(L"名字改回文件里那个了", 120);
+                    DestroyWindow(hwnd); return 0;
+                }
+                if (id == IDC_SKN_CLOSE) { DestroyWindow(hwnd); return 0; }
+                return 0;
             } else if (kind == SheetKind::VOL) {
                 // 音量小窗。点档位即时生效（并试听一声），窗口留着方便继续换
                 if (id >= IDC_VOL_ROW0 && id <= IDC_VOL_ROW3) {
@@ -15514,6 +15623,22 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 else if (ch >= 32) g_noteText += ch;
                 RenderGlassSheet(hwnd); return 0;
             }
+            if (k == SheetKind::SKINNAME) {   // 皮肤改名：回车=确定，Esc 关窗走通用处理
+                wchar_t ch = (wchar_t)wp;
+                if (ch == 8) { if (!g_sknText.empty()) g_sknText.pop_back(); }
+                else if (ch == 13) {
+                    std::wstring t = g_sknText;
+                    size_t a = t.find_first_not_of(L" \t　");
+                    size_t b = t.find_last_not_of(L" \t　");
+                    t = (a == std::wstring::npos) ? std::wstring() : t.substr(a, b - a + 1);
+                    SkinSetCustomName(g_sknDir, t);
+                    FreeSkinThumbs();
+                    ShowBubble(t.empty() ? L"名字改回文件里那个了" : L"改好了：" + t, 120);
+                    DestroyWindow(hwnd); return 0;
+                }
+                else if (ch >= 32 && g_sknText.size() < 40) g_sknText += ch;
+                RenderGlassSheet(hwnd); return 0;
+            }
             if (k == SheetKind::QUICKNOTE) {   // 速记窗只有一个输入格，不依赖 g_editTarget（它可能被别的定时逻辑清掉）
                 // 一句话速记。回车 = 存进便签并关窗（Esc 由通用处理关窗）
                 wchar_t ch = (wchar_t)wp;
@@ -15724,6 +15849,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (g_pocketWnd == hwnd) g_pocketWnd = NULL;
             if (g_overviewWnd == hwnd) g_overviewWnd = NULL;
             if (g_skinWnd == hwnd)  { g_skinWnd = NULL; FreeSkinThumbs(); }
+            if (g_sknWnd == hwnd)   { g_sknWnd = NULL; if (g_editTarget == IDC_SKN_EDIT) { g_editTarget = 0; g_focusEdit = NULL; } }
             if (g_volWnd == hwnd)   g_volWnd = NULL;
             if (g_ttsWnd == hwnd)   g_ttsWnd = NULL;    // 语音小窗
             if (g_mailWnd == hwnd)  { g_mailWnd = NULL; g_editTarget = 0; }   // 邮箱小窗
