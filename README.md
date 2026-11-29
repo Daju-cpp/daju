@@ -25,7 +25,16 @@ This repository holds the **source layer only**. Installers (about 230 MB), the 
 | `test/` harness sources | `test/*.exe`, `test/obj/`, `test/reports/` |
 | build scripts, docs | `%LOCALAPPDATA%\DajuPet` (config, vault, browser profile) |
 
-## Two builds
+## Downloads: two packages, one result
+
+| Package | Size | Behaviour |
+| --- | --- | --- |
+| `DajuSetup_v9.0_build29.9.exe` | 241 MB | **Full build, recommended.** The bundled fixed-version WebView2 runtime ships *inside* the installer, so the browser works right after setup — no download during installation and none afterwards. |
+| `DajuSetup_Net_v9.0_build29.9.exe` | 0.32 MB | **Online stub.** A small launcher that fetches the full package from Releases (mirror channel first, then direct, then the release API) and starts the same installer once it has landed. |
+
+Both packages end in exactly the same installation; only the moment the big download happens differs. Get them from [Daju-download releases](https://github.com/Daju-cpp/Daju-download/releases); check `SHA256SUMS.txt` there.
+
+## Two builds (main line / T line)
 
 The repository carries two lines that are meant to run side by side:
 
@@ -107,3 +116,5 @@ Active development. The full regression harness in `test/` was last green on bui
 ## License
 
 MIT.
+
+
