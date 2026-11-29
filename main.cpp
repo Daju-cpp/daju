@@ -15327,22 +15327,20 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     size_t b = t.find_last_not_of(L" \t　");
                     t = (a == std::wstring::npos) ? std::wstring() : t.substr(a, b - a + 1);
                     SkinCommitName(g_sknDir, t);
+                    if (g_skinWnd) RenderGlassSheet(g_skinWnd);      // 面板上的名字/缩略图立刻跟着变
                     if (t.empty()) ShowBubble(L"名字改回改名前那个了", 120);
                     else ShowBubble(L"改好了：" + t, 120);
                     DestroyWindow(hwnd); return 0;
                 }
                 if (id == IDC_SKN_DEF) {
                     SkinCommitName(g_sknDir, L"");         // 回到改名前文件里那个名字
+                    if (g_skinWnd) RenderGlassSheet(g_skinWnd);
                     ShowBubble(L"名字改回改名前那个了", 120);
                     DestroyWindow(hwnd); return 0;
                 }
                 if (id == IDC_SKN_CLOSE) { DestroyWindow(hwnd); return 0; }
                 return 0;
             } else if (kind == SheetKind::SKNMENU) {
-                { FILE* f = fopen("C:\\DesktopPet\\dbg_skn.txt", "a");
-                  if (f) { POINT q = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) }; RECT cr3; GetClientRect(hwnd, &cr3);
-                           fprintf(f, "menu click id=%d arm=%d dir=%ls pt=%d,%d client=%d,%d\n", id, (int)g_sknDelArm, g_sknMenuDir.c_str(),
-                                   (int)q.x, (int)q.y, (int)cr3.right, (int)cr3.bottom); fclose(f); } }
                 // 右键小菜单：重命名 / 删除（删除按两次才执行）
                 if (id == IDC_SKNM_RENAME) {
                     std::wstring dir = g_sknMenuDir;
@@ -15357,9 +15355,6 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     std::wstring path = SkinRoot() + dir + L"\\";
                     bool wasCur = (g_skinName == dir);
                     RemoveDirTree(path);                  // 真删：整个皮肤目录端掉
-                    { FILE* f = fopen("C:\\DesktopPet\\dbg_skn.txt", "a");
-                      if (f) { fprintf(f, "del path=%ls exist=%d err=%lu\n", path.c_str(),
-                                        (int)(GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES), GetLastError()); fclose(f); } }
                     SkinSetCustomName(dir, L"");          // 名字记录一并清掉，别留孤值
                     SkinList(g_skinsList);
                     FreeSkinThumbs();
@@ -15847,6 +15842,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     size_t b = t.find_last_not_of(L" \t　");
                     t = (a == std::wstring::npos) ? std::wstring() : t.substr(a, b - a + 1);
                     SkinCommitName(g_sknDir, t);
+                    if (g_skinWnd) RenderGlassSheet(g_skinWnd);
                     ShowBubble(t.empty() ? L"名字改回改名前那个了" : L"改好了：" + t, 120);
                     DestroyWindow(hwnd); return 0;
                 }
