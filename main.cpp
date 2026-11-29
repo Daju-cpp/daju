@@ -6706,11 +6706,11 @@ static std::wstring SkinItemName(int item) {
     if (k < 0 || k >= (int)g_skinsList.size()) return L"";
     std::wstring disp = SkinDisplayName(g_skinsList[k]);
     // 两个目录的 skin.ini name= 撞名时（比如 blucat 和「夜色蓝猫」都叫夜色蓝猫），
-    // 光看名字分不清是哪一个，补上目录名
+    // 光看名字分不清是哪一个：第一份保留显示名，后面的直接显示目录名，稳定不随选中变化
     for (size_t i = 0; i < g_skinsList.size(); ++i) {
         if ((int)i == k) continue;
         if (SkinDisplayName(g_skinsList[i]) == disp) {
-            disp += L"（" + g_skinsList[k] + L"）";
+            if ((int)i < k) return g_skinsList[k];
             break;
         }
     }
