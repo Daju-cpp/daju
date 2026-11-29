@@ -14695,6 +14695,8 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 // 皮肤面板：右键任一套皮肤 → 改名（内建那套不给改，它不来自皮肤目录）
                 // 消息坐标是物理像素，而布局用设计尺寸（小窗 460×400、最大化=工作区），这里换算一次
                 POINT cli = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+                { double k = (double)GetDpiForWindow(hwnd) / 96.0;
+                  if (k > 1.01) { cli.x = (LONG)(cli.x / k); cli.y = (LONG)(cli.y / k); } }
                 SkinLayout L = SkinLayoutCalc();
                 RECT cr; GetClientRect(hwnd, &cr);
                 int cw = cr.right - cr.left, chh = cr.bottom - cr.top;
@@ -14703,16 +14705,9 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     cli.y = (LONG)((double)cli.y * L.H / chh);
                 }
                 int slot = -1;
-                double kk = (double)GetDpiForWindow(hwnd) / 96.0;
-                for (int pass = 0; pass < 3 && slot < 0; ++pass) {
-                    POINT q = cli;
-                    if (pass == 1 && kk > 1.01) { q.x = (LONG)(cli.x / kk); q.y = (LONG)(cli.y / kk); }
-                    else if (pass == 2 && kk > 1.01) { q.x = (LONG)(cli.x * kk); q.y = (LONG)(cli.y * kk); }
-                    else if (pass > 0) break;
-                    for (int i = 0; i < L.capacity; ++i) {
-                        RECT b = SkinSlotRect(L, i);
-                        if (PtInRect(&b, q)) { slot = i; cli = q; break; }
-                    }
+                for (int i = 0; i < L.capacity; ++i) {
+                    RECT b = SkinSlotRect(L, i);
+                    if (PtInRect(&b, cli)) { slot = i; break; }
                 }
                 if (slot >= 0) {
                     int item = g_skinPage * L.capacity + slot;
@@ -14738,6 +14733,11 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         case WM_LBUTTONDOWN: {
             POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            {   // 125% 缩放下系统送来的鼠标坐标会被放大 1.25 倍（实测点 (130,97) 送来 (163,121)），
+                // 不折算回来点按钮就会落到旁边那个上——右键菜单点「删除」变「取消」就是这个原因
+                double k = (double)GetDpiForWindow(hwnd) / 96.0;
+                if (k > 1.01) { pt.x = (LONG)(pt.x / k); pt.y = (LONG)(pt.y / k); }
+            }
             SheetKind mk0 = GetSheetKind(hwnd);
             if (mk0 == SheetKind::MAILVIEW || mk0 == SheetKind::MAILLIST) {
                 // 无边框窗口：贴边 7px 拖一下就是缩放（自己实现，不依赖系统厚边框）
