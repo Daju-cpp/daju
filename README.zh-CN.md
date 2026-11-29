@@ -12,10 +12,13 @@
 
 | 进仓库 | 不进仓库 |
 | --- | --- |
-| `src/` 源码与资源 | `toolchain/` 编译器与 SDK |
+| `src/` 源码 | `toolchain/` 编译器与 SDK |
 | `DajuSetup.iss` 打包脚本 | `obj/`、`dist/`（exe、内核、安装包） |
 | `test/` 测试台源码 | `test/*.exe`、`test/obj/`、`test/reports/` |
-| 构建脚本与文档 | `%LOCALAPPDATA%\DajuPet`（配置、保险箱、浏览器 profile） |
+| 构建脚本与文档 | `assets/` 图标、角色帧、音效（美术素材，不属于 MIT） |
+|  | `%LOCALAPPDATA%\DajuPet`（配置、保险箱、浏览器 profile） |
+
+`src/app.rc` 会引用 `assets/` 里的图标、角色帧与音效，这些文件**没有随仓库发布**：缺了 `windres` 直接报找不到文件，编不出 exe。自己验证编译链路可以用占位图，正式发布只能用作者授权的素材；需要哪些文件、什么格式见 [assets/README.md](assets/README.md)。`LICENSE`（MIT）只覆盖代码。
 
 ## 两条线
 

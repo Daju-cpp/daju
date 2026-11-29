@@ -7,6 +7,11 @@
 #define MyAppExe "Daju.exe"
 #define MyAppId "{{A7F3C21B-9D4E-4C6A-8B52-3E1D0F9C7A11}"
 
+; 构建根目录：默认本机 C:\DesktopPet；别的机器上编译用 /DSrcRoot=<你的路径> 覆盖
+#ifndef SrcRoot
+#define SrcRoot "C:\DesktopPet"
+#endif
+
 [Setup]
 AppId={#MyAppId}
 AppName={#MyAppName}
@@ -23,9 +28,9 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 Compression=lzma2/normal
 SolidCompression=yes
-OutputDir=C:\DesktopPet\大橘附件\安装包
+OutputDir={#SrcRoot}\大橘附件\安装包
 OutputBaseFilename=大橘桌面宠物_安装包_v9.0_build29.9
-SetupIconFile=C:\DesktopPet\assets\daju.ico
+SetupIconFile={#SrcRoot}\assets\daju.ico
 WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
@@ -37,7 +42,7 @@ VersionInfoCompany=大橘
 VersionInfoProductName={#MyAppName}
 AppMutex=Local\DajuDesktopPet_Singleton
 ; build29.9：改为开源 —— 源码 MIT，安装时展示 LICENSE（含素材范围说明），不再使用独立 EULA
-LicenseFile=C:\DesktopPet\installer\LICENSE.txt
+LicenseFile={#SrcRoot}\installer\LICENSE.txt
 
 [Languages]
 Name: "chs"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
@@ -46,9 +51,9 @@ Name: "chs"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："; Flags: checkedonce
 
 [Files]
-Source: "C:\DesktopPet\dist\{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "C:\DesktopPet\dist\daju_browser.ico"; DestDir: "{app}"; Flags: ignoreversion
-Source: "C:\DesktopPet\dist\WebView2Runtime\*"; DestDir: "{app}\WebView2Runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SrcRoot}\dist\{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SrcRoot}\dist\daju_browser.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SrcRoot}\dist\WebView2Runtime\*"; DestDir: "{app}\WebView2Runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; WorkingDir: "{app}"; Comment: "桌面萌宠 + 内置浏览器（自带内核）"

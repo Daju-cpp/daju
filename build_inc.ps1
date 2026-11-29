@@ -5,8 +5,9 @@
 # 增量构建：每个 cpp 单独编译成 .o（只有源码变了才重编），最后链接一次。
 # 目的：这台机器只有 4GB 内存，一次性把 main.cpp+browser.cpp 同时丢给 g++ 会 cc1plus OOM。
 param(
-    [string]$root = "C:\DesktopPet"
+    [string]$root = ""
 )
+if (-not $root) { $root = if ($env:DAJU_ROOT) { $env:DAJU_ROOT } else { "C:\DesktopPet" } }
 $gpp = Join-Path $root "toolchain\root\ucrt64\bin\g++.exe"
 $gcc = Join-Path $root "toolchain\root\ucrt64\bin"
 $env:PATH = "$gcc;$env:PATH"     # 少了这行 g++ 找不到 cc1plus，会静默 exit 1

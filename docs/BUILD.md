@@ -11,6 +11,28 @@
 
 Static linking (`-static`) keeps the exe self-contained; no MSVC runtime is needed on the target machine.
 
+## What this repository does and does not contain
+
+The repository ships **code only**. Two things the build needs are deliberately absent:
+
+- `assets/` — icons, sprite frames and sounds. `src/app.rc` references them, so `windres` fails until you supply them. `LICENSE` (MIT) covers the code; the artwork is not MIT-licensed. See `assets/README.md` for the exact file list, and bring your own placeholders to test the build chain.
+- `dist/` and `installer/LICENSE.txt` — build outputs and the EULA text. Generate the first one by compiling, copy the second from the download repository (`EULA.md`).
+
+Because of that, a fresh clone compiles as C++ but cannot produce a runnable installer until you provide both.
+
+## Paths
+
+Both build scripts default to the author's machine (`C:\DesktopPet`, T line `C:\DesktopPetT`) so the local workflow is unchanged. Elsewhere, override without editing files:
+
+```powershell
+$env:DAJU_ROOT   = 'D:\work\daju'    # main build root (toolchain\ obj\ dist\ live here)
+$env:DAJU_T_ROOT = 'D:\work\dajuT'   # T build root
+& .\build_inc.ps1                    # or -root 'D:\work\daju'
+& .\t\build_T.ps1
+& 'ISCC.exe' /DSrcRoot='D:\work\daju'  DajuSetup.iss
+& 'ISCC.exe' /DTSrcRoot='D:\work\dajuT' t\DajuSetupT.iss
+```
+
 ## Steps
 
 ```powershell
@@ -28,7 +50,7 @@ $inc = 'toolchain\webview2\pkg\build\native\include'
 & '.\build_inc.ps1'
 
 # package (~4-5 min, about 230 MB output)
-& 'tools\innosetup7\ISCC.exe' 'installer\DajuSetup.iss'
+& 'tools\innosetup7\ISCC.exe' 'DajuSetup.iss'
 ```
 
 ## Pitfalls
@@ -41,6 +63,6 @@ $inc = 'toolchain\webview2\pkg\build\native\include'
 
 **125% scaling.** Scaling is not a cosmetic issue here: `GetWindowRect` from a DPI-unaware process returns virtualised values, so any geometry check done from plain PowerShell is misleading. Use a DPI-aware process, or `PrintWindow(PW_RENDERFULLCONTENT)`, when verifying window and WebView2 bounds.
 
-**Version metadata.** The installer's file properties do not come from the compiler. Bump `kAppVerStr` in `main.cpp`, the four-part tuple and string values in `app.rc`, and the `MyAppVersion` / `VersionInfoVersion` entries in `installer\DajuSetup.iss`, then rebuild resources before linking.
+**Version metadata.** The installer's file properties do not come from the compiler. Bump `kAppVerStr` in `main.cpp`, the four-part tuple and string values in `app.rc`, and the `MyAppVersion` / `VersionInfoVersion` entries in `DajuSetup.iss`, then rebuild resources before linking.
 
 **Installer size.** The package embeds the WebView2 runtime to make offline installs possible, which is why it is around 230 MB. It is never committed to git.

@@ -68,6 +68,8 @@ docs/
 
 Toolchain: MinGW-w64 UCRT64 (`-std=c++17 -O2 -municode -mwindows -s -static`) plus the WebView2 SDK headers and `WebView2Loader`.
 
+**Code only.** The repository ships sources, build scripts and docs. `assets/` icons, sprite frames and sounds are not included — `src/app.rc` references them, so bring your own (see `assets/README.md`) or the resource step fails. MIT covers the code; the artwork is licensed separately and is not MIT. Details in `docs/BUILD.md`.
+
 ```powershell
 # 1. Compile translation units one by one
 #    On a 4 GB machine they must be compiled separately, otherwise the linker runs out of memory.

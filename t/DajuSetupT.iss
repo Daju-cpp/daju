@@ -8,6 +8,11 @@
 #define MyAppExe "DajuT.exe"
 #define MyAppId "{{B9E4D72C-1A35-4F80-9C64-7D2E5A8B3F21}"
 
+; 构建根目录：默认本机 C:\DesktopPetT；别的机器上编译用 /DTSrcRoot=<你的路径> 覆盖
+#ifndef TSrcRoot
+#define TSrcRoot "C:\DesktopPetT"
+#endif
+
 [Setup]
 AppId={#MyAppId}
 AppName={#MyAppName}
@@ -24,9 +29,9 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 Compression=lzma2/normal
 SolidCompression=yes
-OutputDir=C:\DesktopPetT\大橘附件\安装包
+OutputDir={#TSrcRoot}\大橘附件\安装包
 OutputBaseFilename=大橘桌面宠物_T版_安装包_v9.0_build29.9T
-SetupIconFile=C:\DesktopPetT\assets\daju.ico
+SetupIconFile={#TSrcRoot}\assets\daju.ico
 WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
@@ -38,7 +43,7 @@ VersionInfoCompany=大橘
 VersionInfoProductName={#MyAppName}
 AppMutex=Local\DajuDesktopPetT_Singleton
 ; build29.9：改为开源 —— 源码 MIT，安装时展示 LICENSE（含素材范围说明），不再使用独立 EULA
-LicenseFile=C:\DesktopPetT\installer\LICENSE.txt
+LicenseFile={#TSrcRoot}\installer\LICENSE.txt
 
 [Languages]
 Name: "chs"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
@@ -47,7 +52,7 @@ Name: "chs"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："; Flags: checkedonce
 
 [Files]
-Source: "C:\DesktopPetT\dist\{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#TSrcRoot}\dist\{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; WorkingDir: "{app}"; Comment: "桌面萌宠 T 版（精简稳定线）"
