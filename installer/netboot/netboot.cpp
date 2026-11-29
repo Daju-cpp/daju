@@ -19,7 +19,7 @@
 #include <string>
 
 #ifndef ASSET_NAME
-#define ASSET_NAME L"DajuSetup_v9.0_build29.9.exe"
+#define ASSET_NAME L"DajuSetup_Daju_1.exe"
 #endif
 
 #define WM_NB_PROG   (WM_APP + 10)   // lParam = 百分比
@@ -276,3 +276,4 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int)
     }
     return 0;
 }
+

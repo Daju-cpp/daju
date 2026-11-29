@@ -3,8 +3,8 @@
 APPICON ICON "C:/DesktopPet/assets/daju.ico"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 9,0,29,9
-PRODUCTVERSION 9,0,29,9
+FILEVERSION 9,0,30,0
+PRODUCTVERSION 9,0,30,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -17,11 +17,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "大橘"
             VALUE "FileDescription", "大橘桌面宠物 · 联网版"
-            VALUE "FileVersion", "9.0 build29.9"
+            VALUE "FileVersion", "Daju_1"
             VALUE "InternalName", "DajuNetBoot"
             VALUE "OriginalFilename", "DajuNetBoot.exe"
             VALUE "ProductName", "Daju"
-            VALUE "ProductVersion", "9.0 build29.9"
+            VALUE "ProductVersion", "Daju_1"
         END
     END
     BLOCK "VarFileInfo"
@@ -29,3 +29,4 @@ BEGIN
         VALUE "Translation", 0x804, 1200
     END
 END
+
