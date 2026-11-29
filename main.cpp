@@ -15232,7 +15232,9 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 return 0;
             } else if (kind == SheetKind::SKNMENU) {
                 { FILE* f = fopen("C:\\DesktopPet\\dbg_skn.txt", "a");
-                  if (f) { fprintf(f, "menu click id=%d arm=%d dir=%ls\n", id, (int)g_sknDelArm, g_sknMenuDir.c_str()); fclose(f); } }
+                  if (f) { POINT q = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) }; RECT cr3; GetClientRect(hwnd, &cr3);
+                           fprintf(f, "menu click id=%d arm=%d dir=%ls pt=%d,%d client=%d,%d\n", id, (int)g_sknDelArm, g_sknMenuDir.c_str(),
+                                   (int)q.x, (int)q.y, (int)cr3.right, (int)cr3.bottom); fclose(f); } }
                 // 右键小菜单：重命名 / 删除（删除按两次才执行）
                 if (id == IDC_SKNM_RENAME) {
                     std::wstring dir = g_sknMenuDir;
