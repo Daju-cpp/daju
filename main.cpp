@@ -1,7 +1,8 @@
 // ============================================================
-//  大橘 桌面宠物 v9.0 · build29.9 (C++ / Win32 + GDI+)
-//  【版本口径】对外显示统一为 "v9.0 · build29.9"：面板左下角、崩溃日志里的
-//  version 与这里三处一致。改动来源以 _archive\builds 里的备份和《大橘更新史》为准，
+//  大橘 桌面宠物 Daju_2 · Build 30 (C++ / Win32 + GDI+)
+//  【版本口径】对外只显示 "Daju_2"（面板左下角、菜单、备份包、安装包）；Build 号
+//  （Build 30 · 261129-1）不对外露面，只写在 kBuildTag、boot.log 与仓库里可查。
+//  改动来源以 _archive\builds 里的备份和《大橘更新史》为准，
 //  代码注释只写"为什么这样写"，不再逐条标注首次出现在哪一版。
 //  - 透明、置顶、无边框窗口；任务栏不显示图标（桌宠本体）
 //  - 待机(坐下+眨眼+微动) / 走路循环(左右+上下随机、到边掉头、镜像)
@@ -514,7 +515,10 @@ static int  g_pomoTodayMin = 0;          // 今日累计专注分钟
 static int  g_pomoTodayDate = 0;         // 累计归属日期 yyyymmdd（跨天自动清零）
 static HWND g_pomoWnd = NULL;
 static HWND g_overviewWnd = NULL;        // 今日总览面板
-static const wchar_t* kAppVerStr = L"v9.0 · build29.9";   // 面板左下角与崩溃日志共用这一串，改版本时只改这里
+static const wchar_t* kAppVerStr = L"Daju_2";   // 面板左下角/菜单/备份包共用。对外只显示这个，
+                                                 // Build 号一律不露（Build 30 只在代码库与本文件里查）
+static const wchar_t* kBuildTag = L"build30 · 261129-1";  // 内部 build 代号（2026-11-29 当天第 1 次改版），
+                                                          // 只写进日志/备份清单，界面不显示
 static ULONGLONG g_pomoLastSec = (ULONGLONG)-1;   // 面板倒计时按秒重绘的节流标记
 static void SavePomoCfg();
 static void LoadPomoCfg();
@@ -2626,7 +2630,7 @@ static void ExportBackup() {
         char mani[512];
         snprintf(mani, 512,
                  "app=DajuDesktopPet\nver=%s\nbuild=%s\nexport=%04d%02d%02d_%02d%02d\nfiles=%d\n",
-                 WideToUtf8(std::wstring(kAppVerStr)).c_str(), WideToUtf8(std::wstring(kAppVerStr)).c_str(),
+                 WideToUtf8(std::wstring(kAppVerStr)).c_str(), WideToUtf8(std::wstring(kBuildTag)).c_str(),
                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, (int)items.size());
         std::vector<unsigned char> mv((const unsigned char*)mani, (const unsigned char*)mani + strlen(mani));
         items.insert(items.begin(), {L"_manifest.txt", mv});
@@ -16935,6 +16939,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     HeapSetInformation(NULL, HeapEnableTerminationOnCorruption, NULL, 0);
     InitBasePath();                                            // 先定数据目录，后面一切读文件都靠它
     BootMark(L"base_path");                                    // 启动性能取样点
+    BootMark(kBuildTag);                                       // 版本只在日志里现形（界面上不显示 Build 号）
     TracePhase(PH_BOOT);
     PruneCrashDumps();                                         // 崩溃转储只留最近 5 份
     CrashGuardCheck();                                         // 崩点自愈（读上回崩溃日志）
