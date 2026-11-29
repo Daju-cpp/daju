@@ -795,6 +795,16 @@ static void BootMark(const wchar_t* tag);   // 启动/调试时间轴（定义�
 static std::wstring g_skinName;      // 当前皮肤目录名（空 = 内建）
 static std::vector<std::wstring> g_skinsList;   // 皮肤面板打开时刷新的已装皮肤列表
 static HWND g_skinWnd = NULL;                   // 皮肤面板窗口
+// Daju_1 改版：皮肤面板支持最大化 + 磁贴视图。布局随尺寸/视图/页码重算，和「大橘的家」同一套做法。
+static int  g_skinW = 460, g_skinH = 400;       // 面板当前客户区尺寸
+static bool g_skinMax = false;                  // true = 贴满工作区
+static bool g_skinTile = false;                 // true = 磁贴（缩略图方块）视图
+static int  g_skinPage = 0;                     // 装太多皮肤时的翻页号
+static float g_skinScale = 1.10f;               // 最大化时字号/控件等比放大一点点
+static RECT g_skinPrevRect = {0,0,0,0};         // 最大化前的矩形（还原用）
+static void PrepFullBg(HWND hwnd);              // 皮肤面板最大化要用（定义在后）
+static void SheetRepaintNow(HWND hwnd);
+static void ApplySkinLayout();
 static HWND g_volWnd = NULL;                    // 音量小窗（选档位）
 static HWND g_ttsWnd = NULL;                    // 人声播报小窗（音色/音调/语速）
 static std::wstring SkinRoot();   // 定义在 g_dataDir 之后（约 2075 行）
@@ -6600,29 +6610,254 @@ static void LeaveFocus(HWND hwnd);
 // 大橘口袋控件清单定义在窗口过程之后，渲染分发要先用到，这里前置
 static const std::vector<GlassCtrl>& PocketControls();
 
-// 右键一级菜单（毛玻璃面板）控件清单
-// ---------- 大橘皮肤面板（460×400） ----------
-// 第 0 行固定是「内建大橘」，后面按 data\skins 下实际存在的目录顺序排；文字在绘制时动态拼（带「当前」标记）
+// ================= 大橘皮肤面板（Daju_1 改版） =================
+// 这一版解决「皮肤装多了列表就装不下、后面几套根本看不见」的问题，改动三件事：
+//   1) 加「最大化 / 还原」：和「大橘之家」「大橘邮箱」同一套做法 —— 按物理工作区一步到位、
+//      PrepFullBg 抓整幅底图、SheetRepaintNow 重排重绘，不做拉伸动画。
+//      最大化时字号/行高按 g_skinScale 等比放大一点点（按钮也跟着变大一档），一屏能铺下 20 多套。
+//   2) 加「磁贴视图」：每套皮肤一块带预览图的方块磁贴，点哪块换哪套；装十几套时比长条列表好找。
+//   3) 装不下的部分用「上一页 / 下一页」翻页，行 id 与磁贴 id 都是连续段，
+//      布局只由 SkinLayoutCalc 算一次，绘制 / 命中 / 点击三处共用，不会各画各的。
+struct SkinLayout {
+    int W, H, padX;
+    int headTop, headH;
+    int contentTop, contentBottom;
+    int footTop, footBottom;
+    int rowH, listRows;                              // 列表模式
+    int tileW, tileH, tileGap, tileCols, tileRows;   // 磁贴模式
+    int capacity;                                    // 一页能放几个（含「内建大橘」）
+};
+
+static SkinLayout SkinLayoutCalc() {
+    SkinLayout L = SkinLayout();
+    int W = (g_skinW > 200) ? g_skinW : 460;
+    int H = (g_skinH > 200) ? g_skinH : 400;
+    L.W = W; L.H = H;
+    if (!g_skinMax) {
+        // 小窗：保持原版 460×400 的骨架，只是把标题行右侧让出两个按钮的位置
+        L.padX = 20; L.headTop = 8; L.headH = 30;
+        L.contentTop = 44; L.contentBottom = 236;
+        L.footTop = 246; L.footBottom = 276;
+        if (g_skinTile) {
+            L.tileGap = 8; L.tileCols = 3;
+            L.tileW = (W - L.padX * 2 - L.tileGap * 2) / 3;
+            L.tileRows = 2;
+            L.tileH = (L.contentBottom - L.contentTop - L.tileGap) / 2;
+        } else {
+            L.rowH = 32; L.listRows = 6;
+        }
+    } else {
+        float sc = g_skinScale;
+        L.padX = (int)(24 * sc); L.headTop = (int)(14 * sc); L.headH = (int)(34 * sc);
+        L.contentTop = (int)(64 * sc);
+        L.footBottom = H - (int)(18 * sc);
+        L.footTop = L.footBottom - (int)(42 * sc);
+        L.contentBottom = L.footTop - (int)(14 * sc);
+        if (g_skinTile) {
+            L.tileGap = (int)(14 * sc);
+            L.tileW = (int)(176 * sc); L.tileH = (int)(196 * sc);
+            L.tileCols = (W - L.padX * 2 + L.tileGap) / (L.tileW + L.tileGap);
+            if (L.tileCols < 1) L.tileCols = 1;
+            L.tileRows = (L.contentBottom - L.contentTop + L.tileGap) / (L.tileH + L.tileGap);
+            if (L.tileRows < 1) L.tileRows = 1;
+        } else {
+            L.rowH = (int)(40 * sc); L.listRows = 0;
+        }
+    }
+    if (g_skinTile) {
+        L.capacity = L.tileCols * L.tileRows;
+    } else {
+        if (L.listRows <= 0) L.listRows = (L.contentBottom - L.contentTop) / (L.rowH > 0 ? L.rowH : 1);
+        if (L.listRows < 1) L.listRows = 1;
+        L.capacity = L.listRows;
+    }
+    if (L.capacity > IDC_SKIN_ROWMAX) L.capacity = IDC_SKIN_ROWMAX;
+    if (L.capacity < 1) L.capacity = 1;
+    return L;
+}
+// slot = 本页里的第几格（0 起）→ 该格的屏幕矩形
+static RECT SkinSlotRect(const SkinLayout& L, int slot) {
+    if (g_skinTile) {
+        int col = slot % L.tileCols, row = slot / L.tileCols;
+        int x = L.padX + col * (L.tileW + L.tileGap);
+        int y = L.contentTop + row * (L.tileH + L.tileGap);
+        RECT r = { x, y, x + L.tileW, y + L.tileH };
+        return r;
+    }
+    int y = L.contentTop + slot * L.rowH;
+    RECT r = { L.padX, y, L.W - L.padX, y + L.rowH - 4 };
+    return r;
+}
+static int SkinItemCount() { return 1 + (int)g_skinsList.size(); }
+static int SkinPageCount() {
+    SkinLayout L = SkinLayoutCalc();
+    int n = SkinItemCount();
+    return (n + L.capacity - 1) / L.capacity;
+}
+static std::wstring SkinItemName(int item) {
+    if (item == 0) return L"内建大橘";
+    int k = item - 1;
+    if (k < 0 || k >= (int)g_skinsList.size()) return L"";
+    return SkinDisplayName(g_skinsList[k]);
+}
+static bool SkinItemIsCurrent(int item) {
+    if (item == 0) return g_skinName.empty();
+    int k = item - 1;
+    if (k < 0 || k >= (int)g_skinsList.size()) return false;
+    return g_skinName == g_skinsList[k];
+}
+static std::wstring SkinRowText(int idx) {
+    std::wstring disp = SkinItemName(idx);
+    if (disp.empty()) return disp;
+    if (SkinItemIsCurrent(idx)) disp += L"（当前）";
+    return disp;
+}
+
+// 磁贴预览图缓存：按「皮肤目录名 + 边长」缓存，换皮肤/关面板时统一释放。
+struct SkinThumbEntry { std::wstring key; int size; Bitmap* bmp; };
+static std::vector<SkinThumbEntry> g_skinThumbs;
+static void FreeSkinThumbs() {
+    for (size_t i = 0; i < g_skinThumbs.size(); ++i) if (g_skinThumbs[i].bmp) delete g_skinThumbs[i].bmp;
+    g_skinThumbs.clear();
+}
+static Bitmap* SkinThumbBmp(const std::wstring& dirName, int size) {
+    if (size < 24) size = 24;
+    if (size > 256) size = 256;
+    for (size_t i = 0; i < g_skinThumbs.size(); ++i)
+        if (g_skinThumbs[i].size == size && g_skinThumbs[i].key == dirName) return g_skinThumbs[i].bmp;
+    Bitmap* src = NULL;
+    if (dirName.empty()) {
+        src = g_idle0 ? g_idle0 : g_happy;          // 内建大橘：用内建待机帧当预览
+    } else {
+        std::wstring dir = SkinRoot() + dirName + L"\\";
+        std::wstring p = SkinPicPath(dir, L"idle0");
+        if (p.empty()) p = SkinPicPath(dir, L"squat2");
+        if (p.empty()) p = SkinPicPath(dir, L"walk0");
+        if (!p.empty()) src = LoadPngFile(p);
+    }
+    Bitmap* out = NULL;
+    if (src) {
+        out = new Bitmap(size, size, PixelFormat32bppPARGB);
+        Graphics gs(out);
+        gs.Clear(Color(0, 0, 0, 0));
+        gs.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        double sw = (double)src->GetWidth(), sh = (double)src->GetHeight();
+        if (sw > 0 && sh > 0) {
+            double k = (size * 0.94) / (sw > sh ? sw : sh);   // 留一点边，别顶满
+            int dw = (int)(sw * k), dh = (int)(sh * k);
+            if (dw < 1) dw = 1; if (dh < 1) dh = 1;
+            gs.DrawImage(src, RectF((float)((size - dw) / 2), (float)((size - dh) / 2), (float)dw, (float)dh),
+                         0, 0, (float)src->GetWidth(), (float)src->GetHeight(), UnitPixel);
+        }
+        if (!dirName.empty()) delete src;               // 内建帧是全局对象，不能删
+    }
+    SkinThumbEntry e; e.key = dirName; e.size = size; e.bmp = out;
+    g_skinThumbs.push_back(e);
+    return out;
+}
+
+// 皮肤面板控件清单：尺寸 / 视图 / 页码 / 皮肤数任一变化就重建（绘制与命中共用）
 static const std::vector<GlassCtrl>& SkinControls() {
     static std::vector<GlassCtrl> v;
-    if (v.empty()) {
-        v.push_back({GC::LABEL, 0, {20,12,300,36}, L"大橘皮肤", NULL});
-        for (int i = 0; i < 6; ++i)
-            v.push_back({GC::BUTTON, IDC_SKIN_ROW0 + i, {20, 44 + 32 * i, 440, 74 + 32 * i}, L"", NULL});
-        v.push_back({GC::BUTTON, IDC_SKIN_IMPORT, {20,246,220,276}, L"导入皮肤包", NULL});
-        v.push_back({GC::BUTTON, IDC_SKIN_DIR,    {240,246,440,276}, L"打开皮肤目录", NULL});
-        v.push_back({GC::BUTTON, IDC_SKIN_CLOSE,  {20,318,440,352}, L"关闭", NULL});
+    static int bw = -999, bh = -999, bp = -1, bi = -1;
+    static bool bmax = false, btile = false;
+    if (!v.empty() && bw == g_skinW && bh == g_skinH && bmax == g_skinMax
+        && btile == g_skinTile && bp == g_skinPage && bi == (int)g_skinsList.size()) return v;
+    v.clear();
+    bw = g_skinW; bh = g_skinH; bmax = g_skinMax; btile = g_skinTile;
+    bp = g_skinPage; bi = (int)g_skinsList.size();
+
+    SkinLayout L = SkinLayoutCalc();
+    float sc = g_skinMax ? g_skinScale : 1.0f;
+    int btnH = L.headH;
+    int bwMax  = (int)(140 * sc); if (bwMax > 170) bwMax = 170;
+    int bwTile = (int)(120 * sc); if (bwTile > 150) bwTile = 150;
+    int gapBtn = (int)(8 * sc);   if (gapBtn < 6) gapBtn = 6;
+    RECT rMax  = { L.W - L.padX - bwMax, L.headTop, L.W - L.padX, L.headTop + btnH };
+    RECT rTile = { rMax.left - gapBtn - bwTile, L.headTop, rMax.left - gapBtn, L.headTop + btnH };
+
+    v.push_back({GC::LABEL, 0, { L.padX, L.headTop, rTile.left - gapBtn, L.headTop + btnH },
+                 L"大橘皮肤", NULL});
+    v.push_back({GC::BUTTON, IDC_SKIN_TILE, rTile, g_skinTile ? L"列表" : L"磁贴", NULL});
+    v.push_back({GC::BUTTON, IDC_SKIN_MAXTGL, rMax, g_skinMax ? L"还原" : L"最大化", NULL});
+
+    // 内容区：列表行 或 磁贴块，一页最多 capacity 个
+    int total = SkinItemCount();
+    int base = g_skinPage * L.capacity;
+    for (int slot = 0; slot < L.capacity; ++slot) {
+        if (base + slot >= total) break;
+        RECT r = SkinSlotRect(L, slot);
+        if (g_skinTile) v.push_back({GC::BUTTON, IDC_SKIN_TILE0 + slot, r, L"", NULL});
+        else           v.push_back({GC::BUTTON, IDC_SKIN_ROW0 + slot, r, L"", NULL});
+    }
+
+    // 底栏
+    if (!g_skinMax) {
+        v.push_back({GC::BUTTON, IDC_SKIN_IMPORT, {20, 246, 220, 276}, L"导入皮肤包", NULL});
+        v.push_back({GC::BUTTON, IDC_SKIN_DIR,    {240, 246, 440, 276}, L"打开皮肤目录", NULL});
+        v.push_back({GC::BUTTON, IDC_SKIN_CLOSE,  {20, 318, 440, 352}, L"关闭", NULL});
+    } else {
+        int fh = L.footBottom - L.footTop;
+        int wImp = (int)(150 * sc), wDir = (int)(170 * sc), wPg = (int)(84 * sc);
+        RECT rImp = { L.padX, L.footTop, L.padX + wImp, L.footTop + fh };
+        RECT rDir = { rImp.right + gapBtn, L.footTop, rImp.right + gapBtn + wDir, L.footTop + fh };
+        v.push_back({GC::BUTTON, IDC_SKIN_IMPORT, rImp, L"导入皮肤包", NULL});
+        v.push_back({GC::BUTTON, IDC_SKIN_DIR,    rDir, L"打开皮肤目录", NULL});
+        RECT rClose = { L.W - L.padX - wImp, L.footTop, L.W - L.padX, L.footTop + fh };
+        v.push_back({GC::BUTTON, IDC_SKIN_CLOSE, rClose, L"关闭", NULL});
+        if (SkinPageCount() > 1) {
+            RECT rNext = { rClose.left - gapBtn - wPg, L.footTop, rClose.left - gapBtn, L.footTop + fh };
+            RECT rPrev = { rNext.left - gapBtn - wPg, L.footTop, rNext.left - gapBtn, L.footTop + fh };
+            v.push_back({GC::BUTTON, IDC_SKIN_PREV, rPrev, L"上一页", NULL});
+            v.push_back({GC::BUTTON, IDC_SKIN_NEXT, rNext, L"下一页", NULL});
+        }
     }
     return v;
 }
-static std::wstring SkinRowText(int idx) {
-    if (idx == 0) return g_skinName.empty() ? L"内建大橘（当前）" : L"内建大橘";
-    int k = idx - 1;
-    if (k < 0 || k >= (int)g_skinsList.size()) return L"";
-    std::wstring disp = SkinDisplayName(g_skinsList[k]);
-    if (g_skinName == g_skinsList[k]) disp += L"（当前）";
-    return disp;
+// 磁贴视图的方块（图片 + 名字 + 当前标记）：控件环里画的是空壳按钮，外观在这里补
+static void DrawSkinSheet(Graphics& g, int W, int H) {
+    if (!g_skinTile) return;
+    SkinLayout L = SkinLayoutCalc();
+    float us = g_uiScale; if (us < 0.70f) us = 0.70f; if (us > 1.20f) us = 1.20f;
+    int total = SkinItemCount();
+    int base = g_skinPage * L.capacity;
+    int labelH = (int)(26 * us); if (labelH < 20) labelH = 20;
+    Font fn(L"Microsoft YaHei UI", 12.5f * us, FontStyleRegular, UnitPixel);
+    Font fc(L"Microsoft YaHei UI", 12.5f * us, FontStyleBold, UnitPixel);
+    StringFormat fmid; fmid.SetAlignment(StringAlignmentCenter); fmid.SetLineAlignment(StringAlignmentCenter);
+    for (int slot = 0; slot < L.capacity; ++slot) {
+        int item = base + slot;
+        if (item >= total) break;
+        RECT box = SkinSlotRect(L, slot);
+        bool cur = SkinItemIsCurrent(item);
+        bool hov = (g_hoverId == IDC_SKIN_TILE0 + slot);
+        GraphicsPath p;
+        AddRoundedRect(p, (float)box.left, (float)box.top, (float)(box.right - box.left), (float)(box.bottom - box.top), 12.0f);
+        SolidBrush fill(hov ? Color(255, 252, 238, 222) : (cur ? Color(255, 255, 243, 229) : Color(225, 255, 255, 255)));
+        g.FillPath(&fill, &p);
+        Pen pen(cur ? Color(255, 235, 120, 60) : Color(150, 240, 180, 140), cur ? 2.2f : 1.0f);
+        g.DrawPath(&pen, &p);
+
+        // 预览图：正方形，居中放在上半部分
+        int imgTop = box.top + 6, imgBottom = box.bottom - labelH - 2;
+        int imgH = imgBottom - imgTop;
+        int imgW = box.right - box.left - 16;
+        int side = (imgW < imgH ? imgW : imgH);
+        if (side < 24) side = 24;
+        Bitmap* th = SkinThumbBmp(item == 0 ? std::wstring() : g_skinsList[item - 1], side);
+        if (th) {
+            g.DrawImage(th, (int)(box.left + (box.right - box.left - side) / 2), imgTop + (imgH - side) / 2, side, side);
+        }
+        // 名字（当前的那套加个橙点 + 加粗）
+        std::wstring name = SkinItemName(item);
+        if (name.empty()) continue;
+        if (cur) name = L"● " + name;
+        RectF rf((float)box.left + 6, (float)(box.bottom - labelH), (float)(box.right - box.left) - 12, (float)labelH);
+        SolidBrush tb(cur ? Color(255, 200, 84, 30) : Color(255, 70, 60, 50));
+        g.DrawString(name.c_str(), -1, (cur ? &fc : &fn), rf, &fmid, &tb);
+    }
 }
+
 
 // ---------- 音量小窗（点菜单「音量」弹出，4 档任选） ----------
 static const std::vector<GlassCtrl>& VolControls() {
@@ -10113,7 +10348,8 @@ static void DrawGlassCtrl(Graphics& g, const GlassCtrl& c) {
         init = true;
     }
     // 大面板在小屏 / 高缩放下按 g_uiScale 整体缩字号；其他面板 g_uiScale 恒为 1，排版与原来一致。
-    float us = g_uiScale; if (us < 0.70f) us = 0.70f; if (us > 1.0f) us = 1.0f;
+    // 皮肤面板最大化时允许放大到 1.10，按钮与字号一起大一号。
+    float us = g_uiScale; if (us < 0.70f) us = 0.70f; if (us > 1.20f) us = 1.20f;
     Font f(L"Microsoft YaHei UI", 14.0f * us, FontStyleRegular, UnitPixel);
     int lx = c.r.left, ly = c.r.top, lw = c.r.right - c.r.left, lh = c.r.bottom - c.r.top;
     RectF rf((float)lx, (float)ly, (float)lw, (float)lh);
@@ -10485,11 +10721,14 @@ static void RenderGlassSheet(HWND hwnd, const RECT* forceRect) {
         else if (kind == SheetKind::POCKET) list = &PocketControls();
         else if (kind == SheetKind::OVERVIEW) list = &OverviewControls();
         // 只有 HOME 大面板才缩放字号；其余面板 g_uiScale 复位为 1，排版与原版一致
-        g_uiScale = (kind == SheetKind::HOME && g_homeMax) ? g_homeScale : 1.0f;
+        // 「大橘的家」大面板按尺寸整体缩字号；皮肤面板最大化时按 g_skinScale 放大一点点（按钮也跟着大一号）
+        g_uiScale = (kind == SheetKind::HOME && g_homeMax) ? g_homeScale
+                  : ((kind == SheetKind::SKIN && g_skinMax) ? g_skinScale : 1.0f);
         if (list) for (const auto& c : *list) {
             if (kind == SheetKind::NOTEBOOK && c.id == IDC_NOTE_TEXT) continue;
-            if (kind == SheetKind::SKIN && c.id >= IDC_SKIN_ROW0 && c.id <= IDC_SKIN_ROW5) {
-                GlassCtrl t = c; t.text = SkinRowText(c.id - IDC_SKIN_ROW0); DrawGlassCtrl(g, t);
+            if (kind == SheetKind::SKIN && c.id >= IDC_SKIN_ROW0 && c.id < IDC_SKIN_ROW0 + IDC_SKIN_ROWMAX) {
+                int item = g_skinPage * SkinLayoutCalc().capacity + (c.id - IDC_SKIN_ROW0);
+                GlassCtrl t = c; t.text = SkinRowText(item); DrawGlassCtrl(g, t);
                 continue;
             }
             if (kind == SheetKind::VOL && c.id >= IDC_VOL_ROW0 && c.id <= IDC_VOL_ROW3) {
@@ -10635,6 +10874,7 @@ static void RenderGlassSheet(HWND hwnd, const RECT* forceRect) {
         if (kind == SheetKind::RESOURCE) DrawResourceSheet(g, w, h);
         if (kind == SheetKind::WEATHER) DrawWeatherSheet(g, w, h);
         if (kind == SheetKind::AI) DrawAISheet(g, w, h);
+        if (kind == SheetKind::SKIN) DrawSkinSheet(g, w, h);   // 磁贴视图的缩略图方块
     }
     HBITMAP hbmp = NULL;
     bmp->GetHBITMAP(Color(0,0,0,0), &hbmp);
@@ -10950,7 +11190,16 @@ static void QuitDajuFully() {
 static void CreateSkinSheet() {
     if (g_skinWnd) { SetForegroundWindow(g_skinWnd); return; }
     SkinList(g_skinsList);                       // 每次打开都重扫目录，手工拷进去的皮肤也能看到
-    g_skinWnd = CreateGlassSheet(L"大橘皮肤", 460, 400, SheetKind::SKIN);
+    FreeSkinThumbs();                            // 重扫过目录，旧缩略图（可能已被删的皮肤）一并丢掉
+    g_skinPage = 0;
+    // 上次是大面板还开着就还是大面板（和「大橘之家」一样沿用大小态），磁贴视图也一并沿用
+    g_skinMax = RegGetStrInt(L"SkinMax", 0) != 0;
+    g_skinTile = RegGetStrInt(L"SkinTile", 0) != 0;
+    RECT wa; WorkAreaPhysical(wa);
+    if (wa.right <= wa.left || wa.bottom <= wa.top) { wa.left = 0; wa.top = 0; wa.right = 1920; wa.bottom = 1080; }
+    if (g_skinMax) { g_skinW = wa.right - wa.left; g_skinH = wa.bottom - wa.top; }
+    else           { g_skinW = 460; g_skinH = 400; }
+    g_skinWnd = CreateGlassSheet(L"大橘皮肤", g_skinW, g_skinH, SheetKind::SKIN);
 }
 
 // 点菜单「音量」→ 弹出这个小窗口，里面 4 个档位任选（选中项标（当前））
@@ -11146,6 +11395,7 @@ static void SheetRepaintNow(HWND hwnd) {
     if (kind == SheetKind::MAILVIEW)      { g_mvW = nw; g_mvH = nh; MailRewrap(nw); }
     else if (kind == SheetKind::MAILLIST) { g_mlW = nw; g_mlH = nh; }
     else if (kind == SheetKind::HOME)     { g_homeW = nw; g_homeH = nh; }
+    else if (kind == SheetKind::SKIN)     { g_skinW = nw; g_skinH = nh; }
     else return;
     RenderGlassSheet(hwnd);
 }
@@ -11158,6 +11408,32 @@ static void PrepFullBg(HWND hwnd) {
     Bitmap* b = CaptureBlur(wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top);
     if (b) SetPanelBg(hwnd, b);
 }
+// 皮肤面板 最大化 / 还原：做法与「大橘之家」「大橘邮箱」一致 ——
+// 无边框窗不走 SW_MAXIMIZE（125% 缩放下按逻辑像素算会偏到左上），自己按物理工作区一步到位，
+// 然后 SheetRepaintNow 按新客户区重排重绘（分层窗的位图尺寸只由 UpdateLayeredWindow 决定）。
+static void ApplySkinLayout() {
+    if (!g_skinWnd) return;
+    RECT wa; WorkAreaPhysical(wa);
+    if (wa.right <= wa.left || wa.bottom <= wa.top) { wa.left = 0; wa.top = 0; wa.right = 1920; wa.bottom = 1080; }
+    int tw, th, lx, ly;
+    if (g_skinMax) {
+        tw = wa.right - wa.left; th = wa.bottom - wa.top;
+        lx = wa.left; ly = wa.top;
+    } else {
+        tw = 460; th = 400;
+        lx = wa.left + ((wa.right - wa.left) - tw) / 2;
+        ly = wa.top + ((wa.bottom - wa.top) - th) / 2;
+    }
+    RECT cur; GetWindowRect(g_skinWnd, &cur);
+    bool sameRect = (cur.left == lx && cur.top == ly && cur.right - cur.left == tw && cur.bottom - cur.top == th);
+    if (!sameRect) {
+        if (g_skinMax) PrepFullBg(g_skinWnd);        // 放大会盖满工作区，先抓整幅底图
+        SetWindowPos(g_skinWnd, NULL, lx, ly, tw, th, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    g_skinW = tw; g_skinH = th;
+    SheetRepaintNow(g_skinWnd);
+}
+
 // 最大化 / 还原：无边框窗不能走 SW_MAXIMIZE（125% 下按逻辑像素算会偏到左上），
 // 一律自己按物理工作区算，一步到位 + 立即重绘，不做逐帧动画。
 static void MailToggleMax(HWND hwnd, bool isView) {
@@ -14635,29 +14911,56 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     return 0;
                 }
             } else if (kind == SheetKind::SKIN) {
-                // 皮肤面板：点一行即切换，成功才落注册表
-                if (id >= IDC_SKIN_ROW0 && id <= IDC_SKIN_ROW5) {
-                    int idx = id - IDC_SKIN_ROW0;
-                    std::wstring target;
-                    if (idx >= 1) {
-                        int k = idx - 1;
-                        if (k >= (int)g_skinsList.size()) { RenderGlassSheet(hwnd); return 0; }
-                        target = g_skinsList[k];
-                    }
+                // 皮肤面板：点一行（列表）或一块磁贴（磁贴视图）即切换，成功才落注册表
+                bool isRow  = (id >= IDC_SKIN_ROW0 && id < IDC_SKIN_ROW0 + IDC_SKIN_ROWMAX);
+                bool isTile = (id >= IDC_SKIN_TILE0 && id < IDC_SKIN_TILE0 + IDC_SKIN_TILEMAX);
+                if (isRow || isTile) {
+                    SkinLayout L = SkinLayoutCalc();
+                    int slot = isRow ? (id - IDC_SKIN_ROW0) : (id - IDC_SKIN_TILE0);
+                    int item = g_skinPage * L.capacity + slot;
+                    if (item < 0 || item >= SkinItemCount()) { RenderGlassSheet(hwnd); return 0; }
+                    std::wstring target = (item == 0) ? std::wstring() : g_skinsList[item - 1];
                     std::wstring err;
                     if (ApplySkin(target, err)) {
                         LogEvent(target.empty() ? L"皮肤：切回内建大橘" : (L"皮肤：切换到 " + target));
                         ShowBubble(target.empty() ? L"换回内建大橘啦" : L"换好皮肤啦，看看合不合身", 120);
                         if (g_hwnd) Redraw(g_hwnd);
+                        if (g_skinTile) FreeSkinThumbs();     // 换了皮肤，磁贴标记要重画（缩略图本身不变，留着更快）
                     } else {
                         MessageBoxW(hwnd, err.c_str(), L"大橘皮肤", MB_OK | MB_ICONWARNING);
                     }
                     RenderGlassSheet(hwnd);
                     return 0;
                 }
+                if (id == IDC_SKIN_MAXTGL) {
+                    // 和「大橘之家」「大橘邮箱」同一套放大：记下当前矩形 → 按物理工作区一步到位 → 重排重绘
+                    RECT cur; GetWindowRect(hwnd, &cur);
+                    if (!g_skinMax) { g_skinPrevRect = cur; g_skinMax = true; }
+                    else            { g_skinMax = false; }
+                    TtsRegSet(L"SkinMax", g_skinMax ? L"1" : L"0");     // 下次打开还按这个大小态
+                    ApplySkinLayout();
+                    return 0;
+                }
+                if (id == IDC_SKIN_TILE) {
+                    g_skinTile = !g_skinTile;
+                    g_skinPage = 0;                                   // 换视图回到第一页，免得页码越界
+                    TtsRegSet(L"SkinTile", g_skinTile ? L"1" : L"0");
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                }
+                if (id == IDC_SKIN_PREV || id == IDC_SKIN_NEXT) {
+                    int pc = SkinPageCount();
+                    g_skinPage += (id == IDC_SKIN_NEXT) ? 1 : -1;
+                    if (g_skinPage < 0) g_skinPage = 0;
+                    if (g_skinPage > pc - 1) g_skinPage = (pc > 0 ? pc - 1 : 0);
+                    RenderGlassSheet(hwnd);
+                    return 0;
+                }
                 if (id == IDC_SKIN_IMPORT) {
                     if (ImportSkinPack(hwnd)) {
                         SkinList(g_skinsList);
+                        FreeSkinThumbs();
+                        g_skinPage = 0;
                         ShowBubble(L"皮肤包导进来了，点它的名字就能换", 130);
                     }
                     RenderGlassSheet(hwnd);
@@ -15331,7 +15634,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (g_clipWnd == hwnd)  g_clipWnd = NULL;
             if (g_pocketWnd == hwnd) g_pocketWnd = NULL;
             if (g_overviewWnd == hwnd) g_overviewWnd = NULL;
-            if (g_skinWnd == hwnd)  g_skinWnd = NULL;
+            if (g_skinWnd == hwnd)  { g_skinWnd = NULL; FreeSkinThumbs(); }
             if (g_volWnd == hwnd)   g_volWnd = NULL;
             if (g_ttsWnd == hwnd)   g_ttsWnd = NULL;    // 语音小窗
             if (g_mailWnd == hwnd)  { g_mailWnd = NULL; g_editTarget = 0; }   // 邮箱小窗

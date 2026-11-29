@@ -282,15 +282,24 @@
 #define IDM_VOL2          238
 #define IDM_VOL3          239
 #define IDM_SKIN          234   // build29.4：大橘菜单 → 大橘皮肤（皮肤包选择/导入）
+// 皮肤面板（Daju_1 改版）：行号改成连续段 3200..3223，多装皮肤时最大化也能一屏铺开；
+// 磁贴视图用 3600..3623 一组独立 id，点哪块就换哪套。
 #define IDC_SKIN_ROW0     3200  // 皮肤列表第 1 行（点击即切换）
+#define IDC_SKIN_ROWMAX   24    // 列表最多 24 行（3200..3223）
 #define IDC_SKIN_ROW1     3201
 #define IDC_SKIN_ROW2     3202
 #define IDC_SKIN_ROW3     3203
 #define IDC_SKIN_ROW4     3204
 #define IDC_SKIN_ROW5     3205
-#define IDC_SKIN_IMPORT   3206  // 导入 .daju-skin 皮肤包
-#define IDC_SKIN_DIR      3207  // 打开皮肤目录
-#define IDC_SKIN_CLOSE    3208  // 关闭皮肤面板
+#define IDC_SKIN_IMPORT   3224  // 导入 .daju-skin 皮肤包（原 3206，让出行号空间）
+#define IDC_SKIN_DIR      3225  // 打开皮肤目录
+#define IDC_SKIN_CLOSE    3226  // 关闭皮肤面板
+#define IDC_SKIN_MAXTGL   3227  // 最大化 / 还原
+#define IDC_SKIN_TILE     3228  // 磁贴视图 / 列表视图 切换
+#define IDC_SKIN_PREV     3229  // 上一页（装太多皮肤时翻页）
+#define IDC_SKIN_NEXT     3230  // 下一页
+#define IDC_SKIN_TILE0    3600  // 磁贴第 0 块（3600..3623）
+#define IDC_SKIN_TILEMAX  24
 #define IDM_BROWSER       232   // 大橘菜单 → 大橘浏览器
 #define IDC_BR_CLOSE      1130  // 浏览器面板右上角关闭钮（本体绘制）
 #define IDC_BR_MAX        1131  // 浏览器面板右上角最大化 / 还原钮（本体绘制）
@@ -361,7 +370,7 @@
 #define IDC_ML_MIN        3293
 #define IDC_ML_MAX        3294
 #define IDC_ML_ROWMAX2    12    // 窗口拉高后最多铺 12 行
-#define IDC_ML_SPAMSHOW   3295  // 列表窗：显示/隐藏被判为广告的邮件
+#define IDC_ML_SPAMSHOW   3295  // 列表窗：显示/隐藏被判为广告的邮件
 #define IDC_ML_PREV       3296  // 列表翻到更早一页
 #define IDC_ML_NEXT       3297  // 翻回较新一页
 // 多邮箱账户（最多 3 个）
