@@ -14546,12 +14546,13 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (GetSheetKind(hwnd) == SheetKind::SKIN) {
                 // 皮肤面板：右键任一套皮肤 → 改名（内建那套不给改，它不来自皮肤目录）
                 POINT cli = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-                int id = HitGlass(hwnd, cli);
-                bool isRow  = (id >= IDC_SKIN_ROW0 && id < IDC_SKIN_ROW0 + IDC_SKIN_ROWMAX);
-                bool isTile = (id >= IDC_SKIN_TILE0 && id < IDC_SKIN_TILE0 + IDC_SKIN_TILEMAX);
-                if (isRow || isTile) {
-                    SkinLayout L = SkinLayoutCalc();
-                    int slot = isRow ? (id - IDC_SKIN_ROW0) : (id - IDC_SKIN_TILE0);
+                SkinLayout L = SkinLayoutCalc();
+                int slot = -1;
+                for (int i = 0; i < L.capacity; ++i) {
+                    RECT b = SkinSlotRect(L, i);
+                    if (PtInRect(&b, cli)) { slot = i; break; }
+                }
+                if (slot >= 0) {
                     int item = g_skinPage * L.capacity + slot;
                     if (item >= 1 && item < SkinItemCount()) { CreateSkinNameSheet(g_skinsList[item - 1]); return 0; }
                 }
