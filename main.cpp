@@ -6671,6 +6671,11 @@ static SkinLayout SkinLayoutCalc() {
         }
     }
     if (g_skinTile) {
+        // 上限 24（磁贴 id 段只有 24 个），超出就整行砍，别出现半截的末行
+        if (L.tileCols * L.tileRows > IDC_SKIN_ROWMAX) {
+            L.tileRows = IDC_SKIN_ROWMAX / L.tileCols;
+            if (L.tileRows < 1) L.tileRows = 1;
+        }
         L.capacity = L.tileCols * L.tileRows;
     } else {
         if (L.listRows <= 0) L.listRows = (L.contentBottom - L.contentTop) / (L.rowH > 0 ? L.rowH : 1);
