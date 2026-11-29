@@ -14250,6 +14250,13 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
             break;
         case WM_KEYDOWN:
+            // 逃生：任何面板按 Esc 直接关掉。皮肤面板曾因最大化铺满工作区 + WS_EX_TOPMOST 把任务栏和
+            // 「关闭 / 还原」按钮全压住，用户只能去任务管理器；这里留一个键盘出口。浏览器面板的 Esc 另有用途，不抢。
+            if (wp == VK_ESCAPE && GetSheetKind(hwnd) != SheetKind::BROWSER) {
+                if (g_focusEdit == hwnd) { g_focusEdit = NULL; g_editTarget = 0; }
+                DestroyWindow(hwnd);
+                return 0;
+            }
             // 邮箱输入格的复制粘贴（Ctrl+C 复制整格、Ctrl+V 粘贴）
             if ((GetSheetKind(hwnd) == SheetKind::MAIL || GetSheetKind(hwnd) == SheetKind::MAILLIST) && g_editTarget
                 && g_focusEdit == hwnd && (GetKeyState(VK_CONTROL) & 0x8000)) {
@@ -14774,6 +14781,15 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (kind == SheetKind::SKIN)     id = SkinPopupHit(hwnd, SkinControls(), raw, g_skinW, g_skinH);
             if (kind == SheetKind::SKNMENU)  id = SkinPopupHit(hwnd, SkinMenuControls(), raw, 260, 170);
             if (kind == SheetKind::SKINNAME) id = SkinPopupHit(hwnd, SkinNameControls(), raw, 320, 150);
+            {   // 实测留痕：记下这次点击的客户区尺寸、原始/折算坐标和命中结果，乱套时一眼看出是哪一步错
+                RECT cdr; GetClientRect(hwnd, &cdr);
+                FILE* df = NULL;
+                if (_wfopen_s(&df, L"C:\\DesktopPet\\dbg_click.txt", L"a") == 0 && df) {
+                    fprintf(df, "kind=%d cli=%ldx%ld raw=%ld,%ld pt=%ld,%ld id=%d\n",
+                            (int)kind, (long)cdr.right, (long)cdr.bottom, (long)raw.x, (long)raw.y, (long)pt.x, (long)pt.y, id);
+                    fclose(df);
+                }
+            }
             if (id == IDC_AL_HOUR || id == IDC_AL_MIN || id == IDC_TODO_HOUR || id == IDC_TODO_MIN || id == IDC_TODO_TEXT || id == IDC_ANNIV_MMDD || id == IDC_ANNIV_TEXT
                 || id == IDC_AI_INPUT) {
                 g_editTarget = id; g_focusEdit = hwnd; g_editLen = 0; SetFocus(hwnd); RenderGlassSheet(hwnd); return 0;
