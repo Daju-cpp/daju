@@ -6639,10 +6639,16 @@ static SkinLayout SkinLayoutCalc() {
         L.contentTop = 44; L.contentBottom = 236;
         L.footTop = 246; L.footBottom = 276;
         if (g_skinTile) {
-            L.tileGap = 8; L.tileCols = 3;
-            L.tileW = (W - L.padX * 2 - L.tileGap * 2) / 3;
-            L.tileRows = 2;
-            L.tileH = (L.contentBottom - L.contentTop - L.tileGap) / 2;
+            // 小窗磁贴也走正方形：先按高度定边长（两行），再看宽度能排几列，能多放就多放
+            int areaW = W - L.padX * 2;
+            int areaH = L.contentBottom - L.contentTop;
+            L.tileGap = 8;
+            int side = (areaH - L.tileGap) / 2;
+            L.tileW = side; L.tileH = side;
+            L.tileCols = (areaW + L.tileGap) / (side + L.tileGap);
+            L.tileRows = (areaH + L.tileGap) / (side + L.tileGap);
+            if (L.tileCols < 1) L.tileCols = 1;
+            if (L.tileRows < 1) L.tileRows = 1;
         } else {
             L.rowH = 32; L.listRows = 6;
         }
@@ -6655,7 +6661,7 @@ static SkinLayout SkinLayoutCalc() {
         L.contentBottom = L.footTop - (int)(14 * sc);
         if (g_skinTile) {
             L.tileGap = (int)(14 * sc);
-            L.tileW = (int)(176 * sc); L.tileH = (int)(196 * sc);
+            L.tileW = (int)(176 * sc); L.tileH = L.tileW;   // 方块磁贴
             L.tileCols = (W - L.padX * 2 + L.tileGap) / (L.tileW + L.tileGap);
             if (L.tileCols < 1) L.tileCols = 1;
             L.tileRows = (L.contentBottom - L.contentTop + L.tileGap) / (L.tileH + L.tileGap);
@@ -6698,7 +6704,17 @@ static std::wstring SkinItemName(int item) {
     if (item == 0) return L"内建大橘";
     int k = item - 1;
     if (k < 0 || k >= (int)g_skinsList.size()) return L"";
-    return SkinDisplayName(g_skinsList[k]);
+    std::wstring disp = SkinDisplayName(g_skinsList[k]);
+    // 两个目录的 skin.ini name= 撞名时（比如 blucat 和「夜色蓝猫」都叫夜色蓝猫），
+    // 光看名字分不清是哪一个，补上目录名
+    for (size_t i = 0; i < g_skinsList.size(); ++i) {
+        if ((int)i == k) continue;
+        if (SkinDisplayName(g_skinsList[i]) == disp) {
+            disp += L"（" + g_skinsList[k] + L"）";
+            break;
+        }
+    }
+    return disp;
 }
 static bool SkinItemIsCurrent(int item) {
     if (item == 0) return g_skinName.empty();
@@ -6795,6 +6811,14 @@ static const std::vector<GlassCtrl>& SkinControls() {
     if (!g_skinMax) {
         v.push_back({GC::BUTTON, IDC_SKIN_IMPORT, {20, 246, 220, 276}, L"导入皮肤包", NULL});
         v.push_back({GC::BUTTON, IDC_SKIN_DIR,    {240, 246, 440, 276}, L"打开皮肤目录", NULL});
+        // 小窗一页放不下时给翻页（原来 6 行 + 底栏占满，装到第 7 套就再也点不到）
+        if (SkinPageCount() > 1) {
+            wchar_t pg[32] = {0};
+            swprintf_s(pg, 32, L"%d / %d", g_skinPage + 1, SkinPageCount());
+            v.push_back({GC::BUTTON, IDC_SKIN_PREV, {20, 282, 170, 312}, L"上一页", NULL});
+            v.push_back({GC::LABEL,  0,            {190, 282, 270, 312}, pg, NULL});
+            v.push_back({GC::BUTTON, IDC_SKIN_NEXT, {290, 282, 440, 312}, L"下一页", NULL});
+        }
         v.push_back({GC::BUTTON, IDC_SKIN_CLOSE,  {20, 318, 440, 352}, L"关闭", NULL});
     } else {
         int fh = L.footBottom - L.footTop;
