@@ -2,7 +2,7 @@
 
 A small orange tabby that lives on your desktop. The shell is plain Win32 drawn in C++17 with GDI double buffering; the browser panel is a real WebView2 sheet, and the AI panel talks either to a local model endpoint or to a cloud API.
 
-**Current version:** `Daju_1` (Build 30 is the first release under the `Daju_N` scheme, so N = 1; FileVersion `9.0.30.0`). The Build number is internal only — it lives in the source and the boot log, never on screen or in the installer.
+**Current version:** `Daju_1` (Build 30 is the first release under the `Daju_N` scheme, so N = 1; FileVersion `9.0.0.0`). The Build number is internal only — it lives in the source and the boot log, never on screen or in the installer.
 
 ## Highlights
 
@@ -118,6 +118,7 @@ Active development. The full regression harness in `test/` was last green on bui
 ## License
 
 MIT.
+
 
 
 

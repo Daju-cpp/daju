@@ -32,7 +32,7 @@ CloseApplications=yes
 RestartApplications=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-VersionInfoVersion=9.0.30.0
+VersionInfoVersion=9.0.0.0
 VersionInfoDescription={#MyAppName} 安装程序
 VersionInfoCompany=大橘
 VersionInfoProductName={#MyAppName}
@@ -222,3 +222,4 @@ begin
     DelTree(ExpandConstant('{localappdata}\DajuPetT'), True, True, True);
   end;
 end;
+
