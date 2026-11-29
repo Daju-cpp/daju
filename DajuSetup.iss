@@ -6,7 +6,7 @@
 ; 编译：ISCC.exe /DIncludeRuntime=0 DajuSetup.iss
 
 #define MyAppName "大橘桌面宠物"
-#define MyAppVersion "Daju_2"
+#define MyAppVersion "Daju_1"
 #define MyAppExe "Daju.exe"
 #define MyAppId "{{A7F3C21B-9D4E-4C6A-8B52-3E1D0F9C7A11}"
 
@@ -22,15 +22,15 @@
 #endif
 
 #if IncludeRuntime == "0"
-#define MyOutName "大橘桌面宠物_安装包_轻量版_Daju_2"
+#define MyOutName "大橘桌面宠物_安装包_轻量版_Daju_1"
 #else
-#define MyOutName "大橘桌面宠物_安装包_Daju_2"
+#define MyOutName "大橘桌面宠物_安装包_Daju_1"
 #endif
 
 [Setup]
 AppId={#MyAppId}
 AppName={#MyAppName}
-AppVersion=Daju_2
+AppVersion=Daju_1
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher=大橘
 DefaultDirName={code:GetDefaultDir}
@@ -182,6 +182,7 @@ begin
     DelTree(ExpandConstant('{localappdata}\DajuPet'), True, True, True);
   end;
 end;
+
 
 
 
