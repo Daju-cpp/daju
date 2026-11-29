@@ -1000,6 +1000,20 @@ static std::wstring NormalizeUrl(const std::wstring& in) {
     return L"";
 }
 
+// 2026-11-29 巡检：地址栏里出现两个协议头，说明是两次输入拼在了一起。
+// 实测证据：browser.log 11-26 12:15:32 "https://cn.bing.com/http://127.0.0.1:8899/"、
+// 11-26 12:15:55 更乱的 "https://cn.bing.com/http://127http://127.0.0.1:8899/.0.0.1:8899/"、
+// 11-29 12:07:58 复测 "https://cn.bing.comhttp://127.0.0.1:8899/"。
+// 这类串会被整段当成 host 去解析，内核只能报「域名解析不到」，用户会误以为 DNS / 网络坏了。
+// 只在 ? / # 之前找第二个 "://"：查询串里带 http:// 是合法写法（有些登录跳转就这么传参）。
+static bool LooksLikeTwoUrls(const std::wstring& s) {
+    size_t cut = s.find_first_of(L"?#");
+    std::wstring head = (cut == std::wstring::npos) ? s : s.substr(0, cut);
+    size_t p1 = head.find(L"://");
+    if (p1 == std::wstring::npos) return false;
+    return head.find(L"://", p1 + 3) != std::wstring::npos;
+}
+
 // 外壳地址栏：只当网址处理，不兜底搜索引擎。内网 → http，公网域名 → https（失败回退 http）；
 // 不像网址（空格 / 中文词 / 无点单词）返回空，由调用方提示，不擅自拼搜索引擎。
 static std::wstring ResolveUrlInput(const std::wstring& rawIn, std::wstring* fallback) {
@@ -3719,6 +3733,13 @@ bool BrowserGotoUrlOnly(const wchar_t* input) {
     if (!g_sh.host) return true;
     std::wstring in = Trim(input ? input : L"");
     if (in.empty()) { GoHome(); return true; }
+    // 两个网址粘在一起：不发这个必然失败的请求，直接说明原因（根因是外壳地址框不清空，见 B1）。
+    if (LooksLikeTwoUrls(in)) {
+        Blog("nav reject double url: %s", W2A(in).c_str());
+        g_sh.lastInput = in;
+        ShowErrorPage(in, L"这个地址里像是有两个网址拼在一起（多半是地址栏没清空，新网址接在了旧网址后面）—— 清空地址栏，只留一个网址再输入");
+        return true;
+    }
     std::wstring fb;
     std::wstring u = ResolveUrlInput(in, &fb);
     if (u.empty()) return false;
