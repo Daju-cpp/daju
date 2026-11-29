@@ -6710,7 +6710,10 @@ static std::wstring SkinItemName(int item) {
     for (size_t i = 0; i < g_skinsList.size(); ++i) {
         if ((int)i == k) continue;
         if (SkinDisplayName(g_skinsList[i]) == disp) {
-            if ((int)i < k) return g_skinsList[k];
+            if ((int)i < k) {                    // 后面这份用目录名；目录名正好也叫这个名字就标「副本」
+                if (g_skinsList[k] == disp) return disp + L"（副本）";
+                return g_skinsList[k];
+            }
             break;
         }
     }
