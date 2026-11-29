@@ -15231,6 +15231,8 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 if (id == IDC_SKN_CLOSE) { DestroyWindow(hwnd); return 0; }
                 return 0;
             } else if (kind == SheetKind::SKNMENU) {
+                { FILE* f = fopen("C:\\DesktopPet\\dbg_skn.txt", "a");
+                  if (f) { fprintf(f, "menu click id=%d arm=%d dir=%ls\n", id, (int)g_sknDelArm, g_sknMenuDir.c_str()); fclose(f); } }
                 // 右键小菜单：重命名 / 删除（删除按两次才执行）
                 if (id == IDC_SKNM_RENAME) {
                     std::wstring dir = g_sknMenuDir;
@@ -15245,6 +15247,9 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     std::wstring path = SkinRoot() + dir + L"\\";
                     bool wasCur = (g_skinName == dir);
                     RemoveDirTree(path);                  // 真删：整个皮肤目录端掉
+                    { FILE* f = fopen("C:\\DesktopPet\\dbg_skn.txt", "a");
+                      if (f) { fprintf(f, "del path=%ls exist=%d err=%lu\n", path.c_str(),
+                                        (int)(GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES), GetLastError()); fclose(f); } }
                     SkinSetCustomName(dir, L"");          // 名字记录一并清掉，别留孤值
                     SkinList(g_skinsList);
                     FreeSkinThumbs();
