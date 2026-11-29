@@ -1,9 +1,12 @@
 ; 大橘桌面宠物 · 安装包脚本（Inno Setup 7）
 ; 为所有用户安装 → 默认 C:\DesktopPet；仅为我安装 → 默认 用户目录\DesktopPet（向导里都能改）
-; 自带 WebView2 固定版内核，装完不依赖系统 WebView2
+; 内核打包开关 IncludeRuntime：
+;   1 = 完整包，把 dist\WebView2Runtime（原始 703MB / 压后约 241MB）打进去，装完不依赖系统 WebView2
+;   0 = 轻量包，只装本体（约 5MB 级），浏览器首启用系统 WebView2，没有则引导在线安装
+; 编译：ISCC.exe /DIncludeRuntime=0 DajuSetup.iss
 
 #define MyAppName "大橘桌面宠物"
-#define MyAppVersion "9.0 build29.9"
+#define MyAppVersion "Daju_2"
 #define MyAppExe "Daju.exe"
 #define MyAppId "{{A7F3C21B-9D4E-4C6A-8B52-3E1D0F9C7A11}"
 
@@ -12,10 +15,22 @@
 #define SrcRoot "C:\DesktopPet"
 #endif
 
+; 是否把 WebView2 固定版内核打进包（默认 1 = 完整包）
+; 注意：ISCC 的 /D 值是字符串，"0" 在 #if 里是“非空即真”，必须写成 == "0" 比较
+#ifndef IncludeRuntime
+#define IncludeRuntime "1"
+#endif
+
+#if IncludeRuntime == "0"
+#define MyOutName "大橘桌面宠物_安装包_轻量版_Daju_2"
+#else
+#define MyOutName "大橘桌面宠物_安装包_Daju_2"
+#endif
+
 [Setup]
 AppId={#MyAppId}
 AppName={#MyAppName}
-AppVersion=9.0 build29.9
+AppVersion=Daju_2
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher=大橘
 DefaultDirName={code:GetDefaultDir}
@@ -29,14 +44,14 @@ PrivilegesRequiredOverridesAllowed=dialog
 Compression=lzma2/normal
 SolidCompression=yes
 OutputDir={#SrcRoot}\大橘附件\安装包
-OutputBaseFilename=大橘桌面宠物_安装包_v9.0_build29.9
+OutputBaseFilename={#MyOutName}
 SetupIconFile={#SrcRoot}\assets\daju.ico
 WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-VersionInfoVersion=9.0.29.8
+VersionInfoVersion=9.0.30.0
 VersionInfoDescription={#MyAppName} 安装程序
 VersionInfoCompany=大橘
 VersionInfoProductName={#MyAppName}
@@ -53,7 +68,9 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 [Files]
 Source: "{#SrcRoot}\dist\{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SrcRoot}\dist\daju_browser.ico"; DestDir: "{app}"; Flags: ignoreversion
+#if IncludeRuntime != "0"
 Source: "{#SrcRoot}\dist\WebView2Runtime\*"; DestDir: "{app}\WebView2Runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
+#endif
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; WorkingDir: "{app}"; Comment: "桌面萌宠 + 内置浏览器（自带内核）"
@@ -165,4 +182,8 @@ begin
     DelTree(ExpandConstant('{localappdata}\DajuPet'), True, True, True);
   end;
 end;
+
+
+
+
 
