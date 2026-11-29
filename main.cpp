@@ -6715,10 +6715,9 @@ static std::wstring SkinItemName(int item) {
     for (size_t i = 0; i < g_skinsList.size(); ++i) {
         if ((int)i == k) continue;
         if (SkinDisplayName(g_skinsList[i]) == disp) {
-            if ((int)i < k) {                    // 后面这份用目录名；目录名正好也叫这个名字就标「副本」
-                if (g_skinsList[k] == disp) return disp + L"（副本）";
-                return g_skinsList[k];
-            }
+            // 目录名和显示名不一样的那一份改用目录名区分（blucat ↔ 夜色蓝猫 这类），
+            // 目录名本就等于显示名的那一份保持原样，两边永远能分清
+            if (g_skinsList[k] != disp) return g_skinsList[k];
             break;
         }
     }
