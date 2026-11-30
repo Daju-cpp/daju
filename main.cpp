@@ -2788,6 +2788,13 @@ static DWORD WINAPI UpdAutoProc(LPVOID) {
     UpdStartCheck(false);
     return 0;
 }
+// 新旧判断的唯一口径：build 大即升；build 相等则 seq 字符串大（同格式 YYMMDD-N，字典序即时间序）即升。
+// 检查结果和自检输出都走这里，免得两处判断不一致。
+static bool UpdSeqNewer(int rb, const std::wstring& rs) {
+    if (rb > kAppBuild) return true;
+    if (rb == kAppBuild && !rs.empty() && wcscmp(rs.c_str(), kAppSeq) > 0) return true;
+    return false;
+}
 // 自检入口（--upd-test）：不弹任何窗，把取到的元数据落到 data\upd_test.txt 后退出。
 // 用来在不点界面的情况下验证"三条通道能不能拿到 version.json、字段解析对不对"。
 static DWORD WINAPI UpdTestProc(LPVOID) {
@@ -2804,7 +2811,7 @@ static DWORD WINAPI UpdTestProc(LPVOID) {
         out += L"exe_url=" + UpdJStr(js, L"exe_url") + L"\r\n";
         out += L"exe_sha256=" + UpdJStr(js, L"exe_sha256") + L"\r\n";
         out += L"local_build=" + std::to_wstring(kAppBuild) + L"\r\n";
-        out += std::wstring(L"need_update=") + ((UpdJInt(js, L"build") > kAppBuild) ? L"yes" : L"no") + L"\r\n";
+        out += std::wstring(L"need_update=") + (UpdSeqNewer(UpdJInt(js, L"build"), UpdJStr(js, L"seq")) ? L"yes" : L"no") + L"\r\n";
     }
     WriteUtf8File(DP(L"upd_test.txt"), out);
     HWND h = FindWindowW(L"DajuDesktopPetWnd", NULL);
@@ -2898,11 +2905,7 @@ static void UpdOnResult(bool manual) {
     // build 是内部大版本号，seq 是同日小更新号（YYMMDD-N）。以前只比 build，
     // 导致同 build 的新 seq（小更新/热修）永远检不出来——这就是个真 bug。
     // 现在两边都比：build 大就升；build 相等则 seq 字符串大（同格式，字典序即时间序）就升。
-    bool newer = false;
-    if (g_updRemoteBuild > kAppBuild) newer = true;
-    else if (g_updRemoteBuild == kAppBuild && !g_updRemoteSeq.empty()) {
-        newer = (wcscmp(g_updRemoteSeq.c_str(), kAppSeq) > 0);
-    }
+    bool newer = UpdSeqNewer(g_updRemoteBuild, g_updRemoteSeq);
     if (!newer) {
         LogEvent(L"update: 已是最新");
         if (manual) ShowBubble(std::wstring(L"已是最新版本 ") + kAppVerStr + L"（" + kAppSeq + L"）", 200);
