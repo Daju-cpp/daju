@@ -2900,6 +2900,15 @@ static void UpdOnResult(bool manual) {
                 ShellExecuteW(NULL, L"open", g_updFullUrl.empty() ? kUpdPage : g_updFullUrl.c_str(), NULL, NULL, SW_SHOWNORMAL);
             return;
         }
+        std::wstring neu = DP(L"update\\") + L"Daju_new.exe";
+        if (!g_updExeSha.empty() && GetFileAttributesW(neu.c_str()) != INVALID_FILE_ATTRIBUTES
+            && _wcsicmp(Sha256Hex(neu).c_str(), g_updExeSha.c_str()) == 0) {
+            // 上次下好但没装（用户点了「否」）：别浪费，直接问装不装
+            if (MessageBoxW(g_hwnd, L"新版本已经下载好、也校验过了，现在就替换并重启吗？",
+                            L"大橘更新", MB_YESNO | MB_ICONQUESTION) == IDYES)
+                UpdApplyAndRestart();
+            return;
+        }
         UpdStartDownload();
     }
 }
@@ -6311,6 +6320,10 @@ static void OnTick(HWND hwnd) {
     }
     if (g_crashHits > 0 && !g_crashHitsCleared && GetTickCount64() - g_appStartTick > 300000) {
         g_crashHitsCleared = true; g_crashHits = 0; CrashSetInt(L"Hits", 0);   // 本次活了 5 分钟，清计数
+    }
+    // 下载进度：后台线程只动一个整数，界面每秒读一次换成气泡文字，不跨线程碰窗口对象
+    if (g_updDlBusy && g_updPct > 0 && g_updPct < 100) {
+        ShowBubble(std::wstring(L"正在下载新版本 ") + std::to_wstring((int)g_updPct) + L"%", 2);
     }
     if (++g_resTick >= 330) {
         const int kSampleSec = 10;            // 本块每 10 秒跑一次，下面所有计数都按"秒"增减，语义不变
