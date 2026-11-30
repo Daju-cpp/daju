@@ -18117,18 +18117,22 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     g_bootBrowse = wantBrowse;                 // --browse 首次启动也开浏览器面板
     // 单实例互斥：全局命名互斥，已有实例则把本次请求转交给它并退出，
     // 保证桌面永远只有一只大橘，番茄钟/投喂等状态天然一致
-    // 自检入口用独立互斥：桌面已经在跑一只大橘时，--upd-test 等自检如果抢主互斥，
-    // 会走「转交给已运行实例」的分支直接退出，自检结果文件根本不会写——看起来像功能坏了。
-    // 实测踩过：17:27 那次自检没写盘，就是被常驻实例吞掉的。
-    bool selfTest = wantUpdTest || wantUpdDl || wantUpdApply || wantHomeTest;
-    HANDLE hSingleton = CreateMutexW(NULL, TRUE,
-        selfTest ? L"Local\\DajuDesktopPet_SelfTest" : L"Global\\DajuDesktopPet_Singleton");
+    HANDLE hSingleton = CreateMutexW(NULL, TRUE, L"Global\\DajuDesktopPet_Singleton");
     bool already = (hSingleton != NULL && GetLastError() == ERROR_ALREADY_EXISTS);
     if (hSingleton == NULL) {   // 无全局权限（极端情况）回退到本会话互斥
         hSingleton = CreateMutexW(NULL, TRUE, L"Local\\DajuDesktopPet_Singleton");
         already = (hSingleton != NULL && GetLastError() == ERROR_ALREADY_EXISTS);
     }
     if (already) {
+        // 自检入口没法转交给已运行的大橘（它不会替我们写 upd_test.txt 之类的文件），
+        // 于是只能安静退出，结果「自检跑了但结果文件没变」，看着像功能坏了（实测踩过）。
+        // 现在明确写一条 skip 说明，而不是留个空文件让人猜。
+        if (wantUpdTest || wantUpdDl || wantUpdApply || wantHomeTest) {
+            WriteUtf8File(DP(L"upd_test.txt"), L"skip=另一个大橘正在运行，自检没执行；先退出大橘（托盘右键退出）再跑一次\r\n");
+            LogEvent(L"selftest: 另一个大橘在运行，自检跳过（不是失败）");
+            if (hSingleton) CloseHandle(hSingleton);
+            return 0;
+        }
         HWND ex = FindWindowW(L"DajuDesktopPetWnd", NULL);
         if (ex) {
             if (wantMenu) {
