@@ -2579,6 +2579,7 @@ static const wchar_t* kUpdGhExe     = L"https://github.com/Daju-cpp/Daju-downloa
 static const wchar_t* kUpdPage      = L"https://github.com/Daju-cpp/Daju-download/releases/latest";
 
 static volatile LONG g_updBusy = 0;      // 检查线程在飞
+static volatile LONG g_updTestMode = 0;  // 自检模式：不往界面发更新消息（避免弹框卡住退出）
 static bool  g_updManual = false;        // 本次是用户手动点的
 static int   g_updRemoteBuild = 0;       // 远端 build（0=没取到）
 static std::wstring g_updRemoteName;     // 远端对外版本名，如 Daju_2
@@ -2682,14 +2683,23 @@ static bool UpdDownloadFile(const std::wstring& url, const std::wstring& path) {
     InternetCloseHandle(net);
     return ok;
 }
-static DWORD WINAPI UpdCheckProc(LPVOID p) {
-    bool manual = (p != NULL);
-    std::wstring js;
+// 取元数据：先看 data\upd_override.json（自检用，存在就用它，不联网），再走三条通道。
+static void UpdLoadMeta(std::wstring& js) {
+    std::wstring ov = DP(L"upd_override.json");
+    if (GetFileAttributesW(ov.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        js = ReadUtf8File(ov);
+        if (!js.empty()) { LogEvent(L"update: 使用 upd_override.json（自检模式）"); return; }
+    }
     const wchar_t* urls[3] = { kUpdGiteeRaw, kUpdGhRaw, kUpdGhFastRaw };
     for (int i = 0; i < 3 && js.empty(); i++) {
         if (!urls[i] || !urls[i][0]) continue;
         js = HttpGet(urls[i]);
     }
+}
+static DWORD WINAPI UpdCheckProc(LPVOID p) {
+    bool manual = (p != NULL);
+    std::wstring js;
+    UpdLoadMeta(js);
     g_updRemoteBuild = 0;
     if (!js.empty()) {
         int b = UpdJInt(js, L"build");
@@ -2729,7 +2739,7 @@ static DWORD WINAPI UpdDlProc(LPVOID) {
     }
     g_updPct = ok ? 100 : -1;
     HWND h = FindWindowW(L"DajuDesktopPetWnd", NULL);
-    if (h) PostMessageW(h, WM_APP_UPDDONE, ok ? 1 : 0, 0);
+    if (h && !g_updTestMode) PostMessageW(h, WM_APP_UPDDONE, ok ? 1 : 0, 0);
     return 0;
 }
 
@@ -2761,11 +2771,7 @@ static DWORD WINAPI UpdAutoProc(LPVOID) {
 // 用来在不点界面的情况下验证"三条通道能不能拿到 version.json、字段解析对不对"。
 static DWORD WINAPI UpdTestProc(LPVOID) {
     std::wstring js;
-    const wchar_t* urls[3] = { kUpdGiteeRaw, kUpdGhRaw, kUpdGhFastRaw };
-    for (int i = 0; i < 3 && js.empty(); i++) {
-        if (!urls[i] || !urls[i][0]) continue;
-        js = HttpGet(urls[i]);
-    }
+    UpdLoadMeta(js);
     std::wstring out;
     if (js.empty()) {
         out = L"fetch=FAIL\r\n";
@@ -2780,6 +2786,35 @@ static DWORD WINAPI UpdTestProc(LPVOID) {
         out += std::wstring(L"need_update=") + ((UpdJInt(js, L"build") > kAppBuild) ? L"yes" : L"no") + L"\r\n";
     }
     WriteUtf8File(DP(L"upd_test.txt"), out);
+    HWND h = FindWindowW(L"DajuDesktopPetWnd", NULL);
+    if (h) PostMessageW(h, WM_APP_QUIT, 0, 0);
+    return 0;
+}
+// 下载自检（--upd-dl-test）：按元数据里的 exe_url 真下一遍并校验 SHA256，
+// 结果写 upd_dl_test.txt，不做替换、不弹窗（自检模式下 UpdDlProc 也不发界面消息）。
+static DWORD WINAPI UpdDlTestProc(LPVOID) {
+    std::wstring js;
+    UpdLoadMeta(js);
+    std::wstring out;
+    if (js.empty()) {
+        out = L"fetch=FAIL\r\n";
+    } else {
+        g_updExeUrl = UpdJStr(js, L"exe_url");
+        g_updExeSha = UpdJStr(js, L"exe_sha256");
+        UpdDlProc(NULL);
+        std::wstring p = DP(L"update\\") + L"Daju_new.exe";
+        WIN32_FILE_ATTRIBUTE_DATA fa; ZeroMemory(&fa, sizeof(fa));
+        bool has = GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fa) != FALSE;
+        std::wstring sha = has ? Sha256Hex(p) : L"";
+        out = L"url=" + g_updExeUrl + L"\r\n";
+        out += L"expect_sha=" + g_updExeSha + L"\r\n";
+        out += L"got_sha=" + sha + L"\r\n";
+        out += L"size=" + std::to_wstring(has ? fa.nFileSizeLow : 0) + L"\r\n";
+        out += std::wstring(L"sha_match=") +
+               ((!sha.empty() && !g_updExeSha.empty() && _wcsicmp(sha.c_str(), g_updExeSha.c_str()) == 0) ? L"yes" : L"no")
+               + L"\r\n";
+    }
+    WriteUtf8File(DP(L"upd_dl_test.txt"), out);
     HWND h = FindWindowW(L"DajuDesktopPetWnd", NULL);
     if (h) PostMessageW(h, WM_APP_QUIT, 0, 0);
     return 0;
@@ -17715,6 +17750,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     bool wantOverview = (argline.find(L"--overview") != std::wstring::npos); // 今日总览（并 dump 一份文本便于自检）
     bool wantBrowse = (argline.find(L"--browse") != std::wstring::npos);     // 直接开大橘浏览器（桌面快捷方式）
     bool wantUpdTest = (argline.find(L"--upd-test") != std::wstring::npos);  // 在线更新自检：写 upd_test.txt 后退出
+    bool wantUpdDl   = (argline.find(L"--upd-dl-test") != std::wstring::npos); // 下载+校验自检：写 upd_dl_test.txt 后退出
     // --import "包路径" 直接导入（跳过选文件对话框，命令行/自检用）
     std::wstring importPath;
     size_t ip = argline.find(L"--import");
@@ -17911,6 +17947,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     PostMessageW(hwnd, WM_APP_BOOTDEFER, 0, 0);
     {   // 在线更新：启动 40 秒后自动查一次（只打气泡，不弹窗；手动点才问是否下载）
         HANDLE th = CreateThread(NULL, 0, UpdAutoProc, NULL, 0, NULL);
+        if (th) CloseHandle(th);
+    }
+    if (wantUpdTest || wantUpdDl) g_updTestMode = 1;
+    if (wantUpdDl) {
+        HANDLE th = CreateThread(NULL, 0, UpdDlTestProc, NULL, 0, NULL);
         if (th) CloseHandle(th);
     }
     if (wantUpdTest) {   // 自检：立刻跑一次取元数据，写文件后退出
