@@ -2868,6 +2868,10 @@ static void UpdApplyAndRestart() {
     t += L"if exist \"" + neu + L"\" move /y \"" + neu + L"\" \"" + exe + L"\" >nul 2>&1\r\n";
     t += L"if exist \"" + exe + L"\" goto run\r\n";
     t += L"if exist \"" + old + L"\" move /y \"" + old + L"\" \"" + exe + L"\" >nul 2>&1\r\n";
+    // 替换和回滚都没成（比如目录无写权限 / 杀软锁文件）：留个失败标记，下次启动让大橘自己说出来，
+    // 否则 .bat 是隐藏窗口跑的，用户只会发现「点了更新没反应」。
+    std::wstring failMark = DP(L"update\\apply_fail.txt");
+    t += L"if not exist \"" + exe + L"\" echo %date% %time%>>\"" + failMark + L"\"\r\n";
     t += L":run\r\n";
     t += L"if exist \"" + exe + L"\" start \"\" \"" + exe + L"\"\r\n";
     t += L"del /f /q \"%~f0\"\r\n";
@@ -6341,6 +6345,19 @@ static void OnTick(HWND hwnd) {
     // 温度/网速/内存/CPU 变化很慢，10 秒一次完全够用，把 WMI 开销摊薄 10 倍。
     if (!g_crashRecallShown && !g_crashRecall.empty() && g_bubbleT <= 0 && GetTickCount64() - g_appStartTick > 2000) {
         ShowBubble(g_crashRecall, 600); g_crashRecallShown = true;   // 等问候/天气气泡让位后再播崩点自愈提示
+    }
+    // 上次自动更新失败（.bat 里替换和回滚都没成）：启动后说一声，别让用户以为「点了没反应」。
+    {
+        static bool updFailChecked = false;
+        if (!updFailChecked && GetTickCount64() - g_appStartTick > 3000) {
+            updFailChecked = true;
+            std::wstring mk = DP(L"update\\apply_fail.txt");
+            if (GetFileAttributesW(mk.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                DeleteFileW(mk.c_str());
+                LogEvent(L"update: 上次替换失败、已回滚旧版（apply_fail.txt）");
+                ShowBubble(L"上次更新没换成，已经退回旧版本；可以再点一次检查更新重试", 400);
+            }
+        }
     }
     if (g_crashHits > 0 && !g_crashHitsCleared && GetTickCount64() - g_appStartTick > 300000) {
         g_crashHitsCleared = true; g_crashHits = 0; CrashSetInt(L"Hits", 0);   // 本次活了 5 分钟，清计数
