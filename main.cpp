@@ -2912,7 +2912,11 @@ static void UpdOnResult(bool manual) {
     }
     std::wstring body = L"发现新版本：" + nm + L"（" + g_updRemoteSeq + L"）\n";
     if (!g_updNotes.empty()) body += L"\n更新内容：\n" + g_updNotes + L"\n";
-    body += L"\n现在下载并更新吗？只下 4MB 左右的新程序，数据都会保留。";
+    // 有增量才写「只下 4MB」；只有整包时照实说，别让用户以为点一下就装完了
+    if (g_updExeUrl.empty() && g_updExeSha.empty())
+        body += L"\n现在去下载页手动更新吗？这次只有整包，文件比较大。";
+    else
+        body += L"\n现在下载并更新吗？只下 4MB 左右的新程序，数据都会保留。";
     if (MessageBoxW(g_hwnd, body.c_str(), L"大橘更新", MB_YESNO | MB_ICONQUESTION) == IDYES) {
         if (g_updExeUrl.empty() && g_updExeSha.empty()) {
             if (MessageBoxW(g_hwnd, L"这次更新需要整包安装，改去下载页手动更新吗？", L"大橘更新",
