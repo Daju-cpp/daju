@@ -2776,6 +2776,15 @@ static void UpdStartDownload() {
 static DWORD WINAPI UpdAutoProc(LPVOID) {
     Sleep(40000);
     if (g_updTestMode) return 0;   // 自检进程里不跑自动检查，免得和自检线程抢同一批全局变量
+    // 替换成功后 .bat 会把旧版留成 Daju.old.exe 当回滚用；新版能跑到 40 秒说明没崩，
+    // 这时候再把 4MB 的旧 exe 删掉，免得用户机器上一直躺一个残包。
+    {
+        std::wstring old = g_baseDir + L"Daju.old.exe";
+        DWORD attr = GetFileAttributesW(old.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES) {
+            if (DeleteFileW(old.c_str())) LogEvent(L"update: 新版已稳定运行，删掉 Daju.old.exe");
+        }
+    }
     UpdStartCheck(false);
     return 0;
 }
