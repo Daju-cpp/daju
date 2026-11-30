@@ -17042,6 +17042,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // 首次启动弹三屏引导（自检/带参数启动时跳过，免得挡截图）
             if (g_bootGuide) PostMessageW(hwnd, WM_APP_GUIDE, 0, 0);
             if (g_selfHomeTest) {
+                g_homeMax = true;              // 自检一律按大面板尺寸，避免沿用上次的小菜单状态
                 CreateHomeSheet();
                 CreateThread(NULL, 0, +[](LPVOID)->DWORD {
                     Sleep(9000);
