@@ -2786,6 +2786,13 @@ static DWORD WINAPI UpdAutoProc(LPVOID) {
         }
     }
     UpdStartCheck(false);
+    // 大橘常年挂机不关，只在启动时查一次的话，装完就永远看不到后面的热修。
+    // 所以之后每隔一段时间再静默查一次（只打托盘气泡，不弹窗、不下载）。
+    for (;;) {
+        Sleep(1000u * 60u);   // TEMP-TEST 60 秒周期，测完改回 6 小时
+        if (g_updTestMode) return 0;
+        UpdStartCheck(false);
+    }
     return 0;
 }
 // 新旧判断的唯一口径：build 大即升；build 相等则 seq 字符串大（同格式 YYMMDD-N，字典序即时间序）即升。
