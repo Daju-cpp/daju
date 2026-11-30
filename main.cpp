@@ -405,6 +405,7 @@ static std::wstring g_npuName;          // 检测到的 NPU 名称（空=未检�
 // 启动参数与「延后到消息循环之后再做」的一次性动作
 static std::wstring g_bootFeedPath;
 static bool g_bootCrashTest = false;
+static bool g_bootGuide = false;           // 首启引导：wWinMain 里算好，延期段再弹
 static bool g_bootBrowse = false;      // --browse 首次启动直接开浏览器面板
 static bool g_bootDeferDone = false;
 // GPU：按适配器（LUID）分别统计，每块显卡一行
@@ -485,6 +486,7 @@ static int g_weatherLastHour = -1;      // 上次播报的小时（-1=首次立�
 #define WM_APP_MAILTRANS  (WM_APP + 21)  // 邮件翻译完成（wParam=1 成功 / 0 失败，lParam=new std::wstring）
 #define WM_APP_UPDATE     (WM_APP + 22)  // 在线更新：检查结果回到界面线程（lParam: 0=自动 1=手动触发）
 #define WM_APP_UPDDONE    (WM_APP + 23)  // 在线更新：exe 下载+校验完成（wParam: 1=成功 0=失败）
+#define WM_APP_GUIDE      (WM_APP + 24)  // 首启引导：等主窗起来后再弹卡片
 static HWND g_weatherBar = NULL;        // 天气小条窗口
 static std::wstring g_barTemp, g_barHum, g_barUV, g_barDesc;   // 小条数据
 static std::vector<int> g_barHours, g_barTemps;                // 24 小时折线（整点小时 + 温度）
@@ -13152,6 +13154,161 @@ static LRESULT CALLBACK AgentAskProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+// ============================================================
+// 首启三屏引导：第一次打开时弹一张 3 页小卡片，讲清怎么用。
+// 独立窗口，不动主面板，也不改既有布局；点「开始使用」或「跳过」写注册表标记，之后不再出现。
+// ============================================================
+static HWND g_guideWnd = nullptr;
+static int  g_guidePage = 0;
+static bool GuideDoneRead() { return RegGetStrInt(L"GuideDone", 0) != 0; }
+
+static std::wstring GuideBody(int page) {
+    switch (page) {
+        case 0:
+            return L"我是大橘，从今天起住在你的桌面上。\n\n左键拖着我走，右键叫出小菜单；\n摸我的头会呼噜，太久不理我我会自己溜达。\n\n（这一页只出现一次，之后随时能在大面板里找回。）";
+        case 1:
+            return L"左键点我会展开大面板：上面是待办、番茄钟、天气和便签，\n下面一排是工具，「系统与安全」里有检查更新、清理和备份。\n\n桌面快捷方式里还有一个「大橘菜单」，不点我也能开。";
+        default:
+            return L"我的数据都在 data 目录，每天第一次启动会自己存一份快照，最多留 3 份。\n想搬去别的电脑：在大面板「数据与备份」里导出 zip，到新机器上导入就行。\n\n准备好了，开始用吧。";
+    }
+}
+static const wchar_t* kGuideTitles[3] = { L"第一次见面", L"怎么用我", L"数据与搬家" };
+
+static int GuideBtnAt(int mx, int my, int w, int h, double k) {
+    int by = h - (int)(58 * k);
+    int bh = (int)(38 * k);
+    if (my < by || my > by + bh) return -1;
+    if (mx >= (int)(24 * k) && mx <= (int)(24 * k) + (int)(96 * k)) return 0;              // 跳过
+    int pr = w - (int)(24 * k), pl = pr - (int)(150 * k);
+    if (mx >= pl && mx <= pr) return 1;                                                    // 下一页/开始使用
+    return -1;
+}
+
+static void GuidePaint(HWND hwnd, HDC dc) {
+    RECT rc; GetClientRect(hwnd, &rc);
+    double k = (double)GetDpiForWindow(hwnd) / 96.0; if (k <= 0) k = 1.0;
+    HBRUSH bg = CreateSolidBrush(RGB(255, 250, 244));
+    FillRect(dc, &rc, bg);
+    DeleteObject(bg);
+    SetBkMode(dc, TRANSPARENT);
+
+    HFONT fb = CreateFontW(-(int)(18 * k), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                           CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    HFONT fn = CreateFontW(-(int)(14 * k), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                           CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    HFONT old = (HFONT)SelectObject(dc, fb);
+    SetTextColor(dc, RGB(45, 35, 24));
+    RECT tr = { (int)(24 * k), (int)(16 * k), rc.right - (int)(90 * k), (int)(50 * k) };
+    std::wstring title = std::wstring(L"大橘 · ") + kGuideTitles[g_guidePage < 3 ? g_guidePage : 2];
+    DrawTextW(dc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    SelectObject(dc, fn);
+    SetTextColor(dc, RGB(150, 130, 110));
+    wchar_t pg[16]; swprintf(pg, 16, L"%d / 3", g_guidePage + 1);
+    RECT pr = { rc.right - (int)(80 * k), (int)(18 * k), rc.right - (int)(24 * k), (int)(48 * k) };
+    DrawTextW(dc, pg, -1, &pr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+    SetTextColor(dc, RGB(60, 48, 36));
+    RECT br = { (int)(24 * k), (int)(58 * k), rc.right - (int)(24 * k), rc.bottom - (int)(72 * k) };
+    DrawTextW(dc, GuideBody(g_guidePage).c_str(), -1, &br, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL);
+
+    int by = rc.bottom - (int)(58 * k), bh = (int)(38 * k);
+    // 跳过（次要）
+    RECT sr = { (int)(24 * k), by, (int)(24 * k) + (int)(96 * k), by + bh };
+    HBRUSH sb = CreateSolidBrush(RGB(246, 238, 228));
+    HPEN sp = CreatePen(PS_SOLID, 1, RGB(232, 216, 198));
+    HBRUSH ob = (HBRUSH)SelectObject(dc, sb); HPEN op = (HPEN)SelectObject(dc, sp);
+    RoundRect(dc, sr.left, sr.top, sr.right, sr.bottom, (int)(12 * k), (int)(12 * k));
+    SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(sb); DeleteObject(sp);
+    SetTextColor(dc, RGB(140, 116, 94));
+    DrawTextW(dc, L"跳过", -1, &sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    // 主按钮
+    int prr = rc.right - (int)(24 * k), pll = prr - (int)(150 * k);
+    RECT nr = { pll, by, prr, by + bh };
+    HBRUSH nb = CreateSolidBrush(RGB(235, 120, 60));
+    HPEN np = CreatePen(PS_SOLID, 1, RGB(235, 120, 60));
+    ob = (HBRUSH)SelectObject(dc, nb); op = (HPEN)SelectObject(dc, np);
+    RoundRect(dc, nr.left, nr.top, nr.right, nr.bottom, (int)(12 * k), (int)(12 * k));
+    SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(nb); DeleteObject(np);
+    SetTextColor(dc, RGB(255, 255, 255));
+    DrawTextW(dc, (g_guidePage >= 2) ? L"开始使用" : L"下一页", -1, &nr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    SelectObject(dc, old);
+    DeleteObject(fb);
+    DeleteObject(fn);
+}
+
+static LRESULT CALLBACK GuideProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE: {
+            RECT rc; GetClientRect(hwnd, &rc);
+            if (rc.right == 0) { rc.right = 500; rc.bottom = 330; }
+            SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, rc.right + 1, rc.bottom + 1, 20, 20), TRUE);
+            return 0;
+        }
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hwnd, &ps);
+            GuidePaint(hwnd, dc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_ERASEBKGND: return 1;
+        case WM_LBUTTONUP: {
+            RECT rc; GetClientRect(hwnd, &rc);
+            double k = (double)GetDpiForWindow(hwnd) / 96.0; if (k <= 0) k = 1.0;
+            int b = GuideBtnAt(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), rc.right, rc.bottom, k);
+            if (b == 0) {                                     // 跳过：同样写标记，用户明确表示不想看
+                RegSetStrInt(L"GuideDone", 1);
+                DestroyWindow(hwnd);
+            } else if (b == 1) {
+                if (g_guidePage >= 2) { RegSetStrInt(L"GuideDone", 1); DestroyWindow(hwnd); }
+                else { g_guidePage++; InvalidateRect(hwnd, NULL, TRUE); }
+            }
+            return 0;
+        }
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE) { RegSetStrInt(L"GuideDone", 1); DestroyWindow(hwnd); }
+            return 0;
+        case WM_DESTROY:
+            if (g_guideWnd == hwnd) g_guideWnd = nullptr;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void GuideShow() {
+    if (g_guideWnd && IsWindow(g_guideWnd)) return;
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSEXW wc = { sizeof(wc) };
+        wc.lpfnWndProc = GuideProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)GetStockObject(NULL_BRUSH);
+        wc.lpszClassName = L"DajuGuideWnd";
+        RegisterClassExW(&wc);
+        reg = true;
+    }
+    UINT dpi = g_hwnd ? GetDpiForWindow(g_hwnd) : 96;
+    if (!dpi) dpi = 96;
+    double k = (double)dpi / 96.0;
+    int w = (int)(500 * k), h = (int)(330 * k);
+    RECT wa = { 0, 0, 1920, 1080 };
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int cx = wa.left + ((wa.right - wa.left) - w) / 2;
+    int cy = wa.top + ((wa.bottom - wa.top) - h) / 2;
+    g_guidePage = 0;
+    g_guideWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"DajuGuideWnd", L"大橘 · 第一次见面",
+                                 WS_POPUP, cx, cy, w, h, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (g_guideWnd) {
+        ShowWindow(g_guideWnd, SW_SHOW);
+        SetForegroundWindow(g_guideWnd);
+        SetFocus(g_guideWnd);
+        LogEvent(L"guide: 首启引导已弹出");
+    }
+}
+
 static void AgentAskCb(int act, const wchar_t* name, const wchar_t* detail, void*) {
     g_agentAskAct = act;
     g_agentAskName = name ? name : L"操作";
@@ -16870,6 +17027,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             TodoMiniRefresh();
             if (g_remindWnd && IsWindow(g_remindWnd)) { RemindCompute(); PaintRemind(g_remindWnd); }
             BootMark(L"defer_done");
+            // 首次启动弹三屏引导（自检/带参数启动时跳过，免得挡截图）
+            if (g_bootGuide) PostMessageW(hwnd, WM_APP_GUIDE, 0, 0);
             return 0;
         }
         case WM_DPICHANGED:   // 系统缩放比例动态变更 → 重绘本体动画，避免旧 DPI 图像残留/错位
@@ -17005,6 +17164,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_APP_UPDDONE:                   // 在线更新：下载+校验完成（wp=1 成功）
             UpdOnDownloaded(wp != 0);
+            return 0;
+        case WM_APP_GUIDE:
+            GuideShow();
             return 0;
         case WM_APP_MAILTRANS: {               // 邮件翻译完成：只在这里写 g_mailTransRaw，避免跨线程写串
             std::wstring* out = (std::wstring*)lp;
@@ -17855,6 +18017,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     bool crashTest = (argline.find(L"--crash-test") != std::wstring::npos);
     g_bootFeedPath = feedPath;                 // 交给消息循环起来之后的延期段
     g_bootCrashTest = crashTest;
+    g_bootGuide = !GuideDoneRead() && !crashTest && !wantUpdTest && !wantUpdDl && !wantUpdApply
+                  && importPath.empty() && skinImportPath.empty() && !wantMenu && !wantClip
+                  && !wantSummary && !wantPocket && !wantOverview && !wantBrowse;
     g_bootBrowse = wantBrowse;                 // --browse 首次启动也开浏览器面板
     // 单实例互斥：全局命名互斥，已有实例则把本次请求转交给它并退出，
     // 保证桌面永远只有一只大橘，番茄钟/投喂等状态天然一致
