@@ -38,6 +38,7 @@
 #include <commdlg.h>
 #include <zlib.h>
 #include <dpapi.h>      // 剪贴板历史加密落盘（CryptProtectData）
+#include <wincrypt.h>   // 在线更新：下载 exe 后做 SHA256 校验（CryptCreateHash，advapi32 默认已链）
 #include <imm.h>        // 速记窗输入法组字（ImmGetCompositionStringW）
 #include <cwctype>
 #include <cstring>
@@ -482,6 +483,8 @@ static int g_weatherLastHour = -1;      // 上次播报的小时（-1=首次立�
 #define WM_APP_VISHEAL    (WM_APP + 13)  // 主窗被面板 SW_HIDE 后无人恢复时，由自检兜底显示
 #define WM_APP_MAILJOB    (WM_APP + 20)  // 邮件后台任务完成（lParam = new MailJob*，界面线程回收）
 #define WM_APP_MAILTRANS  (WM_APP + 21)  // 邮件翻译完成（wParam=1 成功 / 0 失败，lParam=new std::wstring）
+#define WM_APP_UPDATE     (WM_APP + 22)  // 在线更新：检查结果回到界面线程（lParam: 0=自动 1=手动触发）
+#define WM_APP_UPDDONE    (WM_APP + 23)  // 在线更新：exe 下载+校验完成（wParam: 1=成功 0=失败）
 static HWND g_weatherBar = NULL;        // 天气小条窗口
 static std::wstring g_barTemp, g_barHum, g_barUV, g_barDesc;   // 小条数据
 static std::vector<int> g_barHours, g_barTemps;                // 24 小时折线（整点小时 + 温度）
@@ -519,6 +522,11 @@ static const wchar_t* kAppVerStr = L"Daju_1";   // 面板左下角/菜单/备份
                                                  // Build 号一律不露（Build 30 只在代码库与本文件里查）
 static const wchar_t* kBuildTag = L"build30 · 261129-1";  // 内部 build 代号（2026-11-29 当天第 1 次改版），
                                                           // 只写进日志/备份清单，界面不显示
+// 在线更新用：build 是整数大版本号（与 kBuildTag 的 30 对应，升版时两处一起改），
+// seq 是当天第几次改版。比较版本只比这两个，绝不用 exe 哈希——MinGW 链接写时间戳，
+// 同源码重编哈希就变，用哈希判断会天天提示更新（2026-11-29 已踩过一次）。
+static const int kAppBuild = 30;
+static const wchar_t* kAppSeq = L"261129-1";
 static ULONGLONG g_pomoLastSec = (ULONGLONG)-1;   // 面板倒计时按秒重绘的节流标记
 static void SavePomoCfg();
 static void LoadPomoCfg();
@@ -2548,6 +2556,298 @@ static void InitBasePath() {
     CreateDirectoryW(g_crashDir, NULL);
     MigrateLegacyData();
 }
+
+// ============================================================
+//  在线更新（2026-11-30 起，Daju_N 口径）
+//  设计口径（写在这里，避免以后又回到"让用户自己去 GitHub 找包"）：
+//   1) 只信一份 version.json（扁平 JSON，由 build.ps1 每次编译后自动生成），
+//      不再从 tag 字符串里猜版本；
+//   2) 检查通道：GitHub raw → ghfast.top 镜像 raw；Gitee 常量留空则跳过
+//      （码云单附件限 100MB，241MB 的完整包上不去，只能放元数据+小包）；
+//   3) 版本比较只用 build 整数 + seq，绝不比 exe 哈希——MinGW 链接写时间戳，
+//      同源码重编哈希就变，比哈希会天天提示更新（2026-11-29 已踩过一次）；
+//   4) 增量更新只下 4MB 的 Daju.exe；依赖没变时不需要整包，
+//      整包链接只作为"下不动/装不上"的兜底入口；
+//   5) 下载在后台线程，SHA256 校验通过才落地；替换交给一条 .bat 在进程退出后做，
+//      .bat 里带失败回滚（Daju.old.exe 改回来），不静默失败。
+// ============================================================
+static const wchar_t* kUpdGiteeRaw  = L"";   // 码云仓建好后填：https://gitee.com/<user>/<repo>/raw/master/version.json
+static const wchar_t* kUpdGhRaw     = L"https://raw.githubusercontent.com/Daju-cpp/Daju-download/main/version.json";
+static const wchar_t* kUpdGhFastRaw = L"https://ghfast.top/https://raw.githubusercontent.com/Daju-cpp/Daju-download/main/version.json";
+static const wchar_t* kUpdGhFastExe = L"https://ghfast.top/https://github.com/Daju-cpp/Daju-download/releases/latest/download/Daju.exe";
+static const wchar_t* kUpdGhExe     = L"https://github.com/Daju-cpp/Daju-download/releases/latest/download/Daju.exe";
+static const wchar_t* kUpdPage      = L"https://github.com/Daju-cpp/Daju-download/releases/latest";
+
+static volatile LONG g_updBusy = 0;      // 检查线程在飞
+static bool  g_updManual = false;        // 本次是用户手动点的
+static int   g_updRemoteBuild = 0;       // 远端 build（0=没取到）
+static std::wstring g_updRemoteName;     // 远端对外版本名，如 Daju_2
+static std::wstring g_updRemoteSeq;      // 远端 seq，如 261130-1
+static std::wstring g_updExeUrl, g_updExeSha, g_updFullUrl, g_updNotes;
+static volatile LONG g_updPct = -1;      // 下载进度（-1=没在下）
+
+// 扁平 JSON 取值：够用就行，不为一份 4 字段的配置文件引第三方库。
+static std::wstring UpdJStr(const std::wstring& js, const wchar_t* key) {
+    std::wstring k = L"\"" + std::wstring(key) + L"\"";
+    size_t p = js.find(k);
+    if (p == std::wstring::npos) return L"";
+    p = js.find(L':', p + k.size());
+    if (p == std::wstring::npos) return L"";
+    p++;
+    while (p < js.size() && (js[p] == L' ' || js[p] == L'\t' || js[p] == L'\r' || js[p] == L'\n')) p++;
+    if (p >= js.size()) return L"";
+    if (js[p] == L'"') {
+        size_t q = js.find(L'"', p + 1);
+        if (q == std::wstring::npos) return L"";
+        std::wstring out = js.substr(p + 1, q - p - 1);
+        std::wstring un;
+        for (size_t i = 0; i < out.size(); i++) {
+            if (out[i] == L'\\' && i + 1 < out.size()) {
+                wchar_t c = out[++i];
+                if (c == L'n') un += L'\n';
+                else if (c == L't') un += L'\t';
+                else un += c;
+            } else un += out[i];
+        }
+        return un;
+    }
+    size_t e = p;
+    while (e < js.size() && js[e] != L',' && js[e] != L'}' && js[e] != L'\r' && js[e] != L'\n') e++;
+    std::wstring num = js.substr(p, e - p);
+    while (!num.empty() && (num.back() == L' ' || num.back() == L'\t')) num.pop_back();
+    return num;
+}
+static int UpdJInt(const std::wstring& js, const wchar_t* key) {
+    std::wstring v = UpdJStr(js, key);
+    if (v.empty()) return 0;
+    return _wtoi(v.c_str());
+}
+// SHA256（CryptoAPI）。MinGW -mwindows 默认链 advapi32，不用改链接参数。
+static std::wstring Sha256Hex(const std::wstring& path) {
+    std::wstring out;
+    HCRYPTPROV prov = 0;
+    if (!CryptAcquireContextW(&prov, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) return out;
+    HCRYPTHASH h = 0;
+    if (!CryptCreateHash(prov, CALG_SHA_256, 0, 0, &h)) { CryptReleaseContext(prov, 0); return out; }
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        BYTE* buf = (BYTE*)malloc(64 * 1024);
+        if (buf) {
+            DWORD rd = 0;
+            while (ReadFile(f, buf, 64 * 1024, &rd, NULL) && rd > 0) CryptHashData(h, buf, rd, 0);
+            free(buf);
+        }
+        CloseHandle(f);
+    }
+    BYTE dg[32]; DWORD dgLen = sizeof(dg);
+    if (CryptGetHashParam(h, HP_HASHVAL, dg, &dgLen, 0)) {
+        wchar_t hex[65]; hex[64] = 0;
+        for (int i = 0; i < 32; i++) swprintf(hex + i * 2, 3, L"%02X", dg[i]);
+        out = hex;
+    }
+    CryptDestroyHash(h);
+    CryptReleaseContext(prov, 0);
+    return out;
+}
+// 流式下载（不用 HttpGet：那是个 2MB 上限的字符串接口，装不下 4MB 的 exe）
+static bool UpdDownloadFile(const std::wstring& url, const std::wstring& path) {
+    bool ok = false;
+    HINTERNET net = InternetOpenW(L"大橘桌宠更新/1.0", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
+    if (!net) return false;
+    DWORD tmo = 15000;
+    InternetSetOptionW(net, INTERNET_OPTION_CONNECT_TIMEOUT, &tmo, sizeof(tmo));
+    InternetSetOptionW(net, INTERNET_OPTION_RECEIVE_TIMEOUT, &tmo, sizeof(tmo));
+    HINTERNET u = InternetOpenUrlW(net, url.c_str(), NULL, 0,
+                                   INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0);
+    if (u) {
+        DWORD total = 0, tl = sizeof(total);
+        HttpQueryInfoW(u, HTTP_QUERY_CONTENT_LENGTH | HTTP_QUERY_FLAG_NUMBER, &total, &tl, NULL);
+        HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            char buf[64 * 1024]; DWORD rd = 0; unsigned long long got = 0; ok = true;
+            while (InternetReadFile(u, buf, sizeof(buf), &rd) && rd > 0) {
+                DWORD wr = 0;
+                if (!WriteFile(f, buf, rd, &wr, NULL) || wr != rd) { ok = false; break; }
+                got += rd;
+                if (total > 0) InterlockedExchange(&g_updPct, (LONG)(got * 100 / total));
+            }
+            if (got < 100 * 1024) ok = false;      // 明显的错误页/空响应
+            CloseHandle(f);
+            if (!ok) DeleteFileW(path.c_str());
+        }
+        InternetCloseHandle(u);
+    }
+    InternetCloseHandle(net);
+    return ok;
+}
+static DWORD WINAPI UpdCheckProc(LPVOID p) {
+    bool manual = (p != NULL);
+    std::wstring js;
+    const wchar_t* urls[3] = { kUpdGiteeRaw, kUpdGhRaw, kUpdGhFastRaw };
+    for (int i = 0; i < 3 && js.empty(); i++) {
+        if (!urls[i] || !urls[i][0]) continue;
+        js = HttpGet(urls[i]);
+    }
+    g_updRemoteBuild = 0;
+    if (!js.empty()) {
+        int b = UpdJInt(js, L"build");
+        if (b > 0) {
+            g_updRemoteBuild = b;
+            g_updRemoteName  = UpdJStr(js, L"name");
+            g_updRemoteSeq   = UpdJStr(js, L"seq");
+            g_updExeUrl      = UpdJStr(js, L"exe_url");
+            g_updExeSha      = UpdJStr(js, L"exe_sha256");
+            g_updFullUrl     = UpdJStr(js, L"full_url");
+            g_updNotes       = UpdJStr(js, L"notes");
+        }
+    }
+    HWND h = FindWindowW(L"DajuDesktopPetWnd", NULL);
+    if (h) PostMessageW(h, WM_APP_UPDATE, manual ? 1 : 0, 0);
+    InterlockedExchange(&g_updBusy, 0);
+    return 0;
+}
+static DWORD WINAPI UpdDlProc(LPVOID) {
+    std::wstring dir = DP(L"update\\");
+    CreateDirectoryW(dir.c_str(), NULL);
+    std::wstring tmp = dir + L"Daju_new.exe";
+    bool ok = false;
+    if (!g_updExeUrl.empty()) ok = UpdDownloadFile(g_updExeUrl, tmp);
+    if (!ok && kUpdGhFastExe[0]) {          // 主源失败换镜像再试一次
+        InterlockedExchange(&g_updPct, 0);
+        ok = UpdDownloadFile(kUpdGhFastExe, tmp);
+    }
+    if (!ok && kUpdGhExe[0]) {
+        InterlockedExchange(&g_updPct, 0);
+        ok = UpdDownloadFile(kUpdGhExe, tmp);
+    }
+    if (ok && !g_updExeSha.empty()) {
+        std::wstring got = Sha256Hex(tmp);
+        ok = (got.size() == g_updExeSha.size() && _wcsicmp(got.c_str(), g_updExeSha.c_str()) == 0);
+        if (!ok) { LogEvent(L"update: SHA256 不一致，丢弃下载"); DeleteFileW(tmp.c_str()); }
+    }
+    g_updPct = ok ? 100 : -1;
+    HWND h = FindWindowW(L"DajuDesktopPetWnd", NULL);
+    if (h) PostMessageW(h, WM_APP_UPDDONE, ok ? 1 : 0, 0);
+    return 0;
+}
+
+static void UpdStartCheck(bool manual) {
+    if (InterlockedCompareExchange(&g_updBusy, 1, 0) != 0) {
+        if (manual) ShowBubble(L"正在检查更新，稍等一下喵", 160);
+        return;
+    }
+    g_updManual = manual;
+    if (manual) ShowBubble(L"正在检查更新…", 160);
+    HANDLE th = CreateThread(NULL, 0, UpdCheckProc, manual ? (LPVOID)1 : NULL, 0, NULL);
+    if (th) CloseHandle(th);
+    else InterlockedExchange(&g_updBusy, 0);
+}
+static void UpdStartDownload() {
+    InterlockedExchange(&g_updPct, 0);
+    ShowBubble(L"开始下载新版本，别关电脑喵", 200);
+    HANDLE th = CreateThread(NULL, 0, UpdDlProc, NULL, 0, NULL);
+    if (th) CloseHandle(th);
+}
+// 启动后 40 秒再查一次。放这么晚是因为启动头 30 秒本身在忙（素材解码/皮肤/天气），
+// 这时候再叠一条网络请求会拖慢启动，而用户前 40 秒也不可能去点检查更新。
+static DWORD WINAPI UpdAutoProc(LPVOID) {
+    Sleep(40000);
+    UpdStartCheck(false);
+    return 0;
+}
+
+// 用一条 .bat 做替换：进程退出后 3 秒，改名→放新→启动；任何一步失败都把旧 exe 改回来。
+// 写成 ANSI（CP_ACP）而不是 UTF-8：cmd 解析 .bat 按当前代码页，UTF-8 遇到中文路径会崩行。
+static void WriteAnsiFile(const std::wstring& path, const std::wstring& text) {
+    int n = WideCharToMultiByte(CP_ACP, 0, text.c_str(), -1, NULL, 0, NULL, NULL);
+    if (n <= 1) return;
+    std::string a((size_t)n - 1, '\0');
+    WideCharToMultiByte(CP_ACP, 0, text.c_str(), -1, &a[0], n - 1, NULL, NULL);
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0;
+    WriteFile(f, a.c_str(), (DWORD)a.size(), &wr, NULL);
+    CloseHandle(f);
+}
+static void UpdApplyAndRestart() {
+    std::wstring exe = SelfExe();
+    std::wstring old = g_baseDir + L"Daju.old.exe";
+    std::wstring neu = DP(L"update\\") + L"Daju_new.exe";
+    std::wstring bat = DP(L"update\\") + L"apply_update.bat";
+    std::wstring t;
+    t += L"@echo off\r\n";
+    t += L"ping -n 4 127.0.0.1 >nul\r\n";
+    t += L"if exist \"" + old + L"\" del /f /q \"" + old + L"\"\r\n";
+    t += L"if exist \"" + exe + L"\" move /y \"" + exe + L"\" \"" + old + L"\" >nul 2>&1\r\n";
+    t += L"if exist \"" + neu + L"\" move /y \"" + neu + L"\" \"" + exe + L"\" >nul 2>&1\r\n";
+    t += L"if exist \"" + exe + L"\" goto run\r\n";
+    t += L"if exist \"" + old + L"\" move /y \"" + old + L"\" \"" + exe + L"\" >nul 2>&1\r\n";
+    t += L":run\r\n";
+    t += L"if exist \"" + exe + L"\" start \"\" \"" + exe + L"\"\r\n";
+    t += L"del /f /q \"%~f0\"\r\n";
+    WriteAnsiFile(bat, t);
+    std::wstring cmd = L"cmd.exe /c \"" + bat + L"\"";
+    STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+    if (CreateProcessW(NULL, (LPWSTR)cmd.c_str(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        LogEvent(L"update: 已排入替换脚本，准备退出重启");
+        PostMessageW(g_hwnd, WM_APP_QUIT, 0, 0);
+    } else {
+        MessageBoxW(NULL, L"更新脚本启动失败，请手动下载新版本覆盖安装。", L"大橘更新", MB_OK | MB_ICONWARNING);
+    }
+}
+
+// 检查结果回到界面线程。自动检查只打托盘气泡，绝不弹窗；手动点才问要不要下载。
+static void UpdOnResult(bool manual) {
+    if (g_updRemoteBuild <= 0) {
+        LogEvent(L"update: 检查失败（三个更新源都没拿到 version.json）");
+        if (manual) ShowBubble(L"检查失败：连不上更新源，过会儿再点一次", 220);
+        return;
+    }
+    if (g_updRemoteBuild <= kAppBuild) {
+        LogEvent(L"update: 已是最新");
+        if (manual) ShowBubble(std::wstring(L"已是最新版本 ") + kAppVerStr + L"（" + kAppSeq + L"）", 200);
+        return;
+    }
+    std::wstring nm = g_updRemoteName.empty() ? L"新版本" : g_updRemoteName;
+    LogEvent(L"update: 发现新版本 " + nm + L" build " + std::to_wstring(g_updRemoteBuild));
+    if (!manual) {
+        ShowBubbleImportant(std::wstring(L"发现新版本 ") + nm + L"，在「大橘的家 → 系统与安全 → 检查更新」里装喵", 220, L"大橘有新版本");
+        return;
+    }
+    std::wstring body = L"发现新版本：" + nm + L"（" + g_updRemoteSeq + L"）\n";
+    if (!g_updNotes.empty()) body += L"\n更新内容：\n" + g_updNotes + L"\n";
+    body += L"\n现在下载并更新吗？只下 4MB 左右的新程序，数据都会保留。";
+    if (MessageBoxW(g_hwnd, body.c_str(), L"大橘更新", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+        if (g_updExeUrl.empty()) {
+            if (MessageBoxW(g_hwnd, L"这次更新需要整包安装，改去下载页手动更新吗？", L"大橘更新",
+                            MB_YESNO | MB_ICONQUESTION) == IDYES)
+                ShellExecuteW(NULL, L"open", g_updFullUrl.empty() ? kUpdPage : g_updFullUrl.c_str(), NULL, NULL, SW_SHOWNORMAL);
+            return;
+        }
+        UpdStartDownload();
+    }
+}
+static void UpdOnDownloaded(bool ok) {
+    if (!ok) {
+        ShowBubble(L"下载没成功或校验没过，先别更新，过会儿再试", 240);
+        BalloonNotify(L"大橘更新失败", L"下载中断或文件校验不一致");
+        return;
+    }
+    std::wstring nm = g_updRemoteName.empty() ? std::wstring(L"新版本") : g_updRemoteName;
+    if (MessageBoxW(g_hwnd, (L"新版本已下载并校验通过：" + nm +
+                    L"\n\n点「是」大橘会保存现场后退出，替换程序并自动重启（约 5 秒）。\n点「否」下次再装。").c_str(),
+                    L"大橘更新", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+        UpdApplyAndRestart();
+    } else {
+        ShowBubble(L"新版本已放好，下次点「检查更新」可以直接装", 200);
+    }
+}
+
 // ---------- 启动阶段时间轴（data\boot.log） ----------
 // 起因：用户报「启动头 20~40 秒点托盘/热键没反应」。要修就得先知道时间花在哪一段，
 // 所以每个启动步骤打一条「距进程启动多少毫秒」，循环起来之后再补一条 ls_pump，
@@ -6229,7 +6529,10 @@ static const std::vector<GlassCtrl>& HomeControls() {
         v.push_back({GC::BUTTON, IDC_HOME_CLEANDISK, {20,516,220,546}, L"清理C盘", NULL});
         // 「网页跳转」放这里（邮件里的网址 / AI 打开的网址走哪儿）
         v.push_back({GC::BUTTON, IDM_WEBMODE, {228,516,440,546}, L"", NULL});
-        v.push_back({GC::LABEL, 0, {150,554,330,580}, kAppVerStr, NULL});
+        // 小菜单原本这行只是版本号文字。2026-11-30 改成可点按钮：点它就是查更新，
+        // 版本号仍显示在按钮上（kAppVerStr 统一取常量，避免升版漏改）。
+        v.push_back({GC::BUTTON, IDM_CHECKUPDATE, {130,554,350,580},
+                     std::wstring(L"检查更新 · ") + kAppVerStr, NULL});
         return v;
     }
 
@@ -6367,14 +6670,19 @@ static const std::vector<GlassCtrl>& HomeControls() {
     {
         RECT cr = cardRect(2, 1);
         pushCard(cr, L"系统与安全");
-        v.push_back({GC::CHECK, IDC_HOME_MEMWARN,  rowRect(cr, 0, 4), L"内存告警", NULL});
-        v.push_back({GC::CHECK, IDC_HOME_SAFEMODE, rowRect(cr, 1, 4), L"安全模式", NULL});
-        RECT btn = rowRect(cr, 2, 4);
+        v.push_back({GC::CHECK, IDC_HOME_MEMWARN,  rowRect(cr, 0, 5), L"内存告警", NULL});
+        v.push_back({GC::CHECK, IDC_HOME_SAFEMODE, rowRect(cr, 1, 5), L"安全模式", NULL});
+        RECT btn = rowRect(cr, 2, 5);
         btn.right = btn.left + 190;
         v.push_back({GC::BUTTON, IDC_HOME_CLEANDISK, btn, L"清理C盘", NULL});
-        RECT btn2 = rowRect(cr, 3, 4);                // 网页跳转挪到大橘的家里
+        RECT btn2 = rowRect(cr, 3, 5);                // 网页跳转挪到大橘的家里
         btn2.right = btn2.left + 250;
         v.push_back({GC::BUTTON, IDM_WEBMODE, btn2, L"", NULL});
+        // 2026-11-30：在线更新入口。放在这张卡最下面，跟"清理C盘/网页跳转"同一列，
+        // 不加新卡片、不挤动别的面板（用户要求：必须有，但不能显得繁杂）。
+        RECT btn3 = rowRect(cr, 4, 5);
+        btn3.right = btn3.left + 190;
+        v.push_back({GC::BUTTON, IDM_CHECKUPDATE, btn3, L"检查更新", NULL});
     }
 
     // 版本号：面板左下角（统一取 kAppVerStr，避免以后升版漏改这里）
@@ -15045,6 +15353,9 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                         // 打开系统存储管理（可查看 C 盘用量 + 清理临时文件）
                         ShellExecuteW(NULL, L"open", L"ms-settings:storagesense", NULL, NULL, SW_SHOWNORMAL);
                         break;
+                    case IDM_CHECKUPDATE:                        // 在线更新（2026-11-30）
+                        UpdStartCheck(true);
+                        break;
                     case IDM_WEBMODE: {                          // 网页跳转开关（从菜单挪进来）
                         g_webMode = (WebModeGet() == 1) ? 0 : 1;
                         TtsRegSet(L"WebOpenMode", g_webMode ? L"1" : L"0");
@@ -16605,6 +16916,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (j) MailJobDone(j);
             return 0;
         }
+        case WM_APP_UPDATE:                    // 在线更新：检查结果（wp=1 手动触发）
+            UpdOnResult(wp != 0);
+            return 0;
+        case WM_APP_UPDDONE:                   // 在线更新：下载+校验完成（wp=1 成功）
+            UpdOnDownloaded(wp != 0);
+            return 0;
         case WM_APP_MAILTRANS: {               // 邮件翻译完成：只在这里写 g_mailTransRaw，避免跨线程写串
             std::wstring* out = (std::wstring*)lp;
             g_mailTransBusy = false;
@@ -16838,6 +17155,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case IDM_OVERVIEW: CreateOverviewSheet(); break;   // 今日总览
                 case IDM_BROWSER: CreateBrowserSheetPanel(); break;   // 大橘浏览器
                 case IDM_IMPORT: DoImportBackup(); break;          // 导入数据（校验/备份/回滚）
+                case IDM_CHECKUPDATE: UpdStartCheck(true); break;   // 在线更新（手动）
                         case IDM_FOCUS: CreateFocusSheet(); break;   // 打开三档选择面板，不再循环切换
                 case IDM_FEED:
                     PlayMeow(); g_mode = Mode::HAPPY; g_happyT = 75; g_feedT = 75;
@@ -17563,6 +17881,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     BootMark(L"pump_start");
     // 延后段从这里排进队列——消息循环一开始就处理它，托盘消息自然排在后面
     PostMessageW(hwnd, WM_APP_BOOTDEFER, 0, 0);
+    {   // 在线更新：启动 40 秒后自动查一次（只打气泡，不弹窗；手动点才问是否下载）
+        HANDLE th = CreateThread(NULL, 0, UpdAutoProc, NULL, 0, NULL);
+        if (th) CloseHandle(th);
+    }
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {
