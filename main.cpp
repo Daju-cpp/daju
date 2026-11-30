@@ -13251,14 +13251,28 @@ static void GuidePaint(HWND hwnd, HDC dc) {
     DeleteObject(fn);
 }
 
+static void GuideSetRgn(HWND hwnd) {
+    RECT rc; GetClientRect(hwnd, &rc);
+    if (rc.right <= 0 || rc.bottom <= 0) return;
+    double k = (double)GetDpiForWindow(hwnd) / 96.0; if (k <= 0) k = 1.0;
+    int r = (int)(20 * k);
+    SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, rc.right + 1, rc.bottom + 1, r, r), TRUE);
+}
+
 static LRESULT CALLBACK GuideProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             RECT rc; GetClientRect(hwnd, &rc);
             if (rc.right == 0) { rc.right = 500; rc.bottom = 330; }
-            SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, rc.right + 1, rc.bottom + 1, 20, 20), TRUE);
+            GuideSetRgn(hwnd);
             return 0;
         }
+        // DPI/尺寸变化后圆角区必须按新尺寸重建，否则 150% 缩放下右下角被裁掉
+        case WM_SIZE:
+        case WM_DPICHANGED:
+            GuideSetRgn(hwnd);
+            InvalidateRect(hwnd, NULL, TRUE);
+            return 0;
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC dc = BeginPaint(hwnd, &ps);
