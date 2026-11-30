@@ -1,7 +1,7 @@
 // ============================================================
 //  大橘 桌面宠物 Daju_1 · Build 30 (C++ / Win32 + GDI+)
 //  【版本口径】对外只显示 "Daju_1"（面板左下角、菜单、备份包、安装包）；Build 号
-//  （Build 30 · 261130-1）不对外露面，只写在 kBuildTag、boot.log 与仓库里可查。
+//  （Build 30 · 261130-2）不对外露面，只写在 kBuildTag、boot.log 与仓库里可查。
 //  改动来源以 _archive\builds 里的备份和《大橘更新史》为准，
 //  代码注释只写"为什么这样写"，不再逐条标注首次出现在哪一版。
 //  - 透明、置顶、无边框窗口；任务栏不显示图标（桌宠本体）
@@ -523,13 +523,13 @@ static HWND g_pomoWnd = NULL;
 static HWND g_overviewWnd = NULL;        // 今日总览面板
 static const wchar_t* kAppVerStr = L"Daju_1";   // 面板左下角/菜单/备份包共用。对外只显示这个，
                                                  // Build 号一律不露（Build 30 只在代码库与本文件里查）
-static const wchar_t* kBuildTag = L"build30 · 261130-1";  // 内部 build 代号（2026-11-30 当天第 1 次改版，小更新只加 seq 不升 build），
+static const wchar_t* kBuildTag = L"build30 · 261130-2";  // 内部 build 代号（2026-12-01 当天第 2 次改版，小更新只加 seq 不升 build），
                                                           // 只写进日志/备份清单，界面不显示
 // 在线更新用：build 是整数大版本号（与 kBuildTag 的 30 对应，升版时两处一起改），
 // seq 是当天第几次改版。比较版本只比这两个，绝不用 exe 哈希——MinGW 链接写时间戳，
 // 同源码重编哈希就变，用哈希判断会天天提示更新（2026-11-29 已踩过一次）。
 static const int kAppBuild = 30;
-static const wchar_t* kAppSeq = L"261130-1";
+static const wchar_t* kAppSeq = L"261130-2";
 static ULONGLONG g_pomoLastSec = (ULONGLONG)-1;   // 面板倒计时按秒重绘的节流标记
 static void SavePomoCfg();
 static void LoadPomoCfg();
@@ -2748,6 +2748,13 @@ static DWORD WINAPI UpdDlProc(LPVOID) {
     return 0;
 }
 
+// 自动检查的节流：GitHub 匿名接口是 60 次/小时/IP，用户频繁开关大橘会把额度打光，
+// 现象是「检查失败：连不上更新源」但网络其实是好的。所以记一个上次检查的绝对秒数，
+// 一小时内自动检查直接跳过；手动点「检查更新」不受这个限制。
+static const long long kUpdAutoMinGap = 60LL * 60LL;
+static std::wstring UpdStateRead(const std::wstring& path);
+static long long UpdLastSec();
+static void UpdLastSave(long long s);
 static void UpdStartCheck(bool manual) {
     if (InterlockedCompareExchange(&g_updBusy, 1, 0) != 0) {
         if (manual) ShowBubble(L"正在检查更新，稍等一下喵", 160);
@@ -2755,6 +2762,7 @@ static void UpdStartCheck(bool manual) {
     }
     g_updManual = manual;
     if (manual) ShowBubble(L"正在检查更新…", 160);
+    UpdLastSave((long long)time(NULL));   // 记下这次检查时间，给自动检查做 1 小时节流用
     HANDLE th = CreateThread(NULL, 0, UpdCheckProc, manual ? (LPVOID)1 : NULL, 0, NULL);
     if (th) CloseHandle(th);
     else InterlockedExchange(&g_updBusy, 0);
@@ -2771,6 +2779,16 @@ static void UpdStartDownload() {
     if (th) CloseHandle(th);
     else InterlockedExchange(&g_updDlBusy, 0);
 }
+// 自动检查的入口：过了节流窗口才真去查。手动点「检查更新」走 UpdStartCheck(true)，不受节流影响。
+static void UpdAutoCheckIfDue() {
+    long long last = UpdLastSec();
+    long long now = (long long)time(NULL);
+    if (last > 0 && now >= last && now - last < kUpdAutoMinGap) {
+        LogEvent(L"update: 距上次检查不足 1 小时，自动检查跳过");
+        return;
+    }
+    UpdStartCheck(false);
+}
 // 启动后 40 秒再查一次。放这么晚是因为启动头 30 秒本身在忙（素材解码/皮肤/天气），
 // 这时候再叠一条网络请求会拖慢启动，而用户前 40 秒也不可能去点检查更新。
 static DWORD WINAPI UpdAutoProc(LPVOID) {
@@ -2785,13 +2803,13 @@ static DWORD WINAPI UpdAutoProc(LPVOID) {
             if (DeleteFileW(old.c_str())) LogEvent(L"update: 新版已稳定运行，删掉 Daju.old.exe");
         }
     }
-    UpdStartCheck(false);
+    UpdAutoCheckIfDue();
     // 大橘常年挂机不关，只在启动时查一次的话，装完就永远看不到后面的热修。
     // 所以之后每隔一段时间再静默查一次（只打托盘气泡，不弹窗、不下载）。
     for (;;) {
         Sleep(1000u * 60u * 60u * 6u);   // 6 小时
         if (g_updTestMode) return 0;
-        UpdStartCheck(false);
+        UpdAutoCheckIfDue();
     }
     return 0;
 }
@@ -2818,7 +2836,19 @@ static DWORD WINAPI UpdTestProc(LPVOID) {
         out += L"exe_url=" + UpdJStr(js, L"exe_url") + L"\r\n";
         out += L"exe_sha256=" + UpdJStr(js, L"exe_sha256") + L"\r\n";
         out += L"local_build=" + std::to_wstring(kAppBuild) + L"\r\n";
-        out += std::wstring(L"need_update=") + (UpdSeqNewer(UpdJInt(js, L"build"), UpdJStr(js, L"seq")) ? L"yes" : L"no") + L"\r\n";
+        out += L"local_seq=" + std::wstring(kAppSeq) + L"\r\n";
+        bool need = UpdSeqNewer(UpdJInt(js, L"build"), UpdJStr(js, L"seq"));
+        // 自检也要走和界面同一套「sha 与自己相同就算最新」的判断，否则自检说 yes、
+        // 界面上却不弹框，容易被当成 bug（本轮就被这种口径不一致误导过一次）。
+        bool isSelf = false;
+        std::wstring rs = UpdJStr(js, L"exe_sha256");
+        if (need && !rs.empty()) {
+            std::wstring self = Sha256Hex(SelfExe());
+            isSelf = (self.size() == rs.size() && _wcsicmp(self.c_str(), rs.c_str()) == 0);
+            if (isSelf) need = false;
+        }
+        out += std::wstring(L"remote_sha_is_self=") + (isSelf ? L"yes" : L"no") + L"\r\n";
+        out += std::wstring(L"need_update=") + (need ? L"yes" : L"no") + L"\r\n";
     }
     WriteUtf8File(DP(L"upd_test.txt"), out);
     // 必须发给自己这个进程的窗口：桌面可能还跑着另一只大橘，FindWindowW 会拿到别人的窗口，
@@ -2871,6 +2901,33 @@ static void WriteAnsiFile(const std::wstring& path, const std::wstring& text) {
     WriteFile(f, a.c_str(), (DWORD)a.size(), &wr, NULL);
     CloseHandle(f);
 }
+// 更新流程留在盘上的状态都是「一行纯 ASCII」：读走就删，不参与 backup / 迁移，
+// 也不用 UTF-8（内容只有版本名和数字，用 ACP 写入，读的时候逐字节搬成宽字符即可）。
+static std::wstring UpdStateRead(const std::wstring& path) {
+    std::string a;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return std::wstring();
+    char buf[256];
+    DWORD r = 0;
+    if (ReadFile(f, buf, sizeof(buf) - 1, &r, NULL) && r > 0) a.assign(buf, r);
+    CloseHandle(f);
+    std::wstring w;
+    w.reserve(a.size());
+    for (char c : a) w.push_back((wchar_t)c);
+    return w;
+}
+// 自动检查的节流：GitHub 匿名接口是 60 次/小时/IP，用户频繁开关大橘会把额度打光，
+// 现象是「检查失败：连不上更新源」但网络其实是好的。所以记一个上次检查的绝对秒数，
+// 一小时内自动检查直接跳过；手动点「检查更新」不受这个限制。
+static long long UpdLastSec() {
+    std::wstring t = UpdStateRead(DP(L"update\\upd_last.txt"));
+    if (t.empty()) return 0;
+    return wcstoll(t.c_str(), NULL, 10);
+}
+static void UpdLastSave(long long s) {
+    WriteAnsiFile(DP(L"update\\upd_last.txt"), std::to_wstring(s) + L"\r\n");
+}
 static void UpdApplyAndRestart() {
     std::wstring exe = SelfExe();
     std::wstring old = g_baseDir + L"Daju.old.exe";
@@ -2891,6 +2948,13 @@ static void UpdApplyAndRestart() {
     t += L":run\r\n";
     t += L"if exist \"" + exe + L"\" start \"\" \"" + exe + L"\"\r\n";
     t += L"del /f /q \"%~f0\"\r\n";
+    // 替换成功后新版本第一次启动要能「自报家门」：把即将变成的版本号留在盘上，
+    // 新进程起来读一次、删掉、弹一条气泡。否则用户点完更新重启，界面上没有任何
+    // 「我升到哪了」的证据，只能自己去翻 event.log 猜到底成没成。
+    {
+        std::wstring nm = g_updRemoteName.empty() ? std::wstring(kAppVerStr) : g_updRemoteName;
+        WriteAnsiFile(DP(L"update\\pending_ver.txt"), nm + L"|" + g_updRemoteSeq + L"\r\n");
+    }
     WriteAnsiFile(bat, t);
     std::wstring cmd = L"cmd.exe /c \"" + bat + L"\"";
     STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
@@ -2915,6 +2979,16 @@ static void UpdOnResult(bool manual) {
     // 导致同 build 的新 seq（小更新/热修）永远检不出来——这就是个真 bug。
     // 现在两边都比：build 大就升；build 相等则 seq 字符串大（同格式，字典序即时间序）就升。
     bool newer = UpdSeqNewer(g_updRemoteBuild, g_updRemoteSeq);
+    // 兜底：远端声明的 sha 跟「当前正在运行的这个 exe」完全一致，说明远端那份包就是我自己。
+    // 这条主要用于「搭桥」——为了能拉动只比 build 的老客户端，会把 version.json 的 build 临时抬高；
+    // 新客户端看到 build 变大、但 sha 相同，必须自己判成已最新，否则会反复下同一份包、重启回来还是它。
+    if (newer && !g_updExeSha.empty()) {
+        std::wstring self = Sha256Hex(SelfExe());
+        if (self.size() == g_updExeSha.size() && _wcsicmp(self.c_str(), g_updExeSha.c_str()) == 0) {
+            LogEvent(L"update: 远端包与本地 exe 完全相同，按已是最新处理");
+            newer = false;
+        }
+    }
     if (!newer) {
         LogEvent(L"update: 已是最新");
         if (manual) ShowBubble(std::wstring(L"已是最新版本 ") + kAppVerStr + L"（" + kAppSeq + L"）", 200);
@@ -6368,6 +6442,27 @@ static void OnTick(HWND hwnd) {
                 DeleteFileW(mk.c_str());
                 LogEvent(L"update: 上次替换失败、已回滚旧版（apply_fail.txt）");
                 ShowBubble(L"上次更新没换成，已经退回旧版本；可以再点一次检查更新重试", 400);
+            }
+        }
+    }
+    // 上一轮是「更新装好后的第一次启动」：读走 pending_ver.txt，说一句升到哪个版本了。
+    // 用独立的一次性开关，避免和上面 apply_fail 的检查互相影响。
+    {
+        static bool updPendingChecked = false;
+        if (!updPendingChecked && GetTickCount64() - g_appStartTick > 3500) {
+            updPendingChecked = true;
+            std::wstring pv = DP(L"update\\pending_ver.txt");
+            if (GetFileAttributesW(pv.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                std::wstring txt = UpdStateRead(pv);
+                DeleteFileW(pv.c_str());
+                size_t bar = txt.find(L'|');
+                std::wstring nm = (bar == std::wstring::npos) ? txt : txt.substr(0, bar);
+                std::wstring sq = (bar == std::wstring::npos) ? std::wstring() : txt.substr(bar + 1);
+                while (!sq.empty() && (sq.back() == L'\r' || sq.back() == L'\n' || sq.back() == L' ')) sq.pop_back();
+                if (nm.empty()) nm = kAppVerStr;
+                LogEvent(L"update: 已更新到 " + nm + L" " + sq);
+                std::wstring msg = L"已经更新到 " + nm + (sq.empty() ? std::wstring() : (L"（" + sq + L"）"));
+                ShowBubble(msg + L"，数据都在喵", 500);
             }
         }
     }
