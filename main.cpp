@@ -17752,6 +17752,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     bool wantBrowse = (argline.find(L"--browse") != std::wstring::npos);     // 直接开大橘浏览器（桌面快捷方式）
     bool wantUpdTest = (argline.find(L"--upd-test") != std::wstring::npos);  // 在线更新自检：写 upd_test.txt 后退出
     bool wantUpdDl   = (argline.find(L"--upd-dl-test") != std::wstring::npos); // 下载+校验自检：写 upd_dl_test.txt 后退出
+    bool wantUpdApply = (argline.find(L"--upd-apply-test") != std::wstring::npos); // 替换+重启自检：拿本体副本当新版走一遍 bat
     // --import "包路径" 直接导入（跳过选文件对话框，命令行/自检用）
     std::wstring importPath;
     size_t ip = argline.find(L"--import");
@@ -17946,11 +17947,20 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     BootMark(L"pump_start");
     // 延后段从这里排进队列——消息循环一开始就处理它，托盘消息自然排在后面
     PostMessageW(hwnd, WM_APP_BOOTDEFER, 0, 0);
+    if (wantUpdTest || wantUpdDl || wantUpdApply) g_updTestMode = 1;
+    if (wantUpdApply) {   // 用本体副本冒充“下载完成的新版”，跑一遍替换脚本
+        std::wstring dir = DP(L"update\\");
+        CreateDirectoryW(dir.c_str(), NULL);
+        std::wstring neu = dir + L"Daju_new.exe";
+        CopyFileW(SelfExe().c_str(), neu.c_str(), FALSE);
+        LogEvent(L"update: 自检，用本体副本模拟新版本");
+        HANDLE th = CreateThread(NULL, 0, [](LPVOID) -> DWORD { Sleep(2000); UpdApplyAndRestart(); return 0; }, NULL, 0, NULL);
+        if (th) CloseHandle(th);
+    }
     {   // 在线更新：启动 40 秒后自动查一次（只打气泡，不弹窗；手动点才问是否下载）
         HANDLE th = CreateThread(NULL, 0, UpdAutoProc, NULL, 0, NULL);
         if (th) CloseHandle(th);
     }
-    if (wantUpdTest || wantUpdDl) g_updTestMode = 1;
     if (wantUpdDl) {
         HANDLE th = CreateThread(NULL, 0, UpdDlTestProc, NULL, 0, NULL);
         if (th) CloseHandle(th);
