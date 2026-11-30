@@ -17677,7 +17677,54 @@ static void CrashGuardCheck() {
     else if (!tmS.empty() && freshLog)
         g_crashRecall = L"上次崩在 " + tmShort + L"（" + pointShow + L"），已恢复";
 }
+// ============================================================
+// 崩溃守护：一个只 WaitForSingleObject 的伴生进程。父进程被异常终止（退出码是异常码）时
+// 拉起一次；正常退出（0，含用户点退出）不动。连续崩到 3 层就停手，免得无限重启。
+// 进程被任务管理器结束一般拿到 code 1，不属于崩溃码，不会自动复活。
+// ============================================================
+static int DajuGuardMain(DWORD pid, int depth) {
+    HANDLE hp = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION, FALSE, pid);
+    if (!hp) return 0;
+    WaitForSingleObject(hp, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(hp, &code);
+    CloseHandle(hp);
+    if (code == 0) return 0;
+    switch (code) {
+        case 0xC0000005: case 0xC0000409: case 0xC00000FD:
+        case 0xC000001D: case 0xC0000374: case 0xC0000006:
+            break;
+        default:
+            return 0;
+    }
+    if (depth >= 3) { LogEvent(L"guard: 连续崩溃已达上限，不再自动拉起"); return 0; }
+    wchar_t exe[MAX_PATH] = {0};
+    if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return 0;
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --iguard " + std::to_wstring(depth + 1);
+    STARTUPINFOW si = {0};
+    si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {0};
+    if (CreateProcessW(exe, const_cast<LPWSTR>(cmd.c_str()), NULL, NULL, FALSE,
+                       CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        LogEvent(L"guard: 检测到异常退出，已重新拉起大橘");
+    }
+    return 0;
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
+    // 守护分支最先处理：不建窗口、不加载素材，只等父进程
+    std::wstring cmdAll = GetCommandLineW();
+    size_t gp = cmdAll.find(L"--guard ");
+    if (gp != std::wstring::npos) {
+        DWORD pid = 0; int dep = 1;
+        swscanf(cmdAll.c_str() + gp, L"--guard %lu %d", &pid, &dep);
+        InitBasePath();
+        return DajuGuardMain(pid, dep);
+    }
+    int guardDepth = 1;                                        // 由守护拉起时带下来的层数
+    size_t ig = cmdAll.find(L"--iguard ");
+    if (ig != std::wstring::npos) swscanf(cmdAll.c_str() + ig, L"--iguard %d", &guardDepth);
     // 系统通知左侧一直是默认「i」图标。实测这条通道上 NIIF_USER + hBalloonIcon
     // 会被 Shell_NotifyIconW 拒收（返回 FALSE，只能退回 NIIF_NONE），所以换成给进程一个
     // AppUserModelID —— Win10/11 把气球转 toast 时按 AUMID 取发送方图标，未注册才画 i。
@@ -17850,6 +17897,21 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     }
     // 本实例即唯一实例：互斥句柄保持到进程结束（进程退出时系统自动释放）
     srand((unsigned)time(NULL));
+    // 起伴生守护进程（自检模式不起，免得自检崩溃被自动拉起搅乱结果）
+    if (!wantUpdTest && !wantUpdDl && !wantUpdApply && !crashTest) {
+        wchar_t exe[MAX_PATH] = {0};
+        if (GetModuleFileNameW(NULL, exe, MAX_PATH)) {
+            std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --guard " +
+                               std::to_wstring(GetCurrentProcessId()) + L" " + std::to_wstring(guardDepth);
+            STARTUPINFOW si = {0};
+            si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi = {0};
+            if (CreateProcessW(exe, const_cast<LPWSTR>(cmd.c_str()), NULL, NULL, FALSE,
+                               CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+                CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+            }
+        }
+    }
     GdiplusStartupInput gsi;
     if (GdiplusStartup(&g_gdiplusToken, &gsi, NULL) != Ok) return 1;
     if (!LoadAllAssets()) { MessageBoxW(NULL, L"素材加载失败，请重新安装。", L"大橘", MB_OK|MB_ICONERROR); GdiplusShutdown(g_gdiplusToken); return 1; }
