@@ -6767,9 +6767,13 @@ static const std::vector<GlassCtrl>& HomeControls() {
         v.push_back({GC::BUTTON, IDM_WEBMODE, btn2, L"", NULL});
         // 2026-11-30：在线更新入口。放在这张卡最下面，跟"清理C盘/网页跳转"同一列，
         // 不加新卡片、不挤动别的面板（用户要求：必须有，但不能显得繁杂）。
-        RECT btn3 = rowRect(cr, 4, 6);
-        btn3.right = btn3.left + 190;
-        v.push_back({GC::BUTTON, IDM_CHECKUPDATE, btn3, L"检查更新", NULL});
+        // 同一行拆成两个半宽按钮：左边查更新，右边重看新手引导（不新增行，卡片高度不变）
+        RECT r4 = rowRect(cr, 4, 6);
+        int halfW4 = (r4.right - r4.left - 12) / 2;
+        RECT b41 = r4; b41.right = b41.left + halfW4;
+        RECT b42 = r4; b42.left = b41.right + 12;
+        v.push_back({GC::BUTTON, IDM_CHECKUPDATE, b41, L"检查更新", NULL});
+        v.push_back({GC::BUTTON, IDM_GUIDE,       b42, L"新手引导", NULL});
         // 数据与备份：导出/导入原本只在小菜单里，这里补成同一行两个按钮，
         // 用户换机、清盘时不用先切回小菜单。功能复用既有的 ExportBackup / DoImportBackup。
         RECT r5 = rowRect(cr, 5, 6);
@@ -15589,6 +15593,7 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     // 数据与备份：面板里直接调既有流程（导出走异步气泡、导入自带确认/回滚）
                     case IDM_EXPORT: ExportBackup(); break;
                     case IDM_IMPORT: DoImportBackup(); break;
+                    case IDM_GUIDE:  GuideShow(); break;          // 新手引导：再看一次
                     case IDC_HOME_QUIET: {
                         g_quietOn = !g_quietOn;
                         SetQuietOn(g_quietOn);
@@ -17424,6 +17429,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case IDM_BROWSER: CreateBrowserSheetPanel(); break;   // 大橘浏览器
                 case IDM_IMPORT: DoImportBackup(); break;          // 导入数据（校验/备份/回滚）
                 case IDM_CHECKUPDATE: UpdStartCheck(true); break;   // 在线更新（手动）
+                case IDM_GUIDE: GuideShow(); break;                 // 新手引导：再看一次
                         case IDM_FOCUS: CreateFocusSheet(); break;   // 打开三档选择面板，不再循环切换
                 case IDM_FEED:
                     PlayMeow(); g_mode = Mode::HAPPY; g_happyT = 75; g_feedT = 75;

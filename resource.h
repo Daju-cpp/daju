@@ -355,6 +355,7 @@
 // 大橘邮箱 · 邮件列表窗与读信窗（build29.9+ 第四轮）
 #define IDM_WEBMODE       242   // 大橘菜单 → 网页跳转：大橘内部浏览器（默认）/ 系统默认浏览器
 #define IDM_CHECKUPDATE   243   // 大橘的家 → 系统与安全：检查更新（2026-11-30 在线更新入口）
+#define IDM_GUIDE         244   // 大橘的家 → 系统与安全：再看一次新手引导（2026-11-30）
 #define IDC_MAIL_LIST     3268  // 邮箱面板 → 看邮件（打开邮件列表窗）
 #define IDC_ML_ROW0       3400  // 列表中一行一封（3400..3411；原先 3280 段与标题/状态/刷新 撞号，已挪开）
 #define IDC_ML_ROWMAX     8
