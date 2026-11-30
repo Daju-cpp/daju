@@ -2891,7 +2891,15 @@ static void UpdOnResult(bool manual) {
         if (manual) ShowBubble(L"检查失败：连不上更新源，过会儿再点一次", 220);
         return;
     }
-    if (g_updRemoteBuild <= kAppBuild) {
+    // build 是内部大版本号，seq 是同日小更新号（YYMMDD-N）。以前只比 build，
+    // 导致同 build 的新 seq（小更新/热修）永远检不出来——这就是个真 bug。
+    // 现在两边都比：build 大就升；build 相等则 seq 字符串大（同格式，字典序即时间序）就升。
+    bool newer = false;
+    if (g_updRemoteBuild > kAppBuild) newer = true;
+    else if (g_updRemoteBuild == kAppBuild && !g_updRemoteSeq.empty()) {
+        newer = (wcscmp(g_updRemoteSeq.c_str(), kAppSeq) > 0);
+    }
+    if (!newer) {
         LogEvent(L"update: 已是最新");
         if (manual) ShowBubble(std::wstring(L"已是最新版本 ") + kAppVerStr + L"（" + kAppSeq + L"）", 200);
         return;
