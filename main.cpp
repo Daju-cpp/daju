@@ -6756,19 +6756,27 @@ static const std::vector<GlassCtrl>& HomeControls() {
     {
         RECT cr = cardRect(2, 1);
         pushCard(cr, L"系统与安全");
-        v.push_back({GC::CHECK, IDC_HOME_MEMWARN,  rowRect(cr, 0, 5), L"内存告警", NULL});
-        v.push_back({GC::CHECK, IDC_HOME_SAFEMODE, rowRect(cr, 1, 5), L"安全模式", NULL});
-        RECT btn = rowRect(cr, 2, 5);
+        v.push_back({GC::CHECK, IDC_HOME_MEMWARN,  rowRect(cr, 0, 6), L"内存告警", NULL});
+        v.push_back({GC::CHECK, IDC_HOME_SAFEMODE, rowRect(cr, 1, 6), L"安全模式", NULL});
+        RECT btn = rowRect(cr, 2, 6);
         btn.right = btn.left + 190;
         v.push_back({GC::BUTTON, IDC_HOME_CLEANDISK, btn, L"清理C盘", NULL});
-        RECT btn2 = rowRect(cr, 3, 5);                // 网页跳转挪到大橘的家里
+        RECT btn2 = rowRect(cr, 3, 6);                // 网页跳转挪到大橘的家里
         btn2.right = btn2.left + 250;
         v.push_back({GC::BUTTON, IDM_WEBMODE, btn2, L"", NULL});
         // 2026-11-30：在线更新入口。放在这张卡最下面，跟"清理C盘/网页跳转"同一列，
         // 不加新卡片、不挤动别的面板（用户要求：必须有，但不能显得繁杂）。
-        RECT btn3 = rowRect(cr, 4, 5);
+        RECT btn3 = rowRect(cr, 4, 6);
         btn3.right = btn3.left + 190;
         v.push_back({GC::BUTTON, IDM_CHECKUPDATE, btn3, L"检查更新", NULL});
+        // 数据与备份：导出/导入原本只在小菜单里，这里补成同一行两个按钮，
+        // 用户换机、清盘时不用先切回小菜单。功能复用既有的 ExportBackup / DoImportBackup。
+        RECT r5 = rowRect(cr, 5, 6);
+        int halfW2 = (r5.right - r5.left - 12) / 2;
+        RECT bl = r5; bl.right = bl.left + halfW2;
+        RECT br2 = r5; br2.left = bl.right + 12;
+        v.push_back({GC::BUTTON, IDM_EXPORT, bl,  L"导出备份", NULL});
+        v.push_back({GC::BUTTON, IDM_IMPORT, br2, L"导入数据", NULL});
     }
 
     // 版本号：面板左下角（统一取 kAppVerStr，避免以后升版漏改这里）
@@ -13169,7 +13177,7 @@ static std::wstring GuideBody(int page) {
         case 1:
             return L"左键点我会展开大面板：上面是待办、番茄钟、天气和便签，\n下面一排是工具，「系统与安全」里有检查更新、清理和备份。\n\n桌面快捷方式里还有一个「大橘菜单」，不点我也能开。";
         default:
-            return L"我的数据都在 data 目录，每天第一次启动会自己存一份快照，最多留 3 份。\n想搬去别的电脑：在大面板「数据与备份」里导出 zip，到新机器上导入就行。\n\n准备好了，开始用吧。";
+            return L"我的数据都在 data 目录，每天第一次启动会自己存一份快照，最多留 3 份。\n想搬去别的电脑：在「系统与安全」里点「导出备份」存成 zip，到新机器点「导入数据」就能恢复。\n\n准备好了，开始用吧。";
     }
 }
 static const wchar_t* kGuideTitles[3] = { L"第一次见面", L"怎么用我", L"数据与搬家" };
@@ -15577,6 +15585,9 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                         ShowBubble(g_memWarnOn ? L"内存告警已开" : L"内存告警已关（降速保护仍在）", 120);
                         break;
                     }
+                    // 数据与备份：面板里直接调既有流程（导出走异步气泡、导入自带确认/回滚）
+                    case IDM_EXPORT: ExportBackup(); break;
+                    case IDM_IMPORT: DoImportBackup(); break;
                     case IDC_HOME_QUIET: {
                         g_quietOn = !g_quietOn;
                         SetQuietOn(g_quietOn);
