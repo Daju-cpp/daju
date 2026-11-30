@@ -406,6 +406,7 @@ static std::wstring g_npuName;          // 检测到的 NPU 名称（空=未检�
 static std::wstring g_bootFeedPath;
 static bool g_bootCrashTest = false;
 static bool g_bootGuide = false;           // 首启引导：wWinMain 里算好，延期段再弹
+static bool g_selfHomeTest = false;        // --home-test：开大面板停留几秒后自动退出
 static bool g_bootBrowse = false;      // --browse 首次启动直接开浏览器面板
 static bool g_bootDeferDone = false;
 // GPU：按适配器（LUID）分别统计，每块显卡一行
@@ -17040,6 +17041,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             BootMark(L"defer_done");
             // 首次启动弹三屏引导（自检/带参数启动时跳过，免得挡截图）
             if (g_bootGuide) PostMessageW(hwnd, WM_APP_GUIDE, 0, 0);
+            if (g_selfHomeTest) {
+                CreateHomeSheet();
+                CreateThread(NULL, 0, +[](LPVOID)->DWORD {
+                    Sleep(9000);
+                    PostMessageW(g_hwnd, WM_APP_QUIT, 0, 0);
+                    return 0;
+                }, NULL, 0, NULL);
+            }
             return 0;
         }
         case WM_DPICHANGED:   // 系统缩放比例动态变更 → 重绘本体动画，避免旧 DPI 图像残留/错位
@@ -17994,6 +18003,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     bool wantUpdTest = (argline.find(L"--upd-test") != std::wstring::npos);  // 在线更新自检：写 upd_test.txt 后退出
     bool wantUpdDl   = (argline.find(L"--upd-dl-test") != std::wstring::npos); // 下载+校验自检：写 upd_dl_test.txt 后退出
     bool wantUpdApply = (argline.find(L"--upd-apply-test") != std::wstring::npos); // 替换+重启自检：拿本体副本当新版走一遍 bat
+    bool wantHomeTest = (argline.find(L"--home-test") != std::wstring::npos);   // 大面板自检：开面板停留 9 秒后退出，供截图核对
+    g_selfHomeTest = wantHomeTest;
     // --import "包路径" 直接导入（跳过选文件对话框，命令行/自检用）
     std::wstring importPath;
     size_t ip = argline.find(L"--import");
@@ -18029,7 +18040,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     g_bootFeedPath = feedPath;                 // 交给消息循环起来之后的延期段
     g_bootCrashTest = crashTest;
     g_bootGuide = !GuideDoneRead() && !crashTest && !wantUpdTest && !wantUpdDl && !wantUpdApply
-                  && importPath.empty() && skinImportPath.empty() && !wantMenu && !wantClip
+                  && !wantHomeTest && importPath.empty() && skinImportPath.empty() && !wantMenu && !wantClip
                   && !wantSummary && !wantPocket && !wantOverview && !wantBrowse;
     g_bootBrowse = wantBrowse;                 // --browse 首次启动也开浏览器面板
     // 单实例互斥：全局命名互斥，已有实例则把本次请求转交给它并退出，
@@ -18074,7 +18085,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     // 本实例即唯一实例：互斥句柄保持到进程结束（进程退出时系统自动释放）
     srand((unsigned)time(NULL));
     // 起伴生守护进程（自检模式不起，免得自检崩溃被自动拉起搅乱结果）
-    if (!wantUpdTest && !wantUpdDl && !wantUpdApply && !crashTest) {
+    if (!wantUpdTest && !wantUpdDl && !wantUpdApply && !crashTest && !wantHomeTest) {
         wchar_t exe[MAX_PATH] = {0};
         if (GetModuleFileNameW(NULL, exe, MAX_PATH)) {
             std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --guard " +
