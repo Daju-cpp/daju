@@ -2764,6 +2764,7 @@ static void UpdStartDownload() {
 // 这时候再叠一条网络请求会拖慢启动，而用户前 40 秒也不可能去点检查更新。
 static DWORD WINAPI UpdAutoProc(LPVOID) {
     Sleep(40000);
+    if (g_updTestMode) return 0;   // 自检进程里不跑自动检查，免得和自检线程抢同一批全局变量
     UpdStartCheck(false);
     return 0;
 }
