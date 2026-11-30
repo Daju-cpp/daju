@@ -1,0 +1,284 @@
+#ifndef RESOURCE_H
+#define RESOURCE_H
+
+// 图标
+#define IDI_APPICON   100
+#define IDI_HOUSEICON 109
+#define IDI_BROWSERICON 110
+
+// PNG 素材 (RCDATA)
+#define IDR_IDLE0    101
+#define IDR_IDLE1    102
+#define IDR_HAPPY    103
+#define IDR_WALK0    104
+#define IDR_WALK1    105
+#define IDR_WALK2    106
+#define IDR_WALK3    107
+
+// 声音 (RCDATA: WAV)
+#define IDR_MEOW     108
+
+// 坐下动画中间帧
+#define IDR_SQUAT0   110
+#define IDR_SQUAT1   111
+#define IDR_SQUAT2   112
+
+// 菜单
+#define IDM_TOGGLE_WALK   200
+#define IDM_SMALL         201
+#define IDM_MEDIUM        202
+#define IDM_LARGE         203
+#define IDM_EXIT          204
+#define IDM_TASKBAR_ONLY  205
+#define IDM_FREE_RANDOM   206
+#define IDM_RESET_ALL     207
+#define IDM_HOME          208
+#define IDM_ALARM         209
+#define IDM_CALENDAR      210
+#define IDM_NOTEBOOK      211
+#define IDM_FEED          212
+#define IDM_FEED_FILE     213
+#define IDM_RESOURCE      214
+#define IDM_WEATHER       215
+#define IDM_TOMATO        216
+#define IDM_TODO          217
+
+// 设置面板控件 (大橘的家)
+#define IDC_SIZE_SMALL    1001
+#define IDC_SIZE_MEDIUM   1002
+#define IDC_SIZE_LARGE    1003
+#define IDC_BEHAV_FREE    1004
+#define IDC_BEHAV_TASKBAR 1005
+#define IDC_HOME_OK       1006
+#define IDC_HOME_CLOSE    1007
+#define IDC_HOME_FEED     1008
+#define IDC_HOME_AUTOSTART 1009
+#define IDC_HOME_FEEDEAT  1010
+#define IDC_HOME_AUTOMEOW 1011
+#define IDC_HOME_SILENT   1012
+#define IDC_HOME_SITREMIND 1013
+#define IDC_HOME_WATER    1014
+#define IDC_HOME_ALARM    1008
+
+// 日历面板控件
+#define IDC_CAL_TITLE     1010
+#define IDC_CAL_PREVY     1011
+#define IDC_CAL_PREVM     1012
+#define IDC_CAL_NEXTM     1013
+#define IDC_CAL_NEXTY     1014
+#define IDC_CAL_CLOSE     1015
+#define IDC_CAL_NOTE      1016
+#define IDC_CAL_SAVE      1017
+#define IDC_CAL_NOTELBL   1018
+#define IDC_CAL_ANNIV     1019
+
+// 纪念日面板控件
+#define IDC_ANNIV_MMDD    1024
+#define IDC_ANNIV_TEXT    1025
+#define IDC_ANNIV_ADD     1026
+#define IDC_ANNIV_DEL     1027
+#define IDC_ANNIV_CLOSE   1028
+#define IDC_ANNIV_LIST    1029
+#define IDC_ANNIV_PREV    1030    // 2026-11-10：纪念日列表翻页（超过 8 条原来第 9 条以后选不中也删不掉）
+#define IDC_ANNIV_NEXT    1031
+
+// 笔记本面板控件
+#define IDC_NOTE_TEXT     1020
+#define IDC_NOTE_SAVE     1021
+#define IDC_NOTE_CLOSE    1022
+#define IDC_MENU_CLOSE    1023
+
+// 资源看护面板控件
+#define IDC_RES_CPU       1030
+#define IDC_RES_GPU       1031
+#define IDC_RES_MEM       1032
+#define IDC_RES_CDISK     1033
+#define IDC_RES_NPU       1034
+#define IDC_RES_CLOSE     1035
+
+// 天气面板控件
+#define IDC_WTH_REFRESH   1040
+#define IDC_WTH_CLOSE     1041
+
+// 大橘的家扩展开关（避开日历占用的 1015/1016）
+#define IDC_HOME_WEATHERBAR 1042
+#define IDC_HOME_STICKY     1043
+#define IDC_HOME_HOTKEY     1047
+#define IDC_HOME_CLEANDISK  1048
+#define IDC_HOME_TODOMINI   1049
+#define IDC_HOME_SAFEMODE   1071   // 大橘的家：手动安全模式开关（写入 CrashGuard\Manual）
+#define IDC_HOME_TRAYMENU   1072   // build19：托盘左键行为（0=唤回本体，1=弹出大橘菜单）
+#define IDC_HOME_BUBBLE_SHORT 1073 // build19：气泡停留短
+#define IDC_HOME_BUBBLE_NORM  1074 // build19：气泡停留标准
+#define IDC_HOME_BUBBLE_LONG  1075 // build19：气泡停留长
+#define IDC_HOME_MEOW_LO    1076   // build19：喵叫音量小
+#define IDC_HOME_MEOW_MID   1077   // build19：喵叫音量中
+#define IDC_HOME_MEOW_HI    1078   // build19：喵叫音量大
+#define IDC_HOME_MEMWARN    1079   // build19：内存告警气泡开关
+#define IDC_HOME_QUIET      1080   // build19：夜间免打扰（安静时段不自动叫）
+#define IDC_HOME_MAXTGL     1081   // build20：大橘的家 大/小 布局切换（最大化 <-> 最小化）
+#define IDC_HOME_REMIND     1082   // build29.9：提醒浮框开关
+
+// 剪贴板历史面板控件
+#define IDC_CLIP_LIST     1044
+#define IDC_CLIP_CLEAR    1045
+#define IDC_CLIP_CLOSE    1046
+#define IDC_CLIP_ROWBASE  1090   // build22：剪贴板每条记录一根小条按钮，点它即复制（1090~1097 共 8 条）
+#define IDC_CLIP_ROWMAX   8
+#define IDC_CLIP_PREV     1098   // build23：历史翻页（上一页 / 下一页）
+#define IDC_CLIP_NEXT     1099
+// build25：剪贴板升级（收藏置顶 / 关键词搜索 / 粘贴回前台窗口）
+#define IDC_CLIP_SEARCH   1100
+#define IDC_CLIP_FAV      1101
+#define IDC_CLIP_PASTE    1102
+#define IDC_CLIP_PAUSE    1103   // build25：暂停/恢复剪贴板记录
+#define IDC_CLIP_PAUSE30  1104   // build26：暂停记录 30 分钟（到期自动恢复）
+#define IDM_CLIPBOARD     218
+
+// 大橘菜单 → 便签入口
+#define IDM_STICKY        219
+
+// 大橘菜单 → AI 对话入口
+#define IDM_AI           220
+
+// 大橘菜单 → 专注模式三档（自动 / 始终开启 / 始终关闭）
+#define IDM_FOCUS        221
+
+// 专注模式面板：三个档位单选 + 关闭
+#define IDM_FOCUS_AUTO   222
+#define IDM_FOCUS_ON     223
+#define IDM_FOCUS_OFF    224
+#define IDM_FOCUS_CLOSE  225
+#define IDM_AFFECTION    226   // 大橘菜单：查看好感度（占原 AI 入口那一格）
+#define IDM_OVERVIEW     230   // build26：大橘菜单 → 今日总览（一屏看今天要做什么）
+#define IDM_IMPORT       231   // build26：大橘菜单 → 导入数据（选 zip → 校验版本 → 备份 → 覆盖/回滚）
+#define IDC_OV_REFRESH   1120  // build26：今日总览面板（刷新 / 关闭 / 正文）
+#define IDC_OV_CLOSE     1121
+#define IDC_OV_BODY      1122  // 只用于绘制特判：多行正文按实测字宽自行断行
+
+// 笔记本面板扩展控件（翻译 / 最大化）
+#define IDC_NOTE_TRANSLATE 1050
+#define IDC_NOTE_MAX       1051
+
+// 便签历史面板控件
+#define IDC_SH_CLOSE      1052
+#define IDC_SH_LIST       1053
+#define IDC_SH_CLEAR      1054
+
+// AI 对话面板控件（build18：本地AI两态面板 + 附件发送）
+// 配置态：检测本地AI / 保存 / 关闭 ；对话态：附件 / 输入 / 发送 / 清空 / 喵 / 重置 / 关闭
+#define IDC_AI_ENGINE_CLOUD 1055   // 废弃（旧云端引擎，不再创建控件，保留 ID 防误引用）
+#define IDC_AI_ENGINE_LOCAL 1056   // 废弃
+#define IDC_AI_URL          1057   // 废弃
+#define IDC_AI_KEY          1058   // 废弃
+#define IDC_AI_MODEL        1059   // 废弃
+#define IDC_AI_SAVE         1060    // 配置态：保存配置（检测到本地AI后）
+#define IDC_AI_INPUT        1061    // 对话态：输入框
+#define IDC_AI_SEND         1062    // 对话态：发送
+#define IDC_AI_CLEAR        1063    // 对话态：清空
+#define IDC_AI_CLOSE        1064    // 关闭
+#define IDC_AI_REPLY        1065    // 对话态：回复区
+#define IDC_AI_SPEAK        1066    // 对话态：喵一声
+#define IDC_AI_DETECT       1067    // 配置态：检测本地AI服务
+#define IDC_AI_ATTACH       1068    // 对话态：添加附件（图片/Word/Excel/文字）
+#define IDC_AI_RESET        1069    // 对话态：重置AI配置（回到配置页）
+#define IDC_AI_ATTACHLIST   1070
+#define IDC_AI_AGENTPERM   1073    // 配置页：本地 Agent 权限设置入口
+#define IDC_AI_LOCALM      1074    // 配置页：本地 AI 模型（Ollama / llama.cpp）
+#define IDC_AI_DSAAPI      1075    // 配置页：DeepSeek API（云端接口配置）
+#define IDC_AI_SWITCH      1180    // build26.6：AI 面板「换接口」——跳到多接口配置页，云端/本地随时切
+#define IDC_SH_PREV         1071    // 2026-11-10：便签历史翻页（历史超过一屏时后面几条看不到）
+#define IDC_SH_NEXT         1072
+
+// 待办面板控件
+#define IDC_TODO_HOUR     3001
+#define IDC_TODO_MIN      3002
+#define IDC_TODO_TEXT     3003
+#define IDC_TODO_ONCE     3004
+#define IDC_TODO_DAILY    3005
+#define IDC_TODO_WEEKLY   3006
+#define IDC_TODO_WORKDAY  3007
+#define IDC_TODO_ADD      3008
+#define IDC_TODO_DEL      3009
+#define IDC_TODO_CLOSE    3010
+#define IDC_TODO_LIST     3011
+#define IDC_TODO_PREV     3012    // 2026-11-10：待办列表翻页（超过 7 条原来选不中也删不掉）
+#define IDC_TODO_NEXT     3013
+
+// 闹钟面板控件
+#define IDC_AL_HOUR       2001
+#define IDC_AL_MIN        2002
+#define IDC_AL_TODAY      2003
+#define IDC_AL_WEEKLY     2004
+#define IDC_AL_WORKDAY    2005
+#define IDC_AL_WD_WORK    2006
+#define IDC_AL_WD_OFF     2007
+#define IDC_AL_MON        2008
+#define IDC_AL_TUE        2009
+#define IDC_AL_WED        2010
+#define IDC_AL_THU        2011
+#define IDC_AL_FRI        2012
+#define IDC_AL_SAT        2013
+#define IDC_AL_SUN        2014
+#define IDC_AL_OK         2015
+#define IDC_AL_CANCEL     2016
+#define IDC_AL_TOGGLE     2017    // build25：闹钟停用开关（原先只有保存/关闭，一旦保存就永久启用）
+
+// 番茄钟面板控件（build25：25/45/60 三档 + 绑定待办 + 今日累计）
+#define IDC_POMO_25       3101
+#define IDC_POMO_45       3102
+#define IDC_POMO_60       3103
+#define IDC_POMO_TOGGLE   3104
+#define IDC_POMO_CLOSE    3105
+#define IDC_POMO_ROW0     3106
+#define IDC_POMO_ROW1     3107
+#define IDC_POMO_ROW2     3108
+#define IDC_POMO_ROW3     3109
+#define IDC_POMO_UNBIND   3110
+
+// build25：今日小结与大橘口袋的菜单入口
+#define IDM_SUMMARY       227
+#define IDM_POCKET        228
+#define IDM_EXPORT        229   // build25：导出备份（zip 打到另一块盘/文档目录）
+
+// build25.5：大橘浏览器（Browser 模块由 browser.cpp 提供，本体只负责外壳与外观）
+#define IDM_BROWSER       232   // 大橘菜单 → 大橘浏览器
+#define IDC_BR_CLOSE      1130  // 浏览器面板右上角关闭钮（本体绘制）
+#define IDC_BR_MAX        1131  // 浏览器面板右上角最大化 / 还原钮（本体绘制）
+#define IDC_BR_TAB        1132  // 工具条：新建标签页
+#define IDC_BR_FAV        1133  // 工具条：收藏夹
+#define IDC_BR_DL         1134  // 工具条：下载
+#define IDC_BR_WS         1135  // 工具条：工作区
+#define IDC_BR_SET        1136  // 工具条：设置
+#define IDC_BR_MIN        1137  // 浏览器面板右上角最小化（收起）钮（本体绘制）
+#define IDC_BR_GO         1138  // 地址栏回车 / 打开（EDIT 子类化通知父窗）
+#define IDC_BR_URLTIMER    1139  // 定时把当前网址回显到地址框
+#define IDC_BR_BACK        1140  // 地址栏左侧：后退箭头（无后退历史时变暗不可点）
+#define IDC_BR_FWD         1141  // 地址栏左侧：前进箭头（未后退过时变暗不可点）
+#define IDC_BR_HOME        1142  // 地址栏左侧：回新建标签页（首页）
+#define IDC_BR_RELOAD      1143  // 地址栏左侧：刷新
+#define IDC_BR_SEARCH      1144  // 右侧搜索框回车（只用默认搜索引擎）
+#define IDC_BR_MORE        1145  // 最右侧「…」：弹出功能面板
+#define IDC_BR_SEARCHFOCUSURL 1146  // 网址框空白处点击：聚焦网址框
+#define IDC_BR_STAR        1147  // 网址框左侧星标：一键加入收藏夹
+
+// build29.3T：音量入口与小窗（4 档：静音/小声/中等/大声）
+#define IDM_VOLUME        233   // 大橘菜单 → 音量（点开弹出小窗选档位）
+#define IDC_VOL_ROW0      3210  // 音量小窗第 1 档：静音
+#define IDC_VOL_ROW1      3211
+#define IDC_VOL_ROW2      3212
+#define IDC_VOL_ROW3      3213
+#define IDC_VOL_CLOSE     3214
+
+// build29.6T：皮肤（与主线 build29.6 对齐）
+#define IDM_SKIN        234   // 大橘菜单 → 皮肤（占右半格）
+#define IDC_SKIN_ROW0   3220  // 皮肤面板第 0 行 = 内建大橘，1..6 = data\skins 下的皮肤
+#define IDC_SKIN_ROW1   3221
+#define IDC_SKIN_ROW2   3222
+#define IDC_SKIN_ROW3   3223
+#define IDC_SKIN_ROW4   3224
+#define IDC_SKIN_ROW5   3225
+#define IDC_SKIN_IMPORT 3230  // 导入皮肤包（.daju-skin / zip）
+#define IDC_SKIN_DIR    3231  // 打开皮肤目录
+#define IDC_SKIN_CLOSE  3232
+#endif

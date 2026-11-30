@@ -1,0 +1,55 @@
+#include "resource.h"
+
+1 RT_MANIFEST "app.manifest"
+
+IDI_APPICON  ICON   "..\\assets\\daju.ico"
+IDI_HOUSEICON ICON  "..\\assets\\house.ico"
+IDI_BROWSERICON ICON "..\\assets\\daju_browser.ico"
+
+IDR_IDLE0    RCDATA "..\\assets\\idle_0.png"
+IDR_IDLE1    RCDATA "..\\assets\\idle_1.png"
+IDR_HAPPY    RCDATA "..\\assets\\happy.png"
+IDR_WALK0    RCDATA "..\\assets\\walk_0.png"
+IDR_WALK1    RCDATA "..\\assets\\walk_1.png"
+IDR_WALK2    RCDATA "..\\assets\\walk_2.png"
+IDR_WALK3    RCDATA "..\\assets\\walk_3.png"
+IDR_MEOW     RCDATA "..\\assets\\meow_clean.wav"
+IDR_SQUAT0   RCDATA "..\\assets\\squat_0.png"
+IDR_SQUAT1   RCDATA "..\\assets\\squat_1.png"
+IDR_SQUAT2   RCDATA "..\\assets\\squat_2.png"
+
+// T 版（build29.3T）：本版不含浏览器，WebView2Loader.dll（194 KB）不再内嵌，
+// 资源表里也不留 WEBVIEW2LOADER 这一项。浏览器相关源码仍参与编译但不执行。
+//
+// 版本资源：对外名称「大橘桌面宠物 T」，可执行文件名 DajuT.exe，
+// 与主线 Daju.exe 完全独立，两者可同时运行（互斥名与数据目录均已分开）。
+1 VERSIONINFO
+FILEVERSION 9,0,0,0
+PRODUCTVERSION 9,0,0,0
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          0x40004L
+FILETYPE        0x1L
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName",      "大橘"
+            VALUE "FileDescription",  "大橘桌面宠物 T"
+            VALUE "FileVersion",      "9.0.0.0"
+            VALUE "InternalName",     "DajuT"
+            VALUE "LegalCopyright",   "大橘桌面宠物"
+            VALUE "OriginalFilename", "DajuT.exe"
+            VALUE "ProductName",      "大橘桌面宠物 T"
+            VALUE "ProductVersion",   "DajuT_1"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END
+
+

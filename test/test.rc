@@ -1,0 +1,36 @@
+1 RT_MANIFEST "test.manifest"
+
+100 ICON "..\\assets\\daju.ico"
+
+// 大橘浏览器模块运行时要从这里解出 WebView2Loader.dll —— 测试台自己也要带一份，
+// 否则浏览器用例会因为找不到 loader 直接失败（原因与本体无关，属于测试环境缺件）。
+WEBVIEW2LOADER RCDATA "..\\toolchain\\webview2\\pkg\\build\\native\\x64\\WebView2Loader.dll"
+
+1 VERSIONINFO
+FILEVERSION     1,0,0,0
+PRODUCTVERSION  1,0,0,0
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          0x40004L
+FILETYPE        0x1L
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName",      "大橘"
+            VALUE "FileDescription",  "大橘·独立测试台"
+            VALUE "FileVersion",      "1.0.0.0"
+            VALUE "InternalName",     "DajuTest"
+            VALUE "LegalCopyright",   "大橘桌面宠物"
+            VALUE "OriginalFilename", "DajuTest.exe"
+            VALUE "ProductName",      "大橘·独立测试台"
+            VALUE "ProductVersion",   "1.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END
