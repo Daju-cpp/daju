@@ -459,7 +459,10 @@ static void Blog(const char* fmt, ...) {
     FILE* f = fopen(pathA, "a");
     if (!f) return;
     SYSTEMTIME st; GetLocalTime(&st);
-    fprintf(f, "[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
+    // 2026-11-30 巡检：原格式只有 [HH:MM:SS]，跨天巡检时同一时刻的记录无法区分是哪天
+    // （实测 11-26 与 11-29 都出现过 12:15、12:27 这类同分同秒的段落）。补上日期，不影响其它字段。
+    fprintf(f, "[%04d-%02d-%02d %02d:%02d:%02d] ", st.wYear, st.wMonth, st.wDay,
+            st.wHour, st.wMinute, st.wSecond);
     va_list ap; va_start(ap, fmt);
     vfprintf(f, fmt, ap);
     va_end(ap);
@@ -1766,7 +1769,9 @@ static void NavBuiltin(const std::wstring& html) {
 }
 
 static void ShowErrorPage(const std::wstring& url, const std::wstring& why) {
-    if (!g_sh.wv) return;
+    // 2026-11-30 巡检：原先 !wv 时静默 return，日志里只剩一行 nav fail、没有 error page，
+    // 事后无法判断“错误页没画出来”到底是没 webview 还是渲染失败。这里补一行取证日志。
+    if (!g_sh.wv) { Blog("error page skipped: no webview url=%s", W2A(url).c_str()); return; }
     // 2026-11-27 巡检：此前渲染错误页不留痕，日志里 error page 恒为 0，日报统计失真。
     // 这里只补一行取证日志，不改渲染流程。
     Blog("error page url=%s", W2A(url).c_str());
