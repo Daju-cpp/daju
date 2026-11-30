@@ -17046,7 +17046,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 // 小菜单默认态下点一次「最大化」，强制进大面板，便于截图核对整卡布局
                 if (g_homeWnd) PostMessageW(g_homeWnd, WM_LBUTTONDOWN, 0, MAKELPARAM(332, 29));
                 CreateThread(NULL, 0, +[](LPVOID)->DWORD {
-                    Sleep(9000);
+                    Sleep(15000);
                     PostMessageW(g_hwnd, WM_APP_QUIT, 0, 0);
                     return 0;
                 }, NULL, 0, NULL);
