@@ -17952,8 +17952,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
         std::wstring dir = DP(L"update\\");
         CreateDirectoryW(dir.c_str(), NULL);
         std::wstring neu = dir + L"Daju_new.exe";
-        CopyFileW(SelfExe().c_str(), neu.c_str(), FALSE);
-        LogEvent(L"update: 自检，用本体副本模拟新版本");
+        if (argline.find(L"--upd-apply-test-nonew") == std::wstring::npos) {   // nonew：故意不放新包，测回滚
+            CopyFileW(SelfExe().c_str(), neu.c_str(), FALSE);
+            LogEvent(L"update: 自检，用本体副本模拟新版本");
+        } else {
+            DeleteFileW(neu.c_str());
+            LogEvent(L"update: 自检回滚路径（不放新包）");
+        }
         HANDLE th = CreateThread(NULL, 0, [](LPVOID) -> DWORD { Sleep(2000); UpdApplyAndRestart(); return 0; }, NULL, 0, NULL);
         if (th) CloseHandle(th);
     }
