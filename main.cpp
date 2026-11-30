@@ -2580,6 +2580,7 @@ static const wchar_t* kUpdPage      = L"https://github.com/Daju-cpp/Daju-downloa
 
 static volatile LONG g_updBusy = 0;      // 检查线程在飞
 static volatile LONG g_updTestMode = 0;  // 自检模式：不往界面发更新消息（避免弹框卡住退出）
+static volatile LONG g_updDlBusy = 0;    // 下载线程在飞（防止连点两次起两个线程写同一个文件）
 static bool  g_updManual = false;        // 本次是用户手动点的
 static int   g_updRemoteBuild = 0;       // 远端 build（0=没取到）
 static std::wstring g_updRemoteName;     // 远端对外版本名，如 Daju_2
@@ -2740,6 +2741,7 @@ static DWORD WINAPI UpdDlProc(LPVOID) {
     g_updPct = ok ? 100 : -1;
     HWND h = FindWindowW(L"DajuDesktopPetWnd", NULL);
     if (h && !g_updTestMode) PostMessageW(h, WM_APP_UPDDONE, ok ? 1 : 0, 0);
+    InterlockedExchange(&g_updDlBusy, 0);
     return 0;
 }
 
@@ -2756,9 +2758,15 @@ static void UpdStartCheck(bool manual) {
 }
 static void UpdStartDownload() {
     InterlockedExchange(&g_updPct, 0);
+    // 重入保护：下载中再点一次，会开第二个线程往同一个文件里写，最后两个线程互相踩。
+    if (InterlockedCompareExchange(&g_updDlBusy, 1, 0) != 0) {
+        ShowBubble(L"已经在下载了，等它下完喵", 160);
+        return;
+    }
     ShowBubble(L"开始下载新版本，别关电脑喵", 200);
     HANDLE th = CreateThread(NULL, 0, UpdDlProc, NULL, 0, NULL);
     if (th) CloseHandle(th);
+    else InterlockedExchange(&g_updDlBusy, 0);
 }
 // 启动后 40 秒再查一次。放这么晚是因为启动头 30 秒本身在忙（素材解码/皮肤/天气），
 // 这时候再叠一条网络请求会拖慢启动，而用户前 40 秒也不可能去点检查更新。
