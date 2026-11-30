@@ -18115,7 +18115,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     g_bootBrowse = wantBrowse;                 // --browse 首次启动也开浏览器面板
     // 单实例互斥：全局命名互斥，已有实例则把本次请求转交给它并退出，
     // 保证桌面永远只有一只大橘，番茄钟/投喂等状态天然一致
-    HANDLE hSingleton = CreateMutexW(NULL, TRUE, L"Global\\DajuDesktopPet_Singleton");
+    // 自检入口用独立互斥：桌面已经在跑一只大橘时，--upd-test 等自检如果抢主互斥，
+    // 会走「转交给已运行实例」的分支直接退出，自检结果文件根本不会写——看起来像功能坏了。
+    // 实测踩过：17:27 那次自检没写盘，就是被常驻实例吞掉的。
+    bool selfTest = wantUpdTest || wantUpdDl || wantUpdApply || wantHomeTest;
+    HANDLE hSingleton = CreateMutexW(NULL, TRUE,
+        selfTest ? L"Local\\DajuDesktopPet_SelfTest" : L"Global\\DajuDesktopPet_Singleton");
     bool already = (hSingleton != NULL && GetLastError() == ERROR_ALREADY_EXISTS);
     if (hSingleton == NULL) {   // 无全局权限（极端情况）回退到本会话互斥
         hSingleton = CreateMutexW(NULL, TRUE, L"Local\\DajuDesktopPet_Singleton");
