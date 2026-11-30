@@ -2757,6 +2757,33 @@ static DWORD WINAPI UpdAutoProc(LPVOID) {
     UpdStartCheck(false);
     return 0;
 }
+// 自检入口（--upd-test）：不弹任何窗，把取到的元数据落到 data\upd_test.txt 后退出。
+// 用来在不点界面的情况下验证"三条通道能不能拿到 version.json、字段解析对不对"。
+static DWORD WINAPI UpdTestProc(LPVOID) {
+    std::wstring js;
+    const wchar_t* urls[3] = { kUpdGiteeRaw, kUpdGhRaw, kUpdGhFastRaw };
+    for (int i = 0; i < 3 && js.empty(); i++) {
+        if (!urls[i] || !urls[i][0]) continue;
+        js = HttpGet(urls[i]);
+    }
+    std::wstring out;
+    if (js.empty()) {
+        out = L"fetch=FAIL\r\n";
+    } else {
+        out = L"fetch=OK\r\n";
+        out += L"name=" + UpdJStr(js, L"name") + L"\r\n";
+        out += L"build=" + std::to_wstring(UpdJInt(js, L"build")) + L"\r\n";
+        out += L"seq=" + UpdJStr(js, L"seq") + L"\r\n";
+        out += L"exe_url=" + UpdJStr(js, L"exe_url") + L"\r\n";
+        out += L"exe_sha256=" + UpdJStr(js, L"exe_sha256") + L"\r\n";
+        out += L"local_build=" + std::to_wstring(kAppBuild) + L"\r\n";
+        out += std::wstring(L"need_update=") + ((UpdJInt(js, L"build") > kAppBuild) ? L"yes" : L"no") + L"\r\n";
+    }
+    WriteUtf8File(DP(L"upd_test.txt"), out);
+    HWND h = FindWindowW(L"DajuDesktopPetWnd", NULL);
+    if (h) PostMessageW(h, WM_APP_QUIT, 0, 0);
+    return 0;
+}
 
 // 用一条 .bat 做替换：进程退出后 3 秒，改名→放新→启动；任何一步失败都把旧 exe 改回来。
 // 写成 ANSI（CP_ACP）而不是 UTF-8：cmd 解析 .bat 按当前代码页，UTF-8 遇到中文路径会崩行。
@@ -17687,6 +17714,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     bool wantExport = (argline.find(L"--export") != std::wstring::npos);     // 直接导出真备份
     bool wantOverview = (argline.find(L"--overview") != std::wstring::npos); // 今日总览（并 dump 一份文本便于自检）
     bool wantBrowse = (argline.find(L"--browse") != std::wstring::npos);     // 直接开大橘浏览器（桌面快捷方式）
+    bool wantUpdTest = (argline.find(L"--upd-test") != std::wstring::npos);  // 在线更新自检：写 upd_test.txt 后退出
     // --import "包路径" 直接导入（跳过选文件对话框，命令行/自检用）
     std::wstring importPath;
     size_t ip = argline.find(L"--import");
@@ -17883,6 +17911,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     PostMessageW(hwnd, WM_APP_BOOTDEFER, 0, 0);
     {   // 在线更新：启动 40 秒后自动查一次（只打气泡，不弹窗；手动点才问是否下载）
         HANDLE th = CreateThread(NULL, 0, UpdAutoProc, NULL, 0, NULL);
+        if (th) CloseHandle(th);
+    }
+    if (wantUpdTest) {   // 自检：立刻跑一次取元数据，写文件后退出
+        HANDLE th = CreateThread(NULL, 0, UpdTestProc, NULL, 0, NULL);
         if (th) CloseHandle(th);
     }
 
