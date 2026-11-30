@@ -2821,7 +2821,9 @@ static DWORD WINAPI UpdTestProc(LPVOID) {
         out += std::wstring(L"need_update=") + (UpdSeqNewer(UpdJInt(js, L"build"), UpdJStr(js, L"seq")) ? L"yes" : L"no") + L"\r\n";
     }
     WriteUtf8File(DP(L"upd_test.txt"), out);
-    HWND h = FindWindowW(L"DajuDesktopPetWnd", NULL);
+    // 必须发给自己这个进程的窗口：桌面可能还跑着另一只大橘，FindWindowW 会拿到别人的窗口，
+    // 一发 WM_APP_QUIT 就把用户正在用的大橘关掉，而自检进程自己永远不退出（实测踩过）。
+    HWND h = g_hwnd ? g_hwnd : FindWindowW(L"DajuDesktopPetWnd", NULL);
     if (h) PostMessageW(h, WM_APP_QUIT, 0, 0);
     return 0;
 }
@@ -2850,7 +2852,7 @@ static DWORD WINAPI UpdDlTestProc(LPVOID) {
                + L"\r\n";
     }
     WriteUtf8File(DP(L"upd_dl_test.txt"), out);
-    HWND h = FindWindowW(L"DajuDesktopPetWnd", NULL);
+    HWND h = g_hwnd ? g_hwnd : FindWindowW(L"DajuDesktopPetWnd", NULL);   // 同 upd_test：只关自己
     if (h) PostMessageW(h, WM_APP_QUIT, 0, 0);
     return 0;
 }
