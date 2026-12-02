@@ -1,7 +1,7 @@
 // ============================================================
 //  大橘 桌面宠物 Daju_1 · Build 30 (C++ / Win32 + GDI+)
 //  【版本口径】对外只显示 "Daju_1"（面板左下角、菜单、备份包、安装包）；Build 号
-//  （Build 30 · 261130-2）不对外露面，只写在 kBuildTag、boot.log 与仓库里可查。
+//  （Build 30 · 261130-3）不对外露面，只写在 kBuildTag、boot.log 与仓库里可查。
 //  改动来源以 _archive\builds 里的备份和《大橘更新史》为准，
 //  代码注释只写"为什么这样写"，不再逐条标注首次出现在哪一版。
 //  - 透明、置顶、无边框窗口；任务栏不显示图标（桌宠本体）
@@ -124,8 +124,8 @@ static int      g_feedTimeout = 0;       // 投喂走向目标超时计数（防
 // 从大面板点「投喂食物」时先关面板播吃饭动画，动画结束再自动把面板放回来。
 // 这样既满足「点选项不要丢面板」，又不至于让吃饭动画被贴满工作区的大面板挡住。
 static bool     g_homeReopenAfterFeed = false;
-static POINT    g_rightClickPos = {0, 0};   // 全局钩子记录的用户最近一次右键位置（即被投喂文件图标位置）
-static HHOOK    g_mouseHook = NULL;
+static POINT    g_rightClickPos = {0, 0};   // 菜单弹出事件记录的用户最近一次右键位置（即被投喂文件图标位置）
+static HWINEVENTHOOK g_menuEvtHook = NULL; // 只监听"弹出菜单出现"的 WinEvent，不再用全局鼠标钩子
 static int      g_randT      = 20 + (rand() % 120);
 static int      g_sitT       = 0;
 static int      g_faceUserT  = 0;
@@ -285,6 +285,9 @@ static int  g_noteMaxW = 900, g_noteMaxH = 700;   // 最大化尺寸（工作区
 // ---------- 通用提醒气泡 ----------
 static void LogEvent(const std::wstring& what);   // 锁屏期间提醒攒着要记日志（定义在托盘区）
 static bool g_sessionLocked = false;              // 锁屏 / 挂起中（原定义移到此处，气泡要先判它）
+// 非界面线程的提醒气泡：wParam=new std::wstring*，lParam=帧数。
+// 定义位置放在气泡这边而不是 WM_APP 那一片（那边的 #define 在 500 行后，ShowBubble 在前，用不到）。
+#define WM_APP_BUBBLE     (WM_APP + 26)
 static std::wstring g_bubbleText;
 static int g_bubbleT = 0;               // 气泡剩余显示帧（30ms/帧）
 static int g_bubbleScale = 100;         // 气泡停留倍率（60=短 / 100=标准 / 150=长），启动时从注册表读
@@ -294,8 +297,36 @@ static void ShowBubble(const std::wstring& t, int frames) {
         frames = (int)((long long)frames * g_bubbleScale / 100);
         if (frames < 1) frames = 1;
     }
-    g_bubbleText = t; g_bubbleT = frames;
+    // 2026-12-02 稳定性加固：g_bubbleText 原本是个"谁都能写、界面线程在读"的裸 std::wstring。
+    // TempThread / Translate / MailJob / MailTrans / UpdDl 这五条工作线程都直接调 ShowBubble，
+    // 而赋值会先释放旧缓冲、再申请新缓冲；界面线程若正在 DrawBubble 里拿 c_str() 排版，
+    // 读到的就是已释放的内存 —— 概率性 0xC0000005，或者堆块被踩坏后几十分钟才崩，极难定位。
+    // 全库没有 mutex / atomic 护着它（只有 21 处 Interlocked 管 LONG 标志）。
+    // 所以改成：非界面线程只投递，字符串在界面线程里落地。168 个调用点不用动。
+    DWORD uiTid = (g_hwnd && IsWindow(g_hwnd)) ? GetWindowThreadProcessId(g_hwnd, NULL) : 0;
+    if (!uiTid || GetCurrentThreadId() == uiTid) {      // 界面线程（或窗口还没建）：就地写
+        g_bubbleText = t; g_bubbleT = frames;
+        return;
+    }
+    std::wstring* heap = new std::wstring(t);
+    if (!PostMessageW(g_hwnd, WM_APP_BUBBLE, (WPARAM)heap, (LPARAM)frames)) {
+        // 投不过去（窗口正在销毁）：此时不会再有绘制线程读它，直接写也算安全
+        delete heap;
+        g_bubbleText = t; g_bubbleT = frames;
+    }
 }
+
+// 面板内的「检查更新」状态（2026-12-01）。
+// 起因：检查结果原来只走 ShowBubble，而气泡画在桌宠那块 160px 见方的小窗上；
+// 「大橘的家」是独立的 WS_EX_TOPMOST 窗口，贴满工作区时整块压在桌宠窗上面，
+// 于是面板里点「检查更新」的所有反馈（正在查 / 已是最新 / 连不上）一条都看不见，
+// 现象就是「点了没反应」。所以状态先写在这，由面板自己画出来，气泡只当桌面上的补充。
+static std::wstring g_updStatus;                       // 空 = 没查过，无可说
+// 面板控件表是按「尺寸+最大化态」缓存的（HomeControls），只改状态字符串不会触发重建，
+// 会停在开工那一刻的旧文案（实测：检查跑完、event.log 有记录，面板上的字却没变）。
+// 所以状态一改就把这个版本号 +1，让缓存作废、控件重排一次。
+static int g_updStatusRev = 0;
+static void UpdSetStatus(const std::wstring& s);       // 定义在更新模块里（要能顺带重画面板）
 
 // 重要提醒的系统级兜底。自绘气泡只在桌宠可见时有用（专注模式收缩、桌面被遮挡、
 // 或大橘被隐藏时看不到），所以关键提醒再走一条托盘气泡（NIF_INFO），实现在托盘区（TrayAdd 之后）。
@@ -407,6 +438,10 @@ static std::wstring g_bootFeedPath;
 static bool g_bootCrashTest = false;
 static bool g_bootGuide = false;           // 首启引导：wWinMain 里算好，延期段再弹
 static bool g_selfHomeTest = false;        // --home-test：开大面板停留几秒后自动退出
+static bool g_selfUpdUi = false;           // --upd-ui：配合 --home-test，让程序自己走一遍「检查更新」
+static bool g_selfLeakTest = false;        // --leak-test：反复开关大面板 50 次，采样 WS/GDI/USER/句柄
+static volatile LONG g_leakSteps = 0;      // 已完成的开关次数（线程等界面线程做完再下一步）
+static std::wstring g_leakOut;             // 曲线文本，跑完一次性落盘
 static bool g_bootBrowse = false;      // --browse 首次启动直接开浏览器面板
 static bool g_bootDeferDone = false;
 // GPU：按适配器（LUID）分别统计，每块显卡一行
@@ -485,9 +520,11 @@ static int g_weatherLastHour = -1;      // 上次播报的小时（-1=首次立�
 #define WM_APP_VISHEAL    (WM_APP + 13)  // 主窗被面板 SW_HIDE 后无人恢复时，由自检兜底显示
 #define WM_APP_MAILJOB    (WM_APP + 20)  // 邮件后台任务完成（lParam = new MailJob*，界面线程回收）
 #define WM_APP_MAILTRANS  (WM_APP + 21)  // 邮件翻译完成（wParam=1 成功 / 0 失败，lParam=new std::wstring）
+#define WM_APP_LEAK       (WM_APP + 27)  // 自检：开关一次大面板并采样资源（--leak-test）
 #define WM_APP_UPDATE     (WM_APP + 22)  // 在线更新：检查结果回到界面线程（lParam: 0=自动 1=手动触发）
 #define WM_APP_UPDDONE    (WM_APP + 23)  // 在线更新：exe 下载+校验完成（wParam: 1=成功 0=失败）
 #define WM_APP_GUIDE      (WM_APP + 24)  // 首启引导：等主窗起来后再弹卡片
+#define WM_APP_UPDUI      (WM_APP + 25)  // 自检用：面板开好后由程序自己点一次「检查更新」（--upd-ui）
 static HWND g_weatherBar = NULL;        // 天气小条窗口
 static std::wstring g_barTemp, g_barHum, g_barUV, g_barDesc;   // 小条数据
 static std::vector<int> g_barHours, g_barTemps;                // 24 小时折线（整点小时 + 温度）
@@ -523,13 +560,13 @@ static HWND g_pomoWnd = NULL;
 static HWND g_overviewWnd = NULL;        // 今日总览面板
 static const wchar_t* kAppVerStr = L"Daju_1";   // 面板左下角/菜单/备份包共用。对外只显示这个，
                                                  // Build 号一律不露（Build 30 只在代码库与本文件里查）
-static const wchar_t* kBuildTag = L"build30 · 261130-2";  // 内部 build 代号（2026-12-01 当天第 2 次改版，小更新只加 seq 不升 build），
+static const wchar_t* kBuildTag = L"build30 · 261130-3";  // 内部 build 代号（2026-12-01 当天第 3 次改版，小更新只加 seq 不升 build），
                                                           // 只写进日志/备份清单，界面不显示
 // 在线更新用：build 是整数大版本号（与 kBuildTag 的 30 对应，升版时两处一起改），
 // seq 是当天第几次改版。比较版本只比这两个，绝不用 exe 哈希——MinGW 链接写时间戳，
 // 同源码重编哈希就变，用哈希判断会天天提示更新（2026-11-29 已踩过一次）。
 static const int kAppBuild = 30;
-static const wchar_t* kAppSeq = L"261130-2";
+static const wchar_t* kAppSeq = L"261130-3";
 static ULONGLONG g_pomoLastSec = (ULONGLONG)-1;   // 面板倒计时按秒重绘的节流标记
 static void SavePomoCfg();
 static void LoadPomoCfg();
@@ -2585,7 +2622,19 @@ static volatile LONG g_updBusy = 0;      // 检查线程在飞
 static volatile LONG g_updTestMode = 0;  // 自检模式：不往界面发更新消息（避免弹框卡住退出）
 static volatile LONG g_updDlBusy = 0;    // 下载线程在飞（防止连点两次起两个线程写同一个文件）
 static bool  g_updManual = false;        // 本次是用户手动点的
-static int   g_updRemoteBuild = 0;       // 远端 build（0=没取到）
+// 2026-12-02 稳定性加固（S3）：更新元数据不再让检查线程直接写全局串。
+// 原来 UpdCheckProc 在后台线程里直接赋值 g_updRemoteName / g_updExeUrl 等 std::wstring，
+// 而下载线程 UpdDlProc 会从同一批全局读 exe_url / exe_sha256 去下载和校验。
+// std::wstring 赋值是“先释放旧缓冲、再换新缓冲”，一旦两边交叠，下载线程拿到的 c_str()
+// 就指向已释放内存 —— 概率性 0xC0000005，或堆被踩坏很久之后才崩。
+// 现在改成：检查线程只填一份堆上的快照（UpdMeta），随 WM_APP_UPDATE 的 lParam 交给
+// 界面线程落地；下载线程开工前把自己的 url/sha 拷走，谁都不再共享可变全局串。
+struct UpdMeta {
+    int build = 0;
+    std::wstring name, seq, exeUrl, exeSha, fullUrl, notes;
+};
+struct UpdDlTask { std::wstring url, sha; };
+static int   g_updRemoteBuild = 0;       // 远端 build（0=没取到）——只由界面线程写
 static std::wstring g_updRemoteName;     // 远端对外版本名，如 Daju_2
 static std::wstring g_updRemoteSeq;      // 远端 seq，如 261130-1
 static std::wstring g_updExeUrl, g_updExeSha, g_updFullUrl, g_updNotes;
@@ -2704,30 +2753,40 @@ static DWORD WINAPI UpdCheckProc(LPVOID p) {
     bool manual = (p != NULL);
     std::wstring js;
     UpdLoadMeta(js);
-    g_updRemoteBuild = 0;
+    UpdMeta* m = new UpdMeta();                  // 只填自己这份，不碰界面线程的全局串
     if (!js.empty()) {
         int b = UpdJInt(js, L"build");
         if (b > 0) {
-            g_updRemoteBuild = b;
-            g_updRemoteName  = UpdJStr(js, L"name");
-            g_updRemoteSeq   = UpdJStr(js, L"seq");
-            g_updExeUrl      = UpdJStr(js, L"exe_url");
-            g_updExeSha      = UpdJStr(js, L"exe_sha256");
-            g_updFullUrl     = UpdJStr(js, L"full_url");
-            g_updNotes       = UpdJStr(js, L"notes");
+            m->build   = b;
+            m->name    = UpdJStr(js, L"name");
+            m->seq     = UpdJStr(js, L"seq");
+            m->exeUrl  = UpdJStr(js, L"exe_url");
+            m->exeSha  = UpdJStr(js, L"exe_sha256");
+            m->fullUrl = UpdJStr(js, L"full_url");
+            m->notes   = UpdJStr(js, L"notes");
         }
     }
     HWND h = FindWindowW(L"DajuDesktopPetWnd", NULL);
-    if (h) PostMessageW(h, WM_APP_UPDATE, manual ? 1 : 0, 0);
+    if (h) {
+        if (!PostMessageW(h, WM_APP_UPDATE, manual ? 1 : 0, (LPARAM)m)) delete m;   // 投不过去自己收
+    } else delete m;
     InterlockedExchange(&g_updBusy, 0);
     return 0;
 }
-static DWORD WINAPI UpdDlProc(LPVOID) {
+static DWORD WINAPI UpdDlProc(LPVOID p) {
+    std::wstring url, sha;
+    if (p) {                                   // 正常路径：用界面线程拷给我的那份
+        UpdDlTask* t = (UpdDlTask*)p;
+        url = t->url; sha = t->sha;
+        delete t;
+    } else {                                   // 自检路径（--upd-dl-test）：调用方就是写方，读全局等价于读局部
+        url = g_updExeUrl; sha = g_updExeSha;
+    }
     std::wstring dir = DP(L"update\\");
     CreateDirectoryW(dir.c_str(), NULL);
     std::wstring tmp = dir + L"Daju_new.exe";
     bool ok = false;
-    if (!g_updExeUrl.empty()) ok = UpdDownloadFile(g_updExeUrl, tmp);
+    if (!url.empty()) ok = UpdDownloadFile(url, tmp);
     if (!ok && kUpdGhFastExe[0]) {          // 主源失败换镜像再试一次
         InterlockedExchange(&g_updPct, 0);
         ok = UpdDownloadFile(kUpdGhFastExe, tmp);
@@ -2736,12 +2795,12 @@ static DWORD WINAPI UpdDlProc(LPVOID) {
         InterlockedExchange(&g_updPct, 0);
         ok = UpdDownloadFile(kUpdGhExe, tmp);
     }
-    if (ok && !g_updExeSha.empty()) {
+    if (ok && !sha.empty()) {
         std::wstring got = Sha256Hex(tmp);
-        ok = (got.size() == g_updExeSha.size() && _wcsicmp(got.c_str(), g_updExeSha.c_str()) == 0);
+        ok = (got.size() == sha.size() && _wcsicmp(got.c_str(), sha.c_str()) == 0);
         if (!ok) { LogEvent(L"update: SHA256 不一致，丢弃下载"); DeleteFileW(tmp.c_str()); }
     }
-    g_updPct = ok ? 100 : -1;
+    InterlockedExchange(&g_updPct, ok ? 100 : -1);   // 和其它 4 处一致：进度只能走 Interlocked，界面线程在并发读
     HWND h = FindWindowW(L"DajuDesktopPetWnd", NULL);
     if (h && !g_updTestMode) PostMessageW(h, WM_APP_UPDDONE, ok ? 1 : 0, 0);
     InterlockedExchange(&g_updDlBusy, 0);
@@ -2755,13 +2814,21 @@ static const long long kUpdAutoMinGap = 60LL * 60LL;
 static std::wstring UpdStateRead(const std::wstring& path);
 static long long UpdLastSec();
 static void UpdLastSave(long long s);
+// 写状态 + 立刻重画：面板开着的时候，状态必须在面板里当场看得见，
+// 不能等下一条 Tick 或下一次界面重绘（否则还是「点了没反应」）。
+static void UpdSetStatus(const std::wstring& s) {
+    g_updStatus = s;
+    g_updStatusRev++;                                   // 让 HomeControls 的缓存失效，文案才换得掉
+    if (g_homeWnd && IsWindow(g_homeWnd)) RenderGlassSheet(g_homeWnd);
+    if (g_hwnd && IsWindow(g_hwnd)) Redraw(g_hwnd);
+}
 static void UpdStartCheck(bool manual) {
     if (InterlockedCompareExchange(&g_updBusy, 1, 0) != 0) {
-        if (manual) ShowBubble(L"正在检查更新，稍等一下喵", 160);
+        if (manual) { ShowBubble(L"正在检查更新，稍等一下喵", 160); UpdSetStatus(L"正在检查更新…"); }
         return;
     }
     g_updManual = manual;
-    if (manual) ShowBubble(L"正在检查更新…", 160);
+    if (manual) { ShowBubble(L"正在检查更新…", 160); UpdSetStatus(L"正在检查更新…"); }
     UpdLastSave((long long)time(NULL));   // 记下这次检查时间，给自动检查做 1 小时节流用
     HANDLE th = CreateThread(NULL, 0, UpdCheckProc, manual ? (LPVOID)1 : NULL, 0, NULL);
     if (th) CloseHandle(th);
@@ -2775,9 +2842,12 @@ static void UpdStartDownload() {
         return;
     }
     ShowBubble(L"开始下载新版本，别关电脑喵", 200);
-    HANDLE th = CreateThread(NULL, 0, UpdDlProc, NULL, 0, NULL);
+    UpdDlTask* task = new UpdDlTask();         // 拷一份走：下载线程不再读全局串
+    task->url = g_updExeUrl;
+    task->sha = g_updExeSha;
+    HANDLE th = CreateThread(NULL, 0, UpdDlProc, task, 0, NULL);
     if (th) CloseHandle(th);
-    else InterlockedExchange(&g_updDlBusy, 0);
+    else { delete task; InterlockedExchange(&g_updDlBusy, 0); }
 }
 // 自动检查的入口：过了节流窗口才真去查。手动点「检查更新」走 UpdStartCheck(true)，不受节流影响。
 static void UpdAutoCheckIfDue() {
@@ -2816,6 +2886,10 @@ static DWORD WINAPI UpdAutoProc(LPVOID) {
 // 新旧判断的唯一口径：build 大即升；build 相等则 seq 字符串大（同格式 YYMMDD-N，字典序即时间序）即升。
 // 检查结果和自检输出都走这里，免得两处判断不一致。
 static bool UpdSeqNewer(int rb, const std::wstring& rs) {
+    // 本地 seq 已经比远端新 → 本地就是更新的小版本（可能改了还没发），此时哪怕远端 build 更大
+    // 也不能把用户往回拽。这是 build 31 桥值带来的真问题：所有 build 30 的新客户端都会
+    // 被判定「有更新」，然后被拉回 seq 更旧的包。seq 倒挂一律判最新。
+    if (!rs.empty() && wcscmp(rs.c_str(), kAppSeq) < 0) return false;
     if (rb > kAppBuild) return true;
     if (rb == kAppBuild && !rs.empty() && wcscmp(rs.c_str(), kAppSeq) > 0) return true;
     return false;
@@ -2866,19 +2940,20 @@ static DWORD WINAPI UpdDlTestProc(LPVOID) {
     if (js.empty()) {
         out = L"fetch=FAIL\r\n";
     } else {
-        g_updExeUrl = UpdJStr(js, L"exe_url");
-        g_updExeSha = UpdJStr(js, L"exe_sha256");
-        UpdDlProc(NULL);
+        std::wstring url = UpdJStr(js, L"exe_url");          // 自检也不写全局：自己拿一份
+        std::wstring expectSha = UpdJStr(js, L"exe_sha256");
+        UpdDlTask* task = new UpdDlTask(); task->url = url; task->sha = expectSha;
+        UpdDlProc(task);
         std::wstring p = DP(L"update\\") + L"Daju_new.exe";
         WIN32_FILE_ATTRIBUTE_DATA fa; ZeroMemory(&fa, sizeof(fa));
         bool has = GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fa) != FALSE;
-        std::wstring sha = has ? Sha256Hex(p) : L"";
-        out = L"url=" + g_updExeUrl + L"\r\n";
-        out += L"expect_sha=" + g_updExeSha + L"\r\n";
-        out += L"got_sha=" + sha + L"\r\n";
+        std::wstring gotSha = has ? Sha256Hex(p) : L"";
+        out = L"url=" + url + L"\r\n";
+        out += L"expect_sha=" + expectSha + L"\r\n";
+        out += L"got_sha=" + gotSha + L"\r\n";
         out += L"size=" + std::to_wstring(has ? fa.nFileSizeLow : 0) + L"\r\n";
         out += std::wstring(L"sha_match=") +
-               ((!sha.empty() && !g_updExeSha.empty() && _wcsicmp(sha.c_str(), g_updExeSha.c_str()) == 0) ? L"yes" : L"no")
+               ((!gotSha.empty() && !expectSha.empty() && _wcsicmp(gotSha.c_str(), expectSha.c_str()) == 0) ? L"yes" : L"no")
                + L"\r\n";
     }
     WriteUtf8File(DP(L"upd_dl_test.txt"), out);
@@ -2972,7 +3047,10 @@ static void UpdApplyAndRestart() {
 static void UpdOnResult(bool manual) {
     if (g_updRemoteBuild <= 0) {
         LogEvent(L"update: 检查失败（三个更新源都没拿到 version.json）");
-        if (manual) ShowBubble(L"检查失败：连不上更新源，过会儿再点一次", 220);
+        if (manual) {
+            ShowBubble(L"检查失败：连不上更新源，过会儿再点一次", 220);
+            UpdSetStatus(L"检查失败：连不上更新源");
+        }
         return;
     }
     // build 是内部大版本号，seq 是同日小更新号（YYMMDD-N）。以前只比 build，
@@ -2991,11 +3069,17 @@ static void UpdOnResult(bool manual) {
     }
     if (!newer) {
         LogEvent(L"update: 已是最新");
-        if (manual) ShowBubble(std::wstring(L"已是最新版本 ") + kAppVerStr + L"（" + kAppSeq + L"）", 200);
+        // 口径按用户定的：没更新就直说「未发现任何新版本」，同时把当前版本带上，
+        // 免得用户不知道刚比的是哪一版。
+        if (manual) {
+            UpdSetStatus(L"未发现任何新版本");
+            ShowBubble(std::wstring(L"未发现任何新版本（已是 ") + kAppVerStr + L" · " + kAppSeq + L"）", 200);
+        }
         return;
     }
     std::wstring nm = g_updRemoteName.empty() ? L"新版本" : g_updRemoteName;
     LogEvent(L"update: 发现新版本 " + nm + L" build " + std::to_wstring(g_updRemoteBuild));
+    if (manual) UpdSetStatus(std::wstring(L"发现新版本 ") + nm);   // 弹框之前先落状态：面板上的字不会因为弹窗挡住而丢
     if (!manual) {
         ShowBubbleImportant(std::wstring(L"发现新版本 ") + nm + L"，在「大橘的家 → 系统与安全 → 检查更新」里装喵", 220, L"大橘有新版本");
         return;
@@ -3029,9 +3113,11 @@ static void UpdOnResult(bool manual) {
 static void UpdOnDownloaded(bool ok) {
     if (!ok) {
         ShowBubble(L"下载没成功或校验没过，先别更新，过会儿再试", 240);
+        UpdSetStatus(L"下载失败：校验没过或断了，再试一次");
         BalloonNotify(L"大橘更新失败", L"下载中断或文件校验不一致");
         return;
     }
+    UpdSetStatus(L"新版本已下载好，等替换重启");
     std::wstring nm = g_updRemoteName.empty() ? std::wstring(L"新版本") : g_updRemoteName;
     if (MessageBoxW(g_hwnd, (L"新版本已下载并校验通过：" + nm +
                     L"\n\n点「是」大橘会保存现场后退出，替换程序并自动重启（约 5 秒）。\n点「否」下次再装。").c_str(),
@@ -6445,6 +6531,21 @@ static void OnTick(HWND hwnd) {
             }
         }
     }
+    // 崩溃守护连续 3 层停手后留下的标记：让用户知道「不是坏了，是不再自己爬起来了」。
+    {
+        static bool guardStopChecked = false;
+        if (!guardStopChecked && GetTickCount64() - g_appStartTick > 3200) {
+            guardStopChecked = true;
+            std::wstring gsp = DP(L"update\\guard_stop.txt");
+            if (GetFileAttributesW(gsp.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                std::wstring when = UpdStateRead(gsp);
+                DeleteFileW(gsp.c_str());
+                while (!when.empty() && (when.back() == L'\r' || when.back() == L'\n' || when.back() == L' ')) when.pop_back();
+                LogEvent(L"guard: 上次连续崩溃达上限已停止重启" + (when.empty() ? std::wstring() : (L"（" + when + L"）")));
+                ShowBubble(L"上次连续崩了 3 次，自动重启已经停手；你手动打开我就回来了", 500);
+            }
+        }
+    }
     // 上一轮是「更新装好后的第一次启动」：读走 pending_ver.txt，说一句升到哪个版本了。
     // 用独立的一次性开关，避免和上面 apply_fail 的检查互相影响。
     {
@@ -6715,9 +6816,11 @@ static const std::vector<GlassCtrl>& HomeControls() {
     static std::vector<GlassCtrl> v;
     static int builtW = -999, builtH = -999;
     static bool builtMax = false;
-    if (!v.empty() && builtW == g_homeW && builtH == g_homeH && builtMax == g_homeMax) return v;
+    static int builtRev = -1;            // 版本号/检查更新状态的版本，变了才重建（见 g_updStatusRev）
+    if (!v.empty() && builtW == g_homeW && builtH == g_homeH && builtMax == g_homeMax
+        && builtRev == g_updStatusRev) return v;
     v.clear();
-    builtW = g_homeW; builtH = g_homeH; builtMax = g_homeMax;
+    builtW = g_homeW; builtH = g_homeH; builtMax = g_homeMax; builtRev = g_updStatusRev;
 
     if (!g_homeMax) {
         // ---------- 小菜单（460×600，原版布局，位置/尺寸和以前一致） ----------
@@ -6763,8 +6866,10 @@ static const std::vector<GlassCtrl>& HomeControls() {
         v.push_back({GC::BUTTON, IDM_WEBMODE, {228,516,440,546}, L"", NULL});
         // 小菜单原本这行只是版本号文字。2026-11-30 改成可点按钮：点它就是查更新，
         // 版本号仍显示在按钮上（kAppVerStr 统一取常量，避免升版漏改）。
+        // 2026-12-01：按钮要能自己报结果——面板压着桌宠窗，气泡看不见，
+        // 所以「正在检查… / 未发现任何新版本 / 连不上」直接写在这颗按钮上。
         v.push_back({GC::BUTTON, IDM_CHECKUPDATE, {130,554,350,580},
-                     std::wstring(L"检查更新 · ") + kAppVerStr, NULL});
+                     g_updStatus.empty() ? (std::wstring(L"检查更新 · ") + kAppVerStr) : g_updStatus, NULL});
         return v;
     }
 
@@ -6917,7 +7022,10 @@ static const std::vector<GlassCtrl>& HomeControls() {
         int halfW4 = (r4.right - r4.left - 12) / 2;
         RECT b41 = r4; b41.right = b41.left + halfW4;
         RECT b42 = r4; b42.left = b41.right + 12;
-        v.push_back({GC::BUTTON, IDM_CHECKUPDATE, b41, L"检查更新", NULL});
+        // 按钮自己也变一下：检查中的那几秒，用户要能马上看出「点了、在跑」。
+        // 结论仍写在左下角版本行（这里只有半宽，塞不下整句）。
+        v.push_back({GC::BUTTON, IDM_CHECKUPDATE, b41,
+                     (g_updStatus == L"正在检查更新…") ? L"正在检查…" : L"检查更新", NULL});
         v.push_back({GC::BUTTON, IDM_GUIDE,       b42, L"新手引导", NULL});
         // 数据与备份：导出/导入原本只在小菜单里，这里补成同一行两个按钮，
         // 用户换机、清盘时不用先切回小菜单。功能复用既有的 ExportBackup / DoImportBackup。
@@ -6930,7 +7038,11 @@ static const std::vector<GlassCtrl>& HomeControls() {
     }
 
     // 版本号：面板左下角（统一取 kAppVerStr，避免以后升版漏改这里）
-    v.push_back({GC::LABEL, 0, {padX, H - 42, padX + 320, H - 12}, kAppVerStr, NULL});
+    // 2026-12-01：这一行顺带当「检查更新」的结果栏——面板盖住桌宠窗，气泡提示看不见，
+    // 检查结论必须有地方落地，且这行本来就常显、不加高度不改卡片布局。
+    v.push_back({GC::LABEL, 0, {padX, H - 42, padX + 320, H - 12},
+                 g_updStatus.empty() ? std::wstring(kAppVerStr)
+                                     : (std::wstring(kAppVerStr) + L" · " + g_updStatus), NULL});
     return v;
 }
 // ---------- 大面板键盘层 ----------
@@ -10301,14 +10413,33 @@ static bool GetDesktopItemPosByName(const std::wstring& fileName, int& outX, int
 
 // ---------- 投喂入口：走过去吃掉文件/文件夹 ----------
 static void MoveToRecycleBin(const std::wstring& path);   // 前向声明
-// 全局低级鼠标钩子：记录用户最近一次右键位置（投喂前必然右键文件，位置即图标）
-static LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wp, LPARAM lp) {
-    if (nCode >= 0 && wp == WM_RBUTTONDOWN) {
-        MSLLHOOKSTRUCT* ms = (MSLLHOOKSTRUCT*)lp;
-        g_rightClickPos.x = ms->pt.x;
-        g_rightClickPos.y = ms->pt.y;
+// 记录用户最近一次右键位置（投喂前必然右键文件，位置即图标）。
+// 2026-12-02 稳定性加固：原来这里装的是 WH_MOUSE_LL 全局低级鼠标钩子。
+// 那是系统级钩子——每个鼠标事件都要投递到本进程的界面线程回调一次，界面线程一旦被
+// MessageBox / Sleep / 抓屏挡住，整台机器的鼠标都会被挂住；超时次数多了系统还会静默
+// 摘掉钩子，投喂定位随之失效且不报任何错误（比崩溃更难查）。
+// 现在改成 SetWinEventHook(EVENT_SYSTEM_MENUPOPUPSTART, WINEVENT_OUTOFCONTEXT)：
+// 只在"某个弹出菜单刚出现"这一下回调一次，此刻光标还停在右键落点，GetCursorPos 即可。
+// 零注入、零逐事件成本，也不依赖界面线程的实时响应。
+static void CALLBACK MenuPopupEvtProc(HWINEVENTHOOK, DWORD ev, HWND wnd, LONG, LONG, DWORD, DWORD) {
+    if (ev != EVENT_SYSTEM_MENUPOPUPSTART) return;
+    // 只要外部（资源管理器 / 别的程序）的弹出菜单：本程序自己的面板全是自绘的，
+    // 不会触发这个事件；万一日后真触发，按 pid 排除，免得把自己菜单的位置当成目标
+    DWORD pid = 0;
+    if (wnd) GetWindowThreadProcessId(wnd, &pid);
+    if (pid == GetCurrentProcessId()) return;
+    POINT p;
+    if (GetCursorPos(&p)) {
+        g_rightClickPos.x = p.x; g_rightClickPos.y = p.y;
+        // 留一行日志：这个钩子换成 WinEvent 之后，投喂定位是否还在工作，靠 event.log 就能看。
+        // 右键在各种程序里都可能弹菜单，30 秒才记一条，免得把日志刷满。
+        static DWORD lastLogTick = 0;
+        DWORD now = GetTickCount();
+        if (now - lastLogTick > 30000) {
+            lastLogTick = now;
+            LogEvent(L"feed: 记录右键位置 " + std::to_wstring(p.x) + L"," + std::to_wstring(p.y));
+        }
     }
-    return CallNextHookEx(NULL, nCode, wp, lp);
 }
 
 static void DoFeed(const std::wstring& path) {
@@ -10344,8 +10475,12 @@ static void DoFeed(const std::wstring& path) {
 // ---------- 移动到回收站 ----------
 static void MoveToRecycleBin(const std::wstring& path) {
     wchar_t from[MAX_PATH * 2] = {0};
-    wcscpy_s(from, path.c_str());
-    from[path.length() + 1] = 0;
+    // 2026-12-02 稳定性加固：原来用 wcscpy_s，源串超过缓冲区时它不是截断而是走
+    // invalid parameter handler —— 会直接把进程终止掉（投喂一个超长路径的文件就能触发）。
+    // 改成 _TRUNCATE 版本：超长就截断，最多是这个文件删不掉，不会崩。
+    // 后面那句 from[len+1]=0 也不用再手动写：wcsncpy_s 已经补了结尾的 NUL，
+    // 而 SHFileOperation 要求的是"双 NUL 结尾"，这里靠数组整体清零满足。
+    wcsncpy_s(from, _countof(from), path.c_str(), _TRUNCATE);
     SHFILEOPSTRUCTW fo = {0};
     fo.hwnd = g_hwnd;
     fo.wFunc = FO_DELETE;
@@ -17205,10 +17340,34 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             BootMark(L"defer_done");
             // 首次启动弹三屏引导（自检/带参数启动时跳过，免得挡截图）
             if (g_bootGuide) PostMessageW(hwnd, WM_APP_GUIDE, 0, 0);
+            if (g_selfLeakTest) {              // 50 次开关：每次由界面线程做完，线程才发下一次
+                g_leakOut = L"step state  WS GDI USER HANDLE\r\n";
+                CreateThread(NULL, 0, +[](LPVOID)->DWORD {
+                    Sleep(600);                // 等首屏画完，基线才有意义
+                    for (int i = 0; i < 100; i++) {
+                        PostMessageW(g_hwnd, WM_APP_LEAK, 0, 0);
+                        for (int w = 0; w < 150 && g_leakSteps < i + 1; w++) Sleep(20);   // 最多等 3 秒
+                    }
+                    WriteUtf8File(DP(L"leak_test.txt"), g_leakOut);
+                    LogEvent(L"selftest: leak-test 完成，结果见 data/leak_test.txt");
+                    PostMessageW(g_hwnd, WM_APP_QUIT, 0, 0);
+                    return 0;
+                }, NULL, 0, NULL);
+            }
             if (g_selfHomeTest) {
                 CreateHomeSheet();
                 // 小菜单默认态下点一次「最大化」，强制进大面板，便于截图核对整卡布局
                 if (g_homeWnd) PostMessageW(g_homeWnd, WM_LBUTTONDOWN, 0, MAKELPARAM(332, 29));
+                // --upd-ui：面板起来 2.5 秒后由程序自己触发一次手动检查。
+                // 存在的理由：面板是 TOPMOST 分层窗，外部合成鼠标点击（mouse_event）打不进它的控件，
+                // 想验收「点检查更新 → 面板出现结论」这条链路，只能让程序自己去点。
+                if (g_selfUpdUi) {
+                    CreateThread(NULL, 0, +[](LPVOID)->DWORD {
+                        Sleep(2500);
+                        PostMessageW(g_hwnd, WM_APP_UPDUI, 0, 0);
+                        return 0;
+                    }, NULL, 0, NULL);
+                }
                 CreateThread(NULL, 0, +[](LPVOID)->DWORD {
                     Sleep(15000);
                     PostMessageW(g_hwnd, WM_APP_QUIT, 0, 0);
@@ -17345,14 +17504,55 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (j) MailJobDone(j);
             return 0;
         }
-        case WM_APP_UPDATE:                    // 在线更新：检查结果（wp=1 手动触发）
+        case WM_APP_UPDATE: {                  // 在线更新：检查结果（wp=1 手动触发，lp=UpdMeta*）
+            UpdMeta* m = (UpdMeta*)lp;
+            if (m) {                           // 界面线程统一落地，工作线程那份随即销毁
+                g_updRemoteBuild = m->build;
+                g_updRemoteName  = m->name;
+                g_updRemoteSeq   = m->seq;
+                g_updExeUrl      = m->exeUrl;
+                g_updExeSha      = m->exeSha;
+                g_updFullUrl     = m->fullUrl;
+                g_updNotes       = m->notes;
+                delete m;
+            }
             UpdOnResult(wp != 0);
             return 0;
+        }
         case WM_APP_UPDDONE:                   // 在线更新：下载+校验完成（wp=1 成功）
             UpdOnDownloaded(wp != 0);
             return 0;
         case WM_APP_GUIDE:
             GuideShow();
+            return 0;
+        case WM_APP_BUBBLE: {                  // 工作线程的提醒气泡：字符串在这里落地，保证只有界面线程写
+            std::wstring* heap = (std::wstring*)wp;
+            if (heap) { g_bubbleText = *heap; delete heap; g_bubbleT = (int)lp; }
+            return 0;
+        }
+        case WM_APP_LEAK: {                    // 自检：开关一次大面板，当场采一次资源
+            bool opening = !(g_homeWnd && IsWindow(g_homeWnd));
+            if (opening) {
+                CreateHomeSheet();
+                if (g_homeWnd && IsWindow(g_homeWnd)) SheetRepaintNow(g_homeWnd);
+            } else {
+                DestroyWindow(g_homeWnd);       // WM_DESTROY 里会把 g_homeWnd 置空并恢复小部件
+            }
+            PROCESS_MEMORY_COUNTERS pmc; ZeroMemory(&pmc, sizeof(pmc)); pmc.cb = sizeof(pmc);
+            unsigned long ws = 0;
+            if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) ws = (unsigned long)(pmc.WorkingSetSize / 1024);
+            DWORD gdi = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+            DWORD usr = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+            DWORD hd = 0; GetProcessHandleCount(GetCurrentProcess(), &hd);
+            wchar_t line[160];
+            swprintf(line, 160, L"%02ld %s  WS=%luKB  GDI=%lu  USER=%lu  HANDLE=%lu\r\n",
+                     (long)InterlockedIncrement(&g_leakSteps), opening ? L"open " : L"close",
+                     ws, gdi, usr, hd);
+            g_leakOut += line;
+            return 0;
+        }
+        case WM_APP_UPDUI:                     // 自检：模拟用户点了「检查更新」
+            UpdStartCheck(true);
             return 0;
         case WM_APP_MAILTRANS: {               // 邮件翻译完成：只在这里写 g_mailTransRaw，避免跨线程写串
             std::wstring* out = (std::wstring*)lp;
@@ -18046,7 +18246,17 @@ static int DajuGuardMain(DWORD pid, int depth) {
         default:
             return 0;
     }
-    if (depth >= 3) { LogEvent(L"guard: 连续崩溃已达上限，不再自动拉起"); return 0; }
+    if (depth >= 3) {
+        LogEvent(L"guard: 连续崩溃已达上限，不再自动拉起");
+        // 停手这件事必须让用户知道。原来只写 event.log，用户侧看到的现象是「大橘突然消失、
+        // 再也不回来」，以为是坏了。留个一行标记，下次手动启动时由主进程说一句。
+        SYSTEMTIME st = {0}; GetLocalTime(&st);
+        wchar_t ts[64] = {0};
+        swprintf(ts, 64, L"%04u-%02u-%02u %02u:%02u:%02u",
+                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        WriteAnsiFile(DP(L"update\\guard_stop.txt"), std::wstring(ts) + L"\r\n");
+        return 0;
+    }
     wchar_t exe[MAX_PATH] = {0};
     if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return 0;
     std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --iguard " + std::to_wstring(depth + 1);
@@ -18172,6 +18382,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     bool wantUpdApply = (argline.find(L"--upd-apply-test") != std::wstring::npos); // 替换+重启自检：拿本体副本当新版走一遍 bat
     bool wantHomeTest = (argline.find(L"--home-test") != std::wstring::npos);   // 大面板自检：开面板停留 9 秒后退出，供截图核对
     g_selfHomeTest = wantHomeTest;
+    g_selfUpdUi = (argline.find(L"--upd-ui") != std::wstring::npos);   // 配合 --home-test：自动走一遍检查更新
+    g_selfLeakTest = (argline.find(L"--leak-test") != std::wstring::npos);  // 反复开关大面板，采资源曲线
     // --import "包路径" 直接导入（跳过选文件对话框，命令行/自检用）
     std::wstring importPath;
     size_t ip = argline.find(L"--import");
@@ -18207,7 +18419,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     g_bootFeedPath = feedPath;                 // 交给消息循环起来之后的延期段
     g_bootCrashTest = crashTest;
     g_bootGuide = !GuideDoneRead() && !crashTest && !wantUpdTest && !wantUpdDl && !wantUpdApply
-                  && !wantHomeTest && importPath.empty() && skinImportPath.empty() && !wantMenu && !wantClip
+                  && !wantHomeTest && !g_selfLeakTest && importPath.empty() && skinImportPath.empty() && !wantMenu && !wantClip
                   && !wantSummary && !wantPocket && !wantOverview && !wantBrowse;
     g_bootBrowse = wantBrowse;                 // --browse 首次启动也开浏览器面板
     // 单实例互斥：全局命名互斥，已有实例则把本次请求转交给它并退出，
@@ -18222,7 +18434,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
         // 自检入口没法转交给已运行的大橘（它不会替我们写 upd_test.txt 之类的文件），
         // 于是只能安静退出，结果「自检跑了但结果文件没变」，看着像功能坏了（实测踩过）。
         // 现在明确写一条 skip 说明，而不是留个空文件让人猜。
-        if (wantUpdTest || wantUpdDl || wantUpdApply || wantHomeTest) {
+        if (wantUpdTest || wantUpdDl || wantUpdApply || wantHomeTest || g_selfLeakTest) {
             WriteUtf8File(DP(L"upd_test.txt"), L"skip=另一个大橘正在运行，自检没执行；先退出大橘（托盘右键退出）再跑一次\r\n");
             LogEvent(L"selftest: 另一个大橘在运行，自检跳过（不是失败）");
             if (hSingleton) CloseHandle(hSingleton);
@@ -18369,7 +18581,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     if (g_hotKeyOn) RegisterDajuHotkeys(hwnd);   // 全局热键：D 菜单 / Space 停走 / N 便签 / T 待办
     LoadClip();
     RegisterShellMenu();
-    g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, hInst, 0);   // 记录用户右键位置用于投喂定位
+    // 记录用户最近一次右键位置用于投喂定位：只挂"弹出菜单出现"的 WinEvent，不挂全局鼠标钩子
+    g_menuEvtHook = SetWinEventHook(EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPSTART,
+                                    NULL, MenuPopupEvtProc, 0, 0, WINEVENT_OUTOFCONTEXT);
     WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);   // 锁屏/解锁通知（失败不致命）
     g_homeMax = IsHomeMaxOn();         // 沿用上次“大橘的家”是大面板还是小菜单
     BootMark(L"hotkey+hook ready");
@@ -18427,6 +18641,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
         DispatchMessageW(&msg);
     }
     TrayRemove();
+    if (g_menuEvtHook) { UnhookWinEvent(g_menuEvtHook); g_menuEvtHook = NULL; }   // 与 SetWinEventHook 配对，别留悬空钩子
     if (g_uiFont) DeleteObject(g_uiFont);
     if (g_meow) delete[] g_meow;
     if (coOwner) CoUninitialize();          // 与成功的 CoInitializeEx 配对
