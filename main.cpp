@@ -1,7 +1,7 @@
 // ============================================================
 //  大橘 桌面宠物 Daju_1 · Build 30 (C++ / Win32 + GDI+)
 //  【版本口径】对外只显示 "Daju_1"（面板左下角、菜单、备份包、安装包）；Build 号
-//  （Build 30 · 261202-1）不对外露面，只写在 kBuildTag、boot.log 与仓库里可查。
+//  （Build 30 · 261203-1）不对外露面，只写在 kBuildTag、boot.log 与仓库里可查。
 //  改动来源以 _archive\builds 里的备份和《大橘更新史》为准，
 //  代码注释只写"为什么这样写"，不再逐条标注首次出现在哪一版。
 //  - 透明、置顶、无边框窗口；任务栏不显示图标（桌宠本体）
@@ -560,13 +560,13 @@ static HWND g_pomoWnd = NULL;
 static HWND g_overviewWnd = NULL;        // 今日总览面板
 static const wchar_t* kAppVerStr = L"Daju_1";   // 面板左下角/菜单/备份包共用。对外只显示这个，
                                                  // Build 号一律不露（Build 30 只在代码库与本文件里查）
-static const wchar_t* kBuildTag = L"build30 · 261202-1";  // 内部 build 代号（2026-12-02 当天第 1 次改版，小更新只加 seq 不升 build），
+static const wchar_t* kBuildTag = L"build30 · 261203-1";  // 内部 build 代号（2026-12-03 当天第 1 次改版，小更新只加 seq 不升 build），
                                                           // 只写进日志/备份清单，界面不显示
 // 在线更新用：build 是整数大版本号（与 kBuildTag 的 30 对应，升版时两处一起改），
 // seq 是当天第几次改版。比较版本只比这两个，绝不用 exe 哈希——MinGW 链接写时间戳，
 // 同源码重编哈希就变，用哈希判断会天天提示更新（2026-11-29 已踩过一次）。
 static const int kAppBuild = 30;
-static const wchar_t* kAppSeq = L"261202-1";
+static const wchar_t* kAppSeq = L"261203-1";
 static ULONGLONG g_pomoLastSec = (ULONGLONG)-1;   // 面板倒计时按秒重绘的节流标记
 static void SavePomoCfg();
 static void LoadPomoCfg();
@@ -2743,7 +2743,9 @@ static void UpdLoadMeta(std::wstring& js) {
         js = ReadUtf8File(ov);
         if (!js.empty()) { LogEvent(L"update: 使用 upd_override.json（自检模式）"); return; }
     }
-    const wchar_t* urls[3] = { kUpdGiteeRaw, kUpdGhRaw, kUpdGhFastRaw };
+    // 顺序按「本机实际连通性」排：raw.githubusercontent.com 在这里常被重置，等它超时白耗 7 秒；
+    // ghfast 镜像先试，拿不到再回原生地址，最后才是码云。三条都空才算检查失败。
+    const wchar_t* urls[3] = { kUpdGhFastRaw, kUpdGhRaw, kUpdGiteeRaw };
     for (int i = 0; i < 3 && js.empty(); i++) {
         if (!urls[i] || !urls[i][0]) continue;
         js = HttpGet(urls[i]);
@@ -2795,10 +2797,25 @@ static DWORD WINAPI UpdDlProc(LPVOID p) {
         InterlockedExchange(&g_updPct, 0);
         ok = UpdDownloadFile(kUpdGhExe, tmp);
     }
-    if (ok && !sha.empty()) {
+    // SHA 校验：主源下来但内容损坏（代理插广告、半截文件）时，原来直接判失败——
+    // 明明镜像还能用，却让用户看到「更新失败」。现在换镜像各重下一次再验，两次都不对才认失败。
+    auto shaMatch = [&]() -> bool {
+        if (sha.empty()) return true;                 // 元数据没给 sha：只能信下载完成
         std::wstring got = Sha256Hex(tmp);
-        ok = (got.size() == sha.size() && _wcsicmp(got.c_str(), sha.c_str()) == 0);
-        if (!ok) { LogEvent(L"update: SHA256 不一致，丢弃下载"); DeleteFileW(tmp.c_str()); }
+        return got.size() == sha.size() && _wcsicmp(got.c_str(), sha.c_str()) == 0;
+    };
+    if (ok && !shaMatch()) {
+        LogEvent(L"update: SHA256 不一致，换镜像重下");
+        DeleteFileW(tmp.c_str());
+        InterlockedExchange(&g_updPct, 0);
+        ok = false;
+        if (kUpdGhFastExe[0]) ok = UpdDownloadFile(kUpdGhFastExe, tmp);
+        if (!ok && kUpdGhExe[0]) { InterlockedExchange(&g_updPct, 0); ok = UpdDownloadFile(kUpdGhExe, tmp); }
+        if (ok && !shaMatch()) {
+            LogEvent(L"update: 镜像重下后 SHA256 仍不一致，丢弃下载");
+            DeleteFileW(tmp.c_str());
+            ok = false;
+        }
     }
     InterlockedExchange(&g_updPct, ok ? 100 : -1);   // 和其它 4 处一致：进度只能走 Interlocked，界面线程在并发读
     HWND h = FindWindowW(L"DajuDesktopPetWnd", NULL);
@@ -12000,15 +12017,45 @@ static NOTIFYICONDATAW g_nid = {};
 
 // 时机事件与通知结果统一记一行到 data\event.log。
 // 休眠/唤醒、锁屏/解锁、托盘通知这类"看不见"的能力，只能靠日志验收。
+// 这里有两个历史坑，一起修掉：
+//  1) 原来是「整文件读出来 + 拼一行 + 整文件写回」。event.log 到 64KB 时，每写一行都要
+//     读 64KB、写 64KB，而 LogEvent 在更新线程、邮件线程里也会被调用（一秒十几条时磁盘
+//     直接被打满）。现在小于上限只做追加，超限才读-裁-写一次。
+//  2) 读改写没有任何锁。两条线程同时进来，后写的把先写的整段覆盖掉——日志丢行，正好丢掉
+//     排查崩溃最需要的那几行。加一把进程内 SRWLOCK。
+static void AppendUtf8Line(const std::wstring& path, const std::wstring& s) {
+    std::string u = WideToUtf8(s);
+    if (u.empty()) return;
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0;
+    WriteFile(h, u.data(), (DWORD)u.size(), &wr, NULL);
+    CloseHandle(h);
+}
 static void LogEvent(const std::wstring& what) {
+    static SRWLOCK s_logLock = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&s_logLock);
     SYSTEMTIME st; GetLocalTime(&st);
     wchar_t line[256];
     std::wstring body = what.size() > 200 ? what.substr(0, 200) : what;
     swprintf(line, 256, L"%04d-%02d-%02d %02d:%02d:%02d  %ls\n",
              st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, body.c_str());
-    std::wstring cur = ReadUtf8File(DP(L"event.log"));
-    if (cur.size() > 64 * 1024) cur = cur.substr(cur.size() - 32 * 1024);
-    WriteUtf8File(DP(L"event.log"), cur + line);
+    std::wstring path = DP(L"event.log");
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    bool tooBig = GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad) &&
+                  fad.nFileSizeHigh == 0 && fad.nFileSizeLow > 64 * 1024;
+    if (tooBig) {
+        std::wstring cur = ReadUtf8File(path);
+        // 从 32KB 处往后找第一个换行再裁，避免把半行（甚至半条时间戳）留在文件头
+        size_t cut = cur.size() > 32 * 1024 ? cur.size() - 32 * 1024 : 0;
+        size_t nl = cur.find(L'\n', cut);
+        if (nl != std::wstring::npos) cur = cur.substr(nl + 1);
+        WriteUtf8File(path, cur + line);
+    } else {
+        AppendUtf8Line(path, line);
+    }
+    ReleaseSRWLockExclusive(&s_logLock);
 }
 // 托盘图标固定 GUID。崩溃/强杀时来不及 NIM_DELETE，换窗口句柄再挂会多出一个；
 // 用固定 GUID 后 Windows 只维护同一条目，重启多少次都只有一个。
@@ -13784,6 +13831,13 @@ static LRESULT CALLBACK BrAddrEditProc(HWND e, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(GetParent(e), nullptr, FALSE); return 0;
         }
         if (wp == VK_ESCAPE) { SetFocus(GetParent(e)); return 0; }   // 地址栏 Esc：交还焦点给面板
+    }
+    // 点进/切进地址框时全选已有网址。真浏览器都是这个行为：单击地址栏即全选，接着敲字是替换而不是拼接。
+    // 之前不回填全选，用户点一下再把新网址打进去，结果变成 https://cn.bing.com/https://www.daju.dev/news
+    // 这种两串糊在一起的地址（event.log 12-05:56 有记录）。用 PostMessage 而不是直接 EM_SETSEL：
+    // WM_SETFOCUS 之后 EDIT 还会自己按鼠标落点摆光标，直接选会被它覆盖，投递到队列末尾才生效。
+    if (msg == WM_SETFOCUS) {
+        PostMessageW(e, EM_SETSEL, 0, (LPARAM)-1);
     }
     if (msg == WM_CHAR) g_brUserEdit = GetTickCount();          // 用户正在敲字
     if (msg == WM_KEYDOWN && wp == VK_BACK) g_brUserEdit = GetTickCount();
@@ -17524,6 +17578,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_APP_GUIDE:
             GuideShow();
+            return 0;                          // 原来这里漏了 return，会直落进下面的 WM_APP_BUBBLE：
+                                               // 它把 wp 当 std::wstring* 去 delete。现在调用方传 0 侥幸没炸，
+                                               // 将来任何一次带参数就变成删野指针。
             return 0;
         case WM_APP_BUBBLE: {                  // 工作线程的提醒气泡：字符串在这里落地，保证只有界面线程写
             std::wstring* heap = (std::wstring*)wp;
