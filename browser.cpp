@@ -3394,6 +3394,25 @@ static LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 PageToast(std::wstring(L"翻译失败：") + (g_trErr.empty() ? L"没拿到回复" : g_trErr));
                 return 0;
             }
+            // 2026-12-04 实测（mock 服务）发现：模型偶尔会把 \uE000…\uE001 术语占位符吞掉，
+            // 还原时这些词就凭空消失，页面变成「about the and asks you to to the」这种断句。
+            // 中文里混着缺词的英文残句比不翻译更糟，所以先核对占位符是否一个不少：
+            // 缺了就放弃这一次注入，页面保持原文，并如实告诉用户。
+            if (g_trGlossScene == 2 && !g_trGloss.empty()) {
+                int missing = 0;
+                for (size_t i = 0; i < g_trGloss.size(); ++i) {
+                    std::wstring tok;
+                    tok += (wchar_t)0xE000; tok += (wchar_t)(0xE100 + (int)i); tok += (wchar_t)0xE001;
+                    if (out.find(tok) == std::wstring::npos) ++missing;
+                }
+                if (missing > 0) {
+                    if (g_sh.wv) g_sh.wv->ExecuteScript(L"window.__djtBusy=0;", nullptr);
+                    Blog("translate aborted: %d/%d placeholders lost by model", missing, (int)g_trGloss.size());
+                    PageToast(L"这次译文把术语占位符弄丢了（" + std::to_wstring(missing) + L"/" +
+                              std::to_wstring(g_trGloss.size()) + L" 个），页面先保持原文，再点一次翻译试试");
+                    return 0;
+                }
+            }
             // 按单独的 “|||” 行切段
             std::vector<std::wstring> parts;
             size_t pos = 0;
