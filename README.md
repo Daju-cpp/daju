@@ -2,12 +2,13 @@
 
 A small orange tabby that lives on your desktop. The shell is plain Win32 drawn in C++17 with GDI double buffering; the browser panel is a real WebView2 sheet, and the AI panel talks either to a local model endpoint or to a cloud API.
 
-**Current version:** `Daju_1` (Build 30 is the first release under the `Daju_N` scheme, so N = 1; FileVersion `9.0.0.0`). The Build number is internal only — it lives in the source and the boot log, never on screen or in the installer.
+**Current version:** `Daju_1` · build 30 · seq `261204-1` (Build 30 is the first release under the `Daju_N` scheme, so N = 1). The Build number is internal only — it lives in the source and the boot log, never on screen or in the installer.
 
 ## Highlights
 
 - **Native shell, no runtime to install** — statically linked MinGW build, single exe, per-monitor DPI v2 aware (`app.manifest`)
 - **Browser sheet** — frameless window that snaps to the work area, tab strip, editable address bar, favicon, built-in start page, per-tab mode
+- **Scene modes (情景模式)** — five skins for the whole browser shell and its built-in pages: Standard / Deep browsing / GitHub / Night / Follow-system; switching repaints the shell *and* already-open built-in pages in place, without reloading and without losing scroll position or input
 - **Genuine InPrivate mode** — a separate WebView2 controller created with `put_IsInPrivateModeEnabled`, so cookies, storage and session are isolated from normal tabs instead of merely relabelled
 - **Password vault and in-page autofill** — PBKDF2-protected store, fills login forms in top-level pages and same-process iframes, including six-digit one-time-code fields
 - **AI panel** — local model or cloud channel, API key protected with DPAPI, two-state UI with attachments

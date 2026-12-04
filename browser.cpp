@@ -25,6 +25,8 @@
 #include <wincrypt.h>  // build26：证书链校验 / 名称解析
 #include <string>
 #include <vector>
+#include <cwctype>
+#include <cwchar>
 #include <map>
 #include <set>
 #include <algorithm>
@@ -41,6 +43,20 @@
 
 // 翻译相关实现放在文件后段，这里先声明（WebMessage 回调与宿主窗口过程都要用）
 static void StartTranslate(const std::wstring& payload);
+static int g_scene = 0;                        // 情景模式（0 标准 1 深度浏览 2 GitHub 3 代码 4 夜间 5 极简）
+static int g_scenePref = 0;                    // 记忆档位（6=跟随系统），只用于设置页高亮
+static BrSceneHookFn g_sceneHook = nullptr;    // 设置页改色调 → 交回外壳统一改档
+static void* g_sceneHookCtx = nullptr;
+// 网页区默认底色（内核自己刷的那层）：跟着情景走，暗色档不能是白的
+static COREWEBVIEW2_COLOR SceneBgColor() {
+    if (g_scene == 2) return COREWEBVIEW2_COLOR{ 255, 13, 17, 23 };
+    if (g_scene == 4) return COREWEBVIEW2_COLOR{ 255, 32, 33, 36 };
+    if (g_scene == 3) return COREWEBVIEW2_COLOR{ 255, 246, 248, 250 };
+    return COREWEBVIEW2_COLOR{ 255, 255, 255, 255 };
+}
+static std::vector<std::wstring> g_trGloss;    // GitHub 术语占位表
+static int g_trGlossScene = 0;                 // 本次翻译生效的情景
+static std::wstring GhRestoreText(const std::wstring& in);
 static std::wstring JsQuote(const std::wstring& s);
 static void AutoTranslateIfEnglish();
 
@@ -520,6 +536,7 @@ struct BrConfig {
     double zoom = 1.0;                   // 页面缩放（跨启动记忆）
     bool favbar = true;                  // 地址栏下方“书签栏”是否显示
     bool sessionOn = false;              // 关面板时记住标签，下次打开接着用（默认关，避免意外恢复）
+    bool hideText = false;               // 精简文字：首页与启动页的说明文字全部不画（只留搜索与卡片）
     std::vector<std::wstring> sess;      // 上次的标签：url|title
 };
 static BrConfig g_cfg;
@@ -664,6 +681,9 @@ static void LoadConfig() {
         else if (key == L"favbar") {
             g_cfg.favbar = (val != L"0");
         }
+        else if (key == L"hidetext") {
+            g_cfg.hideText = (val == L"1");
+        }
         else if (key == L"sessionon") {
             g_cfg.sessionOn = (val == L"1");
         }
@@ -707,6 +727,7 @@ static void SaveConfig() {
     out += L"zoom=" + std::to_wstring(g_cfg.zoom) + L"\r\n";
     out += L"favbar=" + std::wstring(g_cfg.favbar ? L"1" : L"0") + L"\r\n";
     out += L"sessionon=" + std::wstring(g_cfg.sessionOn ? L"1" : L"0") + L"\r\n";
+    out += L"hidetext=" + std::wstring(g_cfg.hideText ? L"1" : L"0") + L"\r\n";
     for (const auto& se : g_cfg.sess) out += L"sess=" + se + L"\r\n";
     std::string bytes;
     int n = WideCharToMultiByte(CP_UTF8, 0, out.c_str(), (int)out.size(), nullptr, 0, nullptr, nullptr);
@@ -1079,6 +1100,8 @@ static std::wstring EscapeHtml(const std::wstring& s);
 static std::wstring WallpaperBg();
 static std::wstring ShortHost(const std::wstring& u);
 static void ReplaceAll(std::wstring& s, const std::wstring& from, const std::wstring& to);
+// 暗色规则定义在文件后部（SceneDarkCssText），这里先声明，首页/列表页共用同一份
+static std::wstring SceneDarkCssText();
 static std::wstring HomeHtml() {
     LoadConfig();
     std::wstring h = LR"HTML(<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -1092,9 +1115,9 @@ font-family:"Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;color:#3
 display:flex;align-items:center;justify-content:center;padding:28px}
 .wrap{width:100%;max-width:720px}
 .hero{display:flex;align-items:center;gap:14px;margin-bottom:14px}
-.logo{width:56px;height:56px;border-radius:14px;background:#FFFFFF;border:1px solid rgba(0,0,0,.06);
+.logo{width:56px;height:56px;border-radius:22px;background:#FFFFFF;border:1px solid rgba(0,0,0,.06);
 box-shadow:0 6px 18px rgba(0,0,0,.08);display:flex;align-items:center;justify-content:center;flex:none;overflow:hidden}
-.logo img{width:100%;height:100%;object-fit:cover;border-radius:13px;display:block}
+.logo img{width:100%;height:100%;object-fit:cover;border-radius:21px;display:block}
 h1{margin:0;font-size:22px;font-weight:700;color:#462D14;letter-spacing:.3px}
 .hint{margin:0 0 14px 4px;font-size:12px;color:#9B8C7C}
 .gobar{display:flex;gap:8px;align-items:center;margin:0 0 22px}
@@ -1106,7 +1129,7 @@ box-shadow:0 4px 14px rgba(0,0,0,.05)}
 font-size:14px;cursor:pointer}
 .gobar button:hover{background:#D9672C}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
-a.card{display:block;padding:13px 15px;border-radius:14px;background:rgba(255,255,255,.9);
+a.card{display:block;padding:14px 16px;border-radius:18px;background:rgba(255,255,255,.9);
 border:1px solid rgba(235,140,70,.35);text-decoration:none;color:#3C3C3C;transition:.16s}
 a.card:hover{transform:translateY(-2px);border-color:#EB783C;box-shadow:0 10px 22px rgba(0,0,0,.08)}
 a.card b{display:block;font-size:14px;color:#462D14}
@@ -1173,11 +1196,58 @@ b.addEventListener('click',go);
         }
     }
     ReplaceAll(h, L"__RECENT__", recent);
+    // 经典（标准）档：首页去掉大橘商标 logo 与品牌标题，只留搜索与卡片（用户明确要求）
+    if (g_scene == 0)
+        ReplaceAll(h, L"</head>", L"<style id=\"djHero\">.hero{display:none !important}</style></head>");
+    // 精简文字：首页只留 logo、搜索框和卡片，说明型文字全不画
+    if (g_cfg.hideText)
+        ReplaceAll(h, L"</head>", L"<style>.hint,.rtitle{display:none !important}.hero h1{display:none !important}</style></head>");
+    // GitHub / 夜间情景：首页也换暗色，否则外壳暗、内容白，像两个世界拼在一起
+    if (g_scene == 2 || g_scene == 4) {
+        std::wstring dark = L"<style id=\"djDark\">" + SceneDarkCssText() + L"</style>";
+        ReplaceAll(h, L"</head>", dark + L"</head>");
+    }
     return h;
 }
 
-static std::wstring EscapeJs(const std::wstring& s) {
-    std::wstring o;
+// 内置页统一暗色补丁：收藏 / 下载 / 历史 / 标签总览 / 错误页 / 证书页等由内核渲染的页面
+// 也要跟着情景模式走，否则外壳暗、页面亮，像两个世界拼在一起
+// 暗色规则的唯一来源：生成时注入与运行中切档（BrowserApplySceneLive）都从这里取，
+// 两处若各写一份，迟早会走样（首页与列表页原来就各自维护过一份）。
+static std::wstring SceneDarkCssText() {
+    return L"html,body{background:#0D1117 !important;color:#C9D1D9 !important}"
+        L"h1,h2,h3,h4,b,strong,.head b,.row b,.card b{color:#E6EDF3 !important}"
+        L"span,p,label,small,.empty,.row span,.hint,.rtitle,.card span{color:#8B949E !important}"
+        L".row,.card,.box,.panel,.item,a.card,a.rc{background:#161B22 !important;border-color:#30363D !important}"
+        L"a.card,a.rc{color:#C9D1D9 !important}"
+        L"a.card:hover,a.rc:hover{border-color:#58A6FF !important}"
+        L".logo{background:#161B22 !important;border-color:#30363D !important}"
+        L".dot{background:#1C2430 !important;color:#58A6FF !important}"
+        L"button{background:#21262D !important;border-color:#30363D !important;color:#C9D1D9 !important}"
+        L"button:hover{background:#30363D !important;border-color:#8B949E !important;color:#E6EDF3 !important}"
+        L"button.main{background:#238636 !important;border-color:#238636 !important;color:#fff !important}"
+        L".gobar button{background:#238636 !important;border-color:#238636 !important;color:#fff !important}"
+        L".gobar button:hover{background:#2EA043 !important;border-color:#2EA043 !important}"
+        L"input,select,textarea,.gobar input{background:#0D1117 !important;border-color:#30363D !important;color:#C9D1D9 !important}"
+        L"a{color:#58A6FF !important}hr{border-color:#30363D !important}"
+        // 设置页专用结构（.sec/.opt/.note/.ghost/表格）：并入同一份，切档即时改色才齐全
+        L"h2,.sec h2,.nm{color:#E6EDF3 !important}"
+        L".sec{background:#161B22 !important;border-color:#30363D !important;box-shadow:none !important}"
+        L".opt{background:#161B22 !important;border-color:#30363D !important;color:#C9D1D9 !important}"
+        L".note,.ur{color:#8B949E !important}"
+        L".add input,.solidIn input,.urlIn{background:#0D1117 !important;border-color:#30363D !important;color:#C9D1D9 !important}"
+        L".ghost{background:#21262D !important;border-color:#30363D !important;color:#C9D1D9 !important}"
+        L"table{color:#C9D1D9 !important}";
+}
+static std::wstring ApplySceneCss(std::wstring h) {
+    if (!(g_scene == 2 || g_scene == 4)) return h;
+    size_t p = h.find(L"</head>");
+    if (p == std::wstring::npos) return h;
+    h.insert(p, L"<style id=\"djDark\">" + SceneDarkCssText() + L"</style>");
+    return h;
+}
+
+static std::wstring EscapeJs(const std::wstring& s) {    std::wstring o;
     for (wchar_t c : s) {
         if (c == L'\\') o += L"\\\\";
         else if (c == L'"') o += L"\\\"";
@@ -1266,7 +1336,7 @@ document.getElementById('w').textContent=decodeURIComponent("__WHY__");
     if (p1 != std::wstring::npos) h.replace(p1, 7, u);
     size_t p2 = h.find(L"__WHY__");
     if (p2 != std::wstring::npos) h.replace(p2, 7, w);
-    return h;
+    return ApplySceneCss(h);
 }
 
 // 下载端点识别：路径（去掉 query）以安装包/压缩包后缀结尾即视作“下载地址”而非网页。
@@ -1313,7 +1383,7 @@ document.getElementById('dl').onclick=function(){window.chrome.webview.postMessa
     std::wstring u = EscapeJs(UrlEncode(url));
     size_t p = h.find(L"__URL__");
     if (p != std::wstring::npos) h.replace(p, 7, u);
-    return h;
+    return ApplySceneCss(h);
 }
 
 // ---------------------------------------------------------------- 内置视图（收藏 / 下载 / 历史）
@@ -1378,7 +1448,7 @@ background:#fff;border:1px solid rgba(235,140,70,.28)}
     ReplaceAll(h, L"__I__", icon);
     ReplaceAll(h, L"__A__", actions);
     ReplaceAll(h, L"__R__", rows.empty() ? (L"<div class=\"empty\">" + empty + L"</div>") : rows);
-    return h;
+    return ApplySceneCss(h);
 }
 
 // 标签总览页的行 HTML（由外壳注入的取数回调生成）
@@ -1585,7 +1655,11 @@ font:12px "Microsoft YaHei UI",sans-serif;cursor:pointer;flex:none}
 <div class="solidIn"><input id="solid" value="__SOLID__" placeholder="#FAFAFC"
 onchange="send('solid:'+this.value)"></div>
 <div class="opts" style="margin-top:12px"><label class="opt"><input type="checkbox" id="fb" __FBAR__ onchange="send('favbar:'+(this.checked?1:0))">显示书签栏（收藏的网站在地址栏下方常驻）</label></div>
+<div class="opts" style="margin-top:10px"><label class="opt"><input type="checkbox" id="ht" __HTXT__ onchange="send('hidetext:'+(this.checked?1:0))">精简文字（隐藏首页标题与说明，只留搜索和卡片）</label></div>
 <div class="note">书签栏只在有收藏时出现；点站名直接打开，右键收藏夹页可删除。</div></div>
+
+<div class="sec"><h2>外壳色调（情景模式）</h2><div class="opts">__SCENE__</div>
+<div class="note">「深度浏览」纯白、去装饰去棕色；「GitHub」暗色，翻译时保护代码与 fork/commit/pull request 这类术语；「夜间」深灰低亮度；「跟随系统」跟随 Windows 深/浅色设置自动切换。</div></div>
 
 <div class="sec"><h2>快捷方式（新标签页显示）</h2>
 __ROWS__
@@ -1643,6 +1717,23 @@ function addShortcut(){
     ReplaceAll(h, L"__INCO__", g_cfg.incognito ? L"checked" : L"");
     ReplaceAll(h, L"__FBAR__", g_cfg.favbar ? L"checked" : L"");
     ReplaceAll(h, L"__SESS__", g_cfg.sessionOn ? L"checked" : L"");
+    ReplaceAll(h, L"__HTXT__", g_cfg.hideText ? L"checked" : L"");
+    {   // 外壳色调：单选，高亮当前记忆档位（6=跟随系统）；只留 5 个真有区别的档
+        static const int prefOf[5] = { 0, 1, 2, 4, 6 };
+        static const wchar_t* nm[5] = { L"标准", L"深度浏览", L"GitHub", L"夜间", L"跟随系统" };
+        std::wstring sc;
+        for (int i = 0; i < 5; ++i) {
+            sc += std::wstring(L"<label class=\"opt\"><input type=\"radio\" name=\"scn\"") +
+                  (prefOf[i] == g_scenePref ? L" checked" : L"") + L" onchange=\"send('scene:" +
+                  std::to_wstring(prefOf[i]) + L"')\">" + nm[i] + L"</label>";
+        }
+        ReplaceAll(h, L"__SCENE__", sc);
+    }
+    // 暗色档（GitHub / 夜间）：设置页同样换暗色，避免外壳暗、内容白的割裂。
+    // 必须用共享的 id="djDark" 块：原来的匿名 <style> 切回浅色档时删不掉，
+    // 会出现“明明切到标准档，设置页还停在暗色”的僵尸样式（2026-12-04 实测发现的同类缺陷）
+    if (g_scene == 2 || g_scene == 4)
+        ReplaceAll(h, L"</head>", L"<style id=\"djDark\">" + SceneDarkCssText() + L"</style></head>");
     return h;
 }
 
@@ -1762,10 +1853,13 @@ static void OpenWebBySetting(const std::wstring& u) {
 // 若不区分，错误页一渲染就把 failStreak 清零，熔断（15 秒内 3 次）永远达不到。
 static void NavBuiltin(const std::wstring& html) {
     if (!g_sh.wv) return;
+    // 内置页统一走一遍情景配色：内核渲染的页面（收藏/下载/历史/设置/AI 配置/证书/密码库…）
+    // 全部跟随当前档位，避免“外壳暗、内容白”。已自带暗色补丁的页面不重复注入。
+    std::wstring page = (html.find(L"id=\"djDark\"") != std::wstring::npos) ? html : ApplySceneCss(html);
     g_sh.builtinNav = true;
     g_sh.onBuiltin = true;      // 内置页身份保持到下一次真实导航为止
     g_curPageUrl.clear(); g_curPageTitle.clear();   // 内置页不算“当前网页”，不允许收藏
-    g_sh.wv->NavigateToString(html.c_str());
+    g_sh.wv->NavigateToString(page.c_str());
 }
 
 static void ShowErrorPage(const std::wstring& url, const std::wstring& why) {
@@ -1808,7 +1902,7 @@ struct NavStartEv : Cb<ICoreWebView2NavigationStartingEventHandler> {
 };
 
 struct NavDoneEv : Cb<ICoreWebView2NavigationCompletedEventHandler> {
-    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) override {
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs* args) override {
         g_sh.loading = false;
         BOOL ok = TRUE;
         args->get_IsSuccess(&ok);
@@ -1817,6 +1911,23 @@ struct NavDoneEv : Cb<ICoreWebView2NavigationCompletedEventHandler> {
             if (g_sh.builtinNav) {    // 内置页渲染成功 ≠ 真实页面打开成功：绝不能清零失败计数
                 g_sh.builtinNav = false;
                 return S_OK;
+            }
+            // 2026-12-03 修复：SourceChanged 可能晚于 NavigationCompleted 到达，此时 g_sh.url
+            // 仍是上一次的地址（或被 NavBuiltin 清空），导致 g_curPageUrl 记成旧页/空串，
+            // 收藏与地址栏回显跟着出错。这里直接从事件源对象取本次落地地址，不依赖事件先后。
+            if (sender) {
+                LPWSTR su = nullptr;
+                if (SUCCEEDED(sender->get_Source(&su)) && su) {
+                    std::wstring s(su);
+                    CoTaskMemFree(su);
+                    if (s.find(L"://") != std::wstring::npos) g_sh.url = s;
+                }
+                LPWSTR st = nullptr;
+                if (SUCCEEDED(sender->get_DocumentTitle(&st)) && st) {
+                    std::wstring t(st);
+                    CoTaskMemFree(st);
+                    if (!t.empty()) g_sh.title = t;
+                }
             }
             g_sh.err.clear();
             g_sh.failStreak = 0;      // 真实页面成功才清空熔断计数
@@ -2551,6 +2662,10 @@ struct MsgEv : Cb<ICoreWebView2WebMessageReceivedEventHandler> {
             SaveConfig();
             PageToast(g_cfg.sessionOn ? L"已开启：下次打开接着用这些标签" : L"已关闭标签记忆");
             RefreshSettings();
+        } else if (StartsWith(m, L"hidetext:")) {   // 精简文字：首页标题/说明不画
+            g_cfg.hideText = (Trim(m.substr(9)) == L"1");
+            SaveConfig();
+            RefreshSettings();
         } else if (StartsWith(m, L"favbar:")) {
             g_cfg.favbar = (Trim(m.substr(7)) == L"1");
             SaveConfig();
@@ -2560,6 +2675,16 @@ struct MsgEv : Cb<ICoreWebView2WebMessageReceivedEventHandler> {
             SaveConfig();
             PageToast(g_cfg.incognito ? L"已开启无痕模式：不再记录历史与下载" : L"已关闭无痕模式");
             RefreshSettings();
+        } else if (StartsWith(m, L"scene:")) {          // 设置页改外壳色调 → 交回外壳统一改档
+            int pref = _wtoi(Trim(m.substr(6)).c_str());
+            if (pref >= 0 && pref <= 6) {
+                g_scenePref = pref;
+                if (g_sceneHook) g_sceneHook(pref, g_sceneHookCtx);
+                else BrowserSetScene(pref <= 5 ? pref : 0);
+                if (pref <= 5) g_scene = pref;          // 跟随系统的生效档由外壳回写 BrowserSetScene
+                // 不再 RefreshSettings()：用户刚点的单选框本来就是新档，重载反而把设置页滚回顶部、
+                // 并让“壳已换色、页未换色”的中间态被一次整页重建掩盖掉（2026-12-04 实测）
+            }
         } else if (m == L"clear:all") {
             g_cfg.favs.clear();
             g_cfg.hist.clear();
@@ -2685,11 +2810,10 @@ struct CtlHandler : Cb<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler
         UpdateBounds();
         c->put_IsVisible(TRUE);
 
-        // 面板底色：给一个和本体白玻璃接近的实色（不要透明，分层父窗口下会退化）
+        // 面板底色：必须和当前情景一致，否则刷新/新标签时内核先刷一层白，就是用户说的「闪光弹」
         ICoreWebView2Controller2* c2 = nullptr;
         if (SUCCEEDED(c->QueryInterface(IID_ICoreWebView2Controller2, (void**)&c2)) && c2) {
-            COREWEBVIEW2_COLOR col{ 255, 250, 250, 252 };
-            c2->put_DefaultBackgroundColor(col);
+            c2->put_DefaultBackgroundColor(SceneBgColor());
             c2->Release();
         }
 
@@ -3292,13 +3416,15 @@ static LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     t = t.substr(j);
                 }
                 if (t.empty()) continue;
+                if (g_trGlossScene == 2) t = GhRestoreText(t);   // GitHub 模式：把术语占位还原成英文原词
                 if (!first) js += L",";
                 js += JsQuote(t);
                 first = false;
             }
             js += L"]);";
             if (g_sh.wv) g_sh.wv->ExecuteScript(js.c_str(), nullptr);
-            PageToast(L"已翻译本页（代码块保持原文）");
+            PageToast(g_trGlossScene == 2 ? L"已翻译本页（代码块与 GitHub 术语保持原文）"
+                                          : L"已翻译本页（代码块保持原文）");
             Blog("translate applied parts=%d", (int)parts.size());
             return 0;
         }
@@ -3316,13 +3442,21 @@ static LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             HDC dc = BeginPaint(h, &ps);
             RECT rc; GetClientRect(h, &rc);
             if (!g_sh.ready) {
-                // 底色与大橘面板兜底暖白一致（RGB 253,250,247），避免冷死白；
-                // 提示色对齐本体：失败用强调橙 #EB783C，启动中用中灰。
-                // 启动期 WM_PAINT 会被反复触发，画刷/字体只建一次（原来每帧 CreateFont + CreateSolidBrush 再删，纯 GDI churn）
+                // 启动占位页必须跟着情景模式走，否则暗色外壳下先甩一块大白板（用户实拍提过）。
+                // 启动期 WM_PAINT 会被反复触发，画刷/字体按「档位」缓存，切档时才重建。
                 static HBRUSH s_bgBrush = nullptr;
+                static int    s_bgScene = -1;
                 static HFONT  s_loadFont = nullptr;
                 static HFONT  s_failFont = nullptr;
-                if (!s_bgBrush) s_bgBrush = CreateSolidBrush(RGB(253, 250, 247));
+                if (!s_bgBrush || s_bgScene != g_scene) {
+                    if (s_bgBrush) DeleteObject(s_bgBrush);
+                    COLORREF bg = (g_scene == 2) ? RGB(13, 17, 23)
+                                : (g_scene == 4) ? RGB(32, 33, 36)
+                                : (g_scene == 3) ? RGB(246, 248, 250)
+                                : RGB(255, 255, 255);
+                    s_bgBrush = CreateSolidBrush(bg);
+                    s_bgScene = g_scene;
+                }
                 if (!s_loadFont) s_loadFont = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
                                         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                         DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
@@ -3331,7 +3465,9 @@ static LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                                         DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
                 FillRect(dc, &rc, s_bgBrush);
                 SetBkMode(dc, TRANSPARENT);
-                SetTextColor(dc, g_sh.failed ? RGB(235, 120, 60) : RGB(140, 140, 140));
+                SetTextColor(dc, g_sh.failed ? RGB(235, 120, 60)
+                              : (g_scene == 2) ? RGB(139, 148, 158)
+                              : (g_scene == 4) ? RGB(154, 160, 166) : RGB(140, 140, 140));
                 HGDIOBJ old = SelectObject(dc, g_sh.failed ? s_failFont : s_loadFont);
                 const wchar_t* t = L"正在启动大橘浏览器…";
                 std::wstring failLine;   // 失败按原因分型：缺文件 / 数据目录不可写 / 套间冲突 / 其它
@@ -3339,7 +3475,8 @@ static LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     failLine = g_sh.err.empty() ? L"浏览器内核没起来 · 点一下重试" : g_sh.err;
                     t = failLine.c_str();
                 }
-                DrawTextW(dc, t, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                if (!g_cfg.hideText)   // 精简文字：连这行提示也不画
+                    DrawTextW(dc, t, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 SelectObject(dc, old);
             }
             EndPaint(h, &ps);
@@ -3678,6 +3815,111 @@ void BrowserAiPanel() {
     g_sh.wv->ExecuteScript(kAiJs, nullptr);
 }
 
+// ---------------------------------------------------------------- 情景模式（build30 · 261203-1）
+// 外壳只负责配色/装饰；这里负责「翻译策略」，因为翻译在浏览器内核侧。
+//   代码模式(3)：整页不翻译（读源码时翻译只会帮倒忙）
+//   GitHub 模式(2)：正文照样翻译，但 code/pre 本来就跳过，再把 fork/commit/pull request
+//                   这类术语用私有区字符占位保护起来，翻完原样还原（模型不得改写成中文）
+void BrowserSetScene(int scene) {
+    if (scene >= 0 && scene <= 5) g_scene = scene;
+    // 立刻改内核默认底色：刷新/新标签的空窗期先刷底色，暗色档不会再闪白
+    if (g_sh.ctl) {
+        ICoreWebView2Controller2* c2 = nullptr;
+        if (SUCCEEDED(g_sh.ctl->QueryInterface(IID_ICoreWebView2Controller2, (void**)&c2)) && c2) {
+            c2->put_DefaultBackgroundColor(SceneBgColor());
+            c2->Release();
+        }
+        if (g_sh.host) InvalidateRect(g_sh.host, nullptr, TRUE);
+    }
+}
+int  BrowserGetScene() { return g_scene; }
+void BrowserSetScenePref(int pref) { if (pref >= 0 && pref <= 6) g_scenePref = pref; }
+void BrowserSetSceneHook(BrSceneHookFn fn, void* ctx) { g_sceneHook = fn; g_sceneHookCtx = ctx; }
+// 运行中切档：外壳只重画了自己那一层，WebView2 里的内置页是生成时按当时档位烤死的，
+// 不重新导航就会留在旧配色（实测「外壳已全暗、页面还全白」就是这么来的）。
+// 这里直接改现行页面的 style 节点，既不丢滚动位置也不丢输入内容；非内置页一律不动。
+bool BrowserApplySceneLive() {
+    if (!g_sh.wv || !g_sh.onBuiltin) return false;
+    bool dark = (g_scene == 2 || g_scene == 4);
+    std::wstring js =
+        L"(function(){var c=\"" + EscapeJs(SceneDarkCssText()) + L"\";"
+        L"var s=document.getElementById('djDark');"
+        L"if(" + std::wstring(dark ? L"1" : L"0") + L"){"
+        L"if(!s){var t=document.createElement('style');t.id='djDark';t.textContent=c;"
+        L"(document.head||document.documentElement).appendChild(t);}}"
+        L"else{if(s&&s.parentNode)s.parentNode.removeChild(s);}"
+        L"var h0=document.getElementById('djHero');"
+        L"if(" + std::wstring(g_scene == 0 ? L"1" : L"0") + L"){"
+        L"if(!h0){var t2=document.createElement('style');t2.id='djHero';"
+        L"t2.textContent='.hero{display:none !important}';"
+        L"(document.head||document.documentElement).appendChild(t2);}}"
+        L"else{if(h0&&h0.parentNode)h0.parentNode.removeChild(h0);}"
+        L"})();";
+    g_sh.wv->ExecuteScript(js.c_str(), nullptr);
+    return true;
+}
+
+static const wchar_t* kGhGloss[] = {
+    L"GitHub Actions", L"GitHub Copilot", L"GitHub Pages", L"github.com", L"GitHub",
+    L"pull request", L"pull requests", L"repository", L"repositories", L"repo", L"repos",
+    L"commit", L"commits", L"branch", L"branches", L"fork", L"forks", L"merge", L"merged",
+    L"rebase", L"issue", L"issues", L"clone", L"release", L"releases", L"tag", L"tags",
+    L"workflow", L"workflows", L"action", L"actions", L"diff", L"blame", L"checks",
+    L"review", L"reviews", L"gist", L"discussion", L"discussions", L"contributor",
+    L"maintainers", L"maintainer", L"sponsor", L"webhook", L"README", L"LICENSE",
+    L"CHANGELOG", L"CI", L"PR"
+};
+// 术语占位表：一次翻译过程中 originals 与 token 序号一一对应
+static bool GhSame(const std::wstring& a, size_t pos, const std::wstring& t) {
+    if (pos + t.size() > a.size()) return false;
+    for (size_t k = 0; k < t.size(); ++k)
+        if (towlower(a[pos + k]) != towlower(t[k])) return false;
+    return true;
+}
+static bool GhAlnum(wchar_t c) { return iswalnum((wint_t)c) != 0; }
+
+static std::wstring GhProtectText(const std::wstring& in) {
+    std::wstring out;
+    out.reserve(in.size() + 16);
+    size_t i = 0;
+    while (i < in.size()) {
+        bool hit = false;
+        for (const wchar_t* term : kGhGloss) {
+            std::wstring t(term);
+            if (!GhSame(in, i, t)) continue;
+            bool leftOk = (i == 0) || !GhAlnum(in[i - 1]);
+            bool rightOk = (i + t.size() >= in.size()) || !GhAlnum(in[i + t.size()]);
+            if (!leftOk || !rightOk) continue;
+            int idx = -1;
+            std::wstring raw = in.substr(i, t.size());
+            for (size_t g = 0; g < g_trGloss.size(); ++g)
+                if (_wcsicmp(g_trGloss[g].c_str(), raw.c_str()) == 0) { idx = (int)g; break; }
+            if (idx < 0) { g_trGloss.push_back(raw); idx = (int)g_trGloss.size() - 1; }
+            if (idx >= 900) continue;             // 占位区不够用就放弃这次保护，不影响翻译本身
+            out += (wchar_t)0xE000; out += (wchar_t)(0xE100 + idx); out += (wchar_t)0xE001;
+            i += t.size();
+            hit = true;
+            break;
+        }
+        if (!hit) { out += in[i]; ++i; }
+    }
+    return out;
+}
+static std::wstring GhRestoreText(const std::wstring& in) {
+    std::wstring out;
+    out.reserve(in.size() + 16);
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == (wchar_t)0xE000 && i + 2 < in.size() && in[i + 2] == (wchar_t)0xE001) {
+            int idx = (int)(in[i + 1] - 0xE100);
+            if (idx >= 0 && idx < (int)g_trGloss.size()) out += g_trGloss[idx];
+            i += 2;
+            continue;
+        }
+        out += in[i];
+    }
+    return out;
+}
+
 static void StartTranslate(const std::wstring& payload) {
     if (g_trBusy.exchange(true)) return;                 // 同类请求正在进行
     AiConfig cfg = AiLoadConfig();
@@ -3688,13 +3930,24 @@ static void StartTranslate(const std::wstring& payload) {
     }
     std::vector<std::wstring> lines = SplitW(payload, (wchar_t)1);
     if (lines.empty()) { g_trBusy = false; return; }
+    int scene = g_scene;
+    g_trGlossScene = scene;
+    g_trGloss.clear();
+    if (scene == 2) {                        // GitHub 模式：术语先占位，翻完还原
+        for (auto& ln : lines) ln = GhProtectText(ln);
+    }
     g_trOut.clear(); g_trErr.clear();
     g_trHost = g_sh.host;
     if (g_trThread.joinable()) g_trThread.join();
-    g_trThread = std::thread([lines, cfg]() {
+    g_trThread = std::thread([lines, cfg, scene]() {
         std::wstring sys = L"你是网页翻译器。输入是若干段网页文本，每段一行。请逐段翻译成简体中文："
                            L"只输出译文，段与段之间用单独一行 ||| 分隔，段数与输入严格一致，不要解释、不要编号；"
                            L"代码、命令、变量名、URL、专有名词保持原文不变。";
+        if (scene == 2) {
+            sys += L"这是 GitHub 页面：代码块一律保持原文；单词 fork / commit / pull request / issue / branch / "
+                   L"merge / repository / release / tag / clone / workflow / review / CI / PR 等术语必须保留英文原文，"
+                   L"不得译成中文；文中出现的 \\uE000…\\uE001 占位符必须原样保留，不得改写、删除或翻译。";
+        }
         std::wstring user;
         for (size_t i = 0; i < lines.size(); ++i) {
             if (i) user += L"\n";
@@ -3709,6 +3962,10 @@ static void StartTranslate(const std::wstring& payload) {
 
 bool BrowserTranslatePage() {
     if (!g_sh.wv || !g_sh.ready) return false;
+    if (g_scene == 3) {                     // 代码模式：读源码不翻译
+        PageToast(L"代码模式不翻译本页（切到标准或 GitHub 情景再翻）");
+        return true;
+    }
     g_sh.wv->ExecuteScript(L"window.__djForce=1;", nullptr);
     g_sh.wv->ExecuteScript(kTransJs, nullptr);
     return true;
@@ -3717,6 +3974,7 @@ bool BrowserTranslatePage() {
 // 英文页自动翻译：调用同一段采集脚本，force=0 时只有“拉丁字母多、汉字几乎没有”才动手
 static void AutoTranslateIfEnglish() {
     if (!g_sh.wv || !g_sh.ready) return;
+    if (g_scene == 3) return;               // 代码模式不自动翻译
     AiConfig cfg = AiLoadConfig();
     if (cfg.engine == 0 && cfg.apiKey.empty()) return;
     g_sh.wv->ExecuteScript(L"window.__djForce=0;", nullptr);
@@ -3824,14 +4082,32 @@ bool BrowserCanGoForward() {
     return false;
 }
 
+// 2026-12-03 修复：g_curPageUrl 是事件缓存，导航失败弹错误页（NavBuiltin）会把它清空，
+// 之后 SourceChanged 若晚到也可能留空。收藏时补一手“实时取源地址”，
+// 只在拿到真实 http(s) 地址时才放行，内置页/错误页（about:blank 等）仍会被拒。
+static std::wstring LivePageUrlForFav() {
+    if (!g_sh.onBuiltin && g_curPageUrl.find(L"://") != std::wstring::npos) return g_curPageUrl;
+    if (g_sh.wv) {
+        LPWSTR u = nullptr;
+        if (SUCCEEDED(g_sh.wv->get_Source(&u)) && u) {
+            std::wstring s(u);
+            CoTaskMemFree(u);
+            if (s.find(L"://") != std::wstring::npos) return s;
+        }
+    }
+    return L"";
+}
+
 bool BrowserAddFavoriteCurrent() {
-    if (g_curPageUrl.find(L"://") == std::wstring::npos) return false;
-    for (const auto& f : g_cfg.favs) if (f.url == g_curPageUrl) return false;   // 已在收藏夹
-    std::wstring name = g_curPageTitle.empty() ? ShortHost(g_curPageUrl) : g_curPageTitle;
-    g_cfg.favs.push_back({ name, g_curPageUrl });
+    std::wstring url = LivePageUrlForFav();
+    if (url.empty()) return false;
+    for (const auto& f : g_cfg.favs) if (f.url == url) return false;   // 已在收藏夹
+    std::wstring name = g_curPageTitle.empty() ? ShortHost(url) : g_curPageTitle;
+    g_cfg.favs.push_back({ name, url });
+    g_curPageUrl = url;
     SaveConfig();
     PageToast(L"已收藏：" + name);
-    Blog("fav added %s", W2A(g_curPageUrl).c_str());
+    Blog("fav added %s", W2A(url).c_str());
     return true;
 }
 
@@ -5393,7 +5669,7 @@ static std::wstring CertBlockHtml(const CertProbe& cp) {
     if (!cp.valid.empty()) h += L"<div class='kv'>有效期：<b>" + cp.valid + L"</b></div>";
     if (!cp.bits.empty())  h += L"<div class='kv'>公钥：<b>" + cp.bits + L"</b>　域名匹配：<b>" +
         (cp.hostOk ? std::wstring(L"是") : std::wstring(L"否")) + L"</b></div>";
-    return h;
+    return ApplySceneCss(h);
 }
 
 // 自检用：直接导航（不查 Agent 权限位，只给自检通道用）

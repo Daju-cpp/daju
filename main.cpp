@@ -246,6 +246,7 @@ static RECT BrUrlRect(int w);              // 网址框（左半）
 static RECT BrSearchRect(int w);           // 搜索框（右半）
 static RECT BrStarRect(int w);             // 网址框左侧星标钮（收藏夹）
 static RECT BrMoreBtn(int w);              // 最右「…」钮
+static bool BrSceneBare();                 // 情景模式：是否为「无装饰」档（定义在浏览器几何段）
 static int g_tabBarW;                      // 标签条可用宽度（渲染/命中共用，定义在后面）
 static const int TAB_MAX = 20;             // 标签上限，防止无限开标签把内存和标签条拖垮
 static bool g_favBarShown = false;         // 书签栏当前是否占位（决定网页区上边界）
@@ -443,6 +444,7 @@ static bool g_selfLeakTest = false;        // --leak-test：反复开关大面�
 static volatile LONG g_leakSteps = 0;      // 已完成的开关次数（线程等界面线程做完再下一步）
 static std::wstring g_leakOut;             // 曲线文本，跑完一次性落盘
 static bool g_bootBrowse = false;      // --browse 首次启动直接开浏览器面板
+static int  g_bootScene = -1;          // --scene N 首次启动即进入该情景模式（-1=按注册表记忆）
 static bool g_bootDeferDone = false;
 // GPU：按适配器（LUID）分别统计，每块显卡一行
 // 修正（2026-11-10）：本机 DXGI 会把同一块 Intel 核显枚举出多个 LUID（面板上出现 3 行
@@ -560,13 +562,13 @@ static HWND g_pomoWnd = NULL;
 static HWND g_overviewWnd = NULL;        // 今日总览面板
 static const wchar_t* kAppVerStr = L"Daju_1";   // 面板左下角/菜单/备份包共用。对外只显示这个，
                                                  // Build 号一律不露（Build 30 只在代码库与本文件里查）
-static const wchar_t* kBuildTag = L"build30 · 261203-1";  // 内部 build 代号（2026-12-03 当天第 1 次改版，小更新只加 seq 不升 build），
+static const wchar_t* kBuildTag = L"build30 · 261204-1";  // 内部 build 代号（2026-12-03 当天第 1 次改版，小更新只加 seq 不升 build），
                                                           // 只写进日志/备份清单，界面不显示
 // 在线更新用：build 是整数大版本号（与 kBuildTag 的 30 对应，升版时两处一起改），
 // seq 是当天第几次改版。比较版本只比这两个，绝不用 exe 哈希——MinGW 链接写时间戳，
 // 同源码重编哈希就变，用哈希判断会天天提示更新（2026-11-29 已踩过一次）。
 static const int kAppBuild = 30;
-static const wchar_t* kAppSeq = L"261203-1";
+static const wchar_t* kAppSeq = L"261204-1";
 static ULONGLONG g_pomoLastSec = (ULONGLONG)-1;   // 面板倒计时按秒重绘的节流标记
 static void SavePomoCfg();
 static void LoadPomoCfg();
@@ -11832,7 +11834,7 @@ static int HitGlass(HWND hwnd, POINT pt) {
             if (PtInRect(&brMin, pt)) return IDC_BR_MIN;
         }
         static const int brIds[5] = { IDC_BR_TAB, IDC_BR_FAV, IDC_BR_DL, IDC_BR_WS, IDC_BR_SET };
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 5; ++i) {   // 所有情景都保留这排功能钮的命中（换皮不能丢入口）
             RECT tb = BrToolBtn(W, i);
             if (PtInRect(&tb, pt)) return brIds[i];
         }
@@ -11845,7 +11847,7 @@ static int HitGlass(HWND hwnd, POINT pt) {
             RECT ur = BrUrlRect(W);
             if (PtInRect(&ur, pt)) return IDC_BR_SEARCHFOCUSURL;
         }
-        // 网址框左侧的收藏夹星标钮
+        // 网址框左侧的收藏夹星标钮（所有情景都保留）
         {
             RECT star = BrStarRect(W);
             if (PtInRect(&star, pt)) return IDC_BR_STAR;
@@ -12949,6 +12951,104 @@ static void ApplyRoundRegion(HWND /*wnd*/) {
 static int BrS(int v) { return MulDiv(v, g_brDpi, 96); }
 static double BrF() { return (double)g_brDpi / 96.0; }
 
+// ---- 情景模式（build30 · 261203-2）----
+// 0 标准 / 1 深度浏览 / 2 GitHub / 3 代码 / 4 夜间 / 5 极简 / 6 跟随系统
+// g_brScenePref = 用户选的档位（0-5 固定，6 = 跟随 Windows 深浅色自动在 0/4 之间切）
+// g_brScene     = 实际生效档位（永远是 0-5），所有配色函数只认它
+// 只改「外壳」的配色与装饰密度，不动网页内容，也不改网页区矩形（避免 WebView2 重排风险）。
+static int g_brScene = 0;
+static int g_brScenePref = 0;
+static const wchar_t* BrSceneName(int s) {
+    switch (s) {
+        case 1: return L"深度浏览";
+        case 2: return L"GitHub";
+        case 3: return L"代码";
+        case 4: return L"夜间";
+        case 5: return L"极简";
+        case 6: return L"跟随系统";
+        default: return L"标准";
+    }
+}
+// Windows「设置 → 个性化 → 颜色 → 应用模式」的深浅色开关：AppsUseLightTheme 0 = 深色
+static bool BrSysDark() {
+    HKEY k; DWORD v = 1, sz = sizeof(v);
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                      0, KEY_READ, &k) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(k, L"AppsUseLightTheme", NULL, NULL, (LPBYTE)&v, &sz) != ERROR_SUCCESS) v = 1;
+        RegCloseKey(k);
+    }
+    return v == 0;
+}
+static int BrSceneResolve(int pref) {
+    if (pref == 6) return BrSysDark() ? 4 : 0;      // 跟随系统：深色→夜间档，浅色→标准档
+    // 2026-12-04：3（代码）/5（极简）已撤掉菜单入口，但 --scene 3 这类入口还进得来，
+    // 进来后菜单里没有任何一档被选中、注册表还被写回 3/5，下轮又得靠 GetReg 折叠。
+    // 在解析处一并折叠，撤掉的档位从此不可能"活"在任何一条入口上。
+    if (pref == 3) return 2;
+    if (pref == 5) return 1;
+    return (pref >= 0 && pref <= 5) ? pref : 0;
+}
+static void BrSceneSync() { g_brScene = BrSceneResolve(g_brScenePref); }
+static int BrSceneGetReg() {
+    HKEY k; DWORD v = 0, sz = sizeof(v);
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(k, L"BrScene", NULL, NULL, (LPBYTE)&v, &sz) != ERROR_SUCCESS) v = 0;
+        RegCloseKey(k);
+    }
+    if (v == 3) v = 2;      // 已撤掉的「代码」档，折叠到 GitHub（两者都是 GitHub 浅色 + 宽字号）
+    if (v == 5) v = 1;      // 已撤掉的「极简」档，折叠到深度浏览（都是去装饰纯白）
+    return (v <= 6) ? (int)v : 0;
+}
+static void BrSceneSetReg(int s) {
+    if (s == 3) s = 2;                              // 已撤掉的档位永不落库，避免下一轮又从注册表读回来
+    if (s == 5) s = 1;
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\DajuPet", 0, NULL, 0, KEY_WRITE, NULL, &k, NULL) == ERROR_SUCCESS) {
+        DWORD v = (DWORD)s;
+        RegSetValueExW(k, L"BrScene", 0, REG_DWORD, (LPBYTE)&v, sizeof(v)); RegCloseKey(k);
+    }
+}
+// 纯色模式：去掉装饰（卡片描边、星标、工具圆钮、书签栏、橙色强调）
+static bool BrSceneBare() { return g_brScene == 1 || g_brScene == 5; }
+static bool BrSceneDark() { return g_brScene == 2 || g_brScene == 4; }
+static Color BrBg() {
+    if (g_brScene == 2) return Color(255, 13, 17, 23);      // GitHub 暗色
+    if (g_brScene == 4) return Color(255, 32, 33, 36);      // 夜间
+    if (g_brScene == 3) return Color(255, 246, 248, 250);   // 代码（GitHub 浅色）
+    return Color(255, 255, 255, 255);                        // 深度浏览 / 极简：纯白
+}
+static Color BrText() {
+    if (g_brScene == 2) return Color(255, 201, 209, 217);
+    if (g_brScene == 4) return Color(255, 232, 234, 237);
+    if (g_brScene == 3) return Color(255, 36, 41, 46);
+    return Color(255, 60, 60, 60);
+}
+static Color BrSub() {
+    if (g_brScene == 2) return Color(255, 139, 148, 158);
+    if (g_brScene == 4) return Color(255, 154, 160, 166);
+    if (g_brScene == 3) return Color(255, 110, 118, 129);
+    return Color(255, 130, 130, 130);
+}
+static Color BrAccent() {
+    if (g_brScene == 2) return Color(255, 35, 134, 54);     // GitHub 绿
+    if (g_brScene == 3) return Color(255, 9, 105, 218);     // GitHub 蓝
+    if (g_brScene == 4) return Color(255, 138, 180, 248);   // 夜间蓝
+    return Color(255, 140, 140, 140);                        // 无彩色强调
+}
+static Color BrLine() {
+    if (g_brScene == 2) return Color(255, 48, 54, 61);
+    if (g_brScene == 4) return Color(255, 60, 64, 67);
+    if (g_brScene == 3) return Color(255, 208, 215, 222);
+    return Color(255, 228, 228, 228);
+}
+static Color BrCard() {
+    if (g_brScene == 2) return Color(255, 22, 27, 34);
+    if (g_brScene == 4) return Color(255, 41, 42, 45);
+    if (g_brScene == 3) return Color(255, 255, 255, 255);
+    return Color(255, 255, 255, 255);
+}
+static std::wstring BrChromeFont() { return (g_brScene == 3) ? L"Consolas" : L"Microsoft YaHei UI"; }
+
 // 右上角三个窗口钮（0=关闭 1=最大化 2=最小化）：渲染与命中共用同一套 DPI 尺寸与同一行中心线。
 // 原来最小化/最大化用裸像素、关闭用 BrS 缩放，高 DPI 下三者高低不齐、叉号也偏出圆环中心。
 static RECT BrWinBtnRect(int w, int idx) {
@@ -13062,7 +13162,10 @@ static void SyncCurTab() {
     const wchar_t* u = BrowserSheetUrl();
     const wchar_t* t = BrowserSheetTitle();
     g_tabs[g_curTab].url = (u && u[0]) ? u : L"";
-    g_tabs[g_curTab].title = (t && t[0]) ? t : L"新建标签页";
+    // 空地址 / about:xxx 就是「还没导航」的起始页，标题必须留「新建标签页」，
+    // 不能让首页的 <title>大橘浏览器</title> 反过来把标签名顶掉（用户实测提过）。
+    bool homeish = !(u && u[0]) || wcsncmp(u, L"about:", 6) == 0;
+    g_tabs[g_curTab].title = (homeish || !(t && t[0])) ? L"新建标签页" : t;
 }
 static void NavigateTab(const PetTab& t) {
     if (!t.url.empty() && t.url.find(L"://") != std::wstring::npos)
@@ -13929,13 +14032,16 @@ static BrMoreItem g_mpItems[] = {
     { L"删除浏览数据…",           nullptr,         1312, false, false },
     { L"打印",                    L"Ctrl+P",       1313, false, false },
     { L"在页面上查找",            L"Ctrl+F",       1314, false, false },
+    { L"情景模式…",               nullptr,         1321, false, false },
     { L"翻译此页",                nullptr,         1315, false, false },
     { L"AI 助手",                 nullptr,         1318, false, false },
     { L"AI 设置（多接口）",       nullptr,         1319, false, false },
     { L"截图（存到 browser 目录）", nullptr,   1316, false, false },
     { L"我的截图",                 nullptr,        1320, false, false },
 };
-static const int g_mpCount = (int)(sizeof(g_mpItems) / sizeof(g_mpItems[0]));
+static const int g_mpListCount = (int)(sizeof(g_mpItems) / sizeof(g_mpItems[0]));
+static BrMoreItem* g_mpList = g_mpItems;                 // 当前弹出的菜单条目（默认「…」面板，可切到情景模式面板）
+static int        g_mpUseCount = 0;                       // 0 = 用 g_mpListCount；>0 = 用这个条数
 static HWND  g_mpWnd = nullptr;
 static int   g_mpHover = -1;
 static int   g_mpResult = 0;
@@ -13971,24 +14077,25 @@ static void BrMorePaint(HWND hw, HDC hdc) {
 
         int y = BrS(8);
         g_mpRows.clear();
-        for (int i = 0; i < g_mpCount; ++i) {
-            int rh = BrMoreRowH(g_mpItems[i]);
+        int n = g_mpUseCount ? g_mpUseCount : g_mpListCount;
+        for (int i = 0; i < n; ++i) {
+            int rh = BrMoreRowH(g_mpList[i]);
             RECT row = { 0, y, w, y + rh };
             g_mpRows.push_back(row);
-            if (g_mpItems[i].sep) {
+            if (g_mpList[i].sep) {
                 g.DrawLine(&sepPen, (REAL)BrS(16), (REAL)(y + rh / 2), (REAL)(w - BrS(16)), (REAL)(y + rh / 2));
                 y += rh;
                 continue;
             }
-            if (i == g_mpHover && !g_mpItems[i].dim) {
+            if (i == g_mpHover && !g_mpList[i].dim) {
                 GraphicsPath hp; AddRoundRect(hp, BrS(6), y + BrS(2), w - BrS(12), rh - BrS(4), BrS(7));
                 g.FillPath(&hov, &hp);
             }
-            SolidBrush& t = g_mpItems[i].dim ? txDim : tx;
-            g.DrawString(g_mpItems[i].label, -1, &ft,
+            SolidBrush& t = g_mpList[i].dim ? txDim : tx;
+            g.DrawString(g_mpList[i].label, -1, &ft,
                 RectF((float)BrS(16), (float)y, (float)(w - BrS(110)), (float)rh), &sfL, &t);
-            if (g_mpItems[i].key) {
-                g.DrawString(g_mpItems[i].key, -1, &ftk,
+            if (g_mpList[i].key) {
+                g.DrawString(g_mpList[i].key, -1, &ftk,
                     RectF((float)(w - BrS(110)), (float)y, (float)(BrS(94)), (float)rh), &sfR, &txKey);
             }
             y += rh;
@@ -14006,7 +14113,7 @@ static LRESULT CALLBACK BrMoreProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             int hit = -1;
             for (int i = 0; i < (int)g_mpRows.size(); ++i) {
                 RECT& r = g_mpRows[i];
-                if (!g_mpItems[i].sep && y >= r.top && y < r.bottom) { hit = i; break; }
+                if (!g_mpList[i].sep && y >= r.top && y < r.bottom) { hit = i; break; }
             }
             if (hit != g_mpHover) { g_mpHover = hit; InvalidateRect(hw, nullptr, FALSE); }
             return 0;
@@ -14015,11 +14122,11 @@ static LRESULT CALLBACK BrMoreProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             int y = GET_Y_LPARAM(lp), hit = -1;
             for (int i = 0; i < (int)g_mpRows.size(); ++i) {
                 RECT& r = g_mpRows[i];
-                if (!g_mpItems[i].sep && y >= r.top && y < r.bottom) { hit = i; break; }
+                if (!g_mpList[i].sep && y >= r.top && y < r.bottom) { hit = i; break; }
             }
             if (hit >= 0) {
-                if (!g_mpItems[hit].dim) g_mpResult = g_mpItems[hit].id;
-                else g_mpResult = -g_mpItems[hit].id;   // 禁用项：返回负值，由调用方弹提示
+                if (!g_mpList[hit].dim) g_mpResult = g_mpList[hit].id;
+                else g_mpResult = -g_mpList[hit].id;   // 禁用项：返回负值，由调用方弹提示
             }
             g_mpDone = true;   // 先置位，再销毁（否则 WA_INACTIVE 会把结果清零）
             DestroyWindow(hw);
@@ -14053,7 +14160,8 @@ static int BrMorePopup(HWND owner, int sx, int sy) {
         inited = true;
     }
     int wpx = BrS(272), hpx = BrS(16);
-    for (int i = 0; i < g_mpCount; ++i) hpx += BrMoreRowH(g_mpItems[i]);
+    int mpn = g_mpUseCount ? g_mpUseCount : g_mpListCount;
+    for (int i = 0; i < mpn; ++i) hpx += BrMoreRowH(g_mpList[i]);
     hpx += BrS(14);
     // 贴屏幕边界时向内收，别被裁掉
     MONITORINFO mi = { sizeof(mi) };
@@ -14069,11 +14177,12 @@ static int BrMorePopup(HWND owner, int sx, int sy) {
     if (!g_mpWnd) {   // 自绘面板建窗失败时退回系统菜单，保证「…」永远能用
         HMENU m = CreatePopupMenu();
         if (!m) return 0;
-        for (int i = 0; i < g_mpCount; ++i) {
-            if (g_mpItems[i].sep) { AppendMenuW(m, MF_SEPARATOR, 0, nullptr); continue; }
-            std::wstring lab = g_mpItems[i].label;
-            if (g_mpItems[i].key) { lab += L"\t"; lab += g_mpItems[i].key; }
-            AppendMenuW(m, g_mpItems[i].dim ? (MF_STRING | MF_GRAYED) : MF_STRING, g_mpItems[i].id, lab.c_str());
+        int mfb = g_mpUseCount ? g_mpUseCount : g_mpListCount;
+        for (int i = 0; i < mfb; ++i) {
+            if (g_mpList[i].sep) { AppendMenuW(m, MF_SEPARATOR, 0, nullptr); continue; }
+            std::wstring lab = g_mpList[i].label;
+            if (g_mpList[i].key) { lab += L"\t"; lab += g_mpList[i].key; }
+            AppendMenuW(m, g_mpList[i].dim ? (MF_STRING | MF_GRAYED) : MF_STRING, g_mpList[i].id, lab.c_str());
         }
         int c = (int)TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN, sx, sy, 0, owner, nullptr);
         DestroyMenu(m);
@@ -14090,6 +14199,7 @@ static int BrMorePopup(HWND owner, int sx, int sy) {
     return g_mpResult;
 }
 
+static void BrSceneMenu(HWND hwnd);        // 情景模式子菜单（定义在后面）
 static void BrMoreMenu(HWND hwnd) {
     enum {
         M_NEWTAB = 1301, M_NEWWIN, M_NEWINC, M_ZOOMIN, M_ZOOMOUT, M_ZOOMRST,
@@ -14142,10 +14252,104 @@ static void BrMoreMenu(HWND hwnd) {
         case M_PRINT: if (!BrowserShowPrint()) ShowBubble(L"这个页面还不能打印喵", 120); break;
         case M_FIND:  BrowserFindStart(); break;
         case M_TRANS: BrowserTranslatePage(); break;
+        case 1321: BrSceneMenu(hwnd); break;   // 情景模式（标准/深度浏览/GitHub/代码/夜间/极简）
         case 1318:  BrowserAiPanel(); break;   // 页面内 AI 浮窗（本地 / DeepSeek 同一套 ai_engine）
         case 1319:  BrowserAiSettings(); break; // 多份 OpenAI 兼容接口配置（DeepSeek 等）
         default: break;
     }
+}
+
+// 情景模式子菜单：复用「…」那套自绘圆角面板，只临时换一份条目表
+static void ApplyBrScene(HWND hwnd, int pref, bool quiet);
+static void BrSceneMenu(HWND hwnd) {
+    static std::wstring labs[5];
+    static BrMoreItem items[5];
+    // 只留 5 个真正有区别的档：标准 / 深度浏览 / GitHub / 夜间 / 跟随系统。
+    // 原先的「代码」「极简」与其它档肉眼差别太小（用户实测：很多模式没用），已撤掉菜单入口；
+    // 注册表里残留的 3 / 5 在读取时折叠到最近的档，不会卡在看不见的模式里。
+    static const int prefOf[5] = { 0, 1, 2, 4, 6 };
+    static const wchar_t* desc[5] = {
+        L"标准 · 暖白玻璃 + 橙色点缀",
+        L"深度浏览 · 纯白，去装饰、去棕色",
+        L"GitHub · 暗色，翻译保护代码与术语",
+        L"夜间 · 深灰低亮度",
+        L"跟随系统 · 按 Windows 深浅色自动切换（深→夜间 / 浅→标准）"
+    };
+    for (int i = 0; i < 5; ++i) {
+        labs[i] = std::wstring(prefOf[i] == g_brScenePref ? L"● " : L"   ") + desc[i];
+        items[i] = BrMoreItem{ labs[i].c_str(), nullptr, 1331 + i, false, false };
+    }
+    RECT cr; GetClientRect(hwnd, &cr);
+    RECT mb = BrMoreBtn(cr.right);
+    POINT pt = { mb.left, mb.bottom + BrS(2) };
+    ClientToScreen(hwnd, &pt);
+    g_mpList = items; g_mpUseCount = 5;
+    int cmd = BrMorePopup(hwnd, pt.x, pt.y);
+    g_mpList = g_mpItems; g_mpUseCount = 0;
+    if (cmd >= 1331 && cmd <= 1335) ApplyBrScene(hwnd, prefOf[cmd - 1331], false);
+}
+
+// 窗口最外那一圈由 DWM 画：系统默认按“亮色应用”给了浅色描边，
+// 暗色档里就成了黑窗口顶上一条白边（用户截图报的“顶部白条”最可能就是它）。
+// 这里把沉浸式深色与描边颜色一起改成当前档位，并把标题栏也交给深色模式。
+static void BrApplyDwmFrame(HWND w) {
+    static HMODULE dwm = nullptr;
+    typedef HRESULT(WINAPI* PFNSet)(HWND, DWORD, LPCVOID, DWORD);
+    static PFNSet set = nullptr;
+    if (!dwm) {
+        dwm = LoadLibraryW(L"dwmapi.dll");
+        if (dwm) set = (PFNSet)GetProcAddress(dwm, "DwmSetWindowAttribute");
+    }
+    if (!set || !w) return;
+    BOOL dark = BrSceneDark() ? TRUE : FALSE;
+    set(w, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));   // Win10 1903+ 用 19，失败无害
+    set(w, 19, &dark, sizeof(dark));
+    COLORREF clr = BrSceneDark() ? BrBg().ToCOLORREF() : (COLORREF)0x00FFFFFF;
+    set(w, 34 /*DWMWA_BORDER_COLOR*/, &clr, sizeof(clr));
+    COLORREF cap = BrBg().ToCOLORREF();
+    set(w, 35 /*DWMWA_CAPTION_COLOR*/, &cap, sizeof(cap));
+}
+
+static void ApplyBrScene(HWND hwnd, int pref, bool quiet) {
+    if (!hwnd || pref < 0 || pref > 6) return;
+    if (pref == 3) pref = 2;                        // 已撤掉的档位：入口处就折到最近的在用档，
+    if (pref == 5) pref = 1;                        // 注册表里不再出现 3/5（与 BrSceneGetReg 同一套折叠）
+    int eff = BrSceneResolve(pref);
+    if (pref == g_brScenePref && eff == g_brScene) return;   // 真没变化才提前返回
+    int oldEff = g_brScene;
+    g_brScenePref = pref;
+    g_brScene = eff;
+    BrSceneSetReg(pref);
+    // 纯色模式连书签栏也收起来（它本身就是一排装饰），网页区上边界跟着重排
+    g_favBarShown = !BrSceneBare() && BrowserFavBarVisible() && BrowserFavCount() > 0;
+    RECT cr; GetClientRect(hwnd, &cr);
+    RECT content = { 0, BrS(66) + BrFavH(), cr.right, cr.bottom };
+    BrowserLayout(content);
+    BrowserSetScene(g_brScene);          // 让内核侧知道：代码模式不翻译、GitHub 模式保护术语
+    BrowserSetScenePref(g_brScenePref);
+    {   // 内核里的内置页是生成时按当时档位烤死的：先走即时改色（不重载、不丢状态），
+        // 只有改不了（不在内置页/无 webview）且深浅确实翻转时，才退回重开起始页。
+        bool live = BrowserApplySceneLive();
+        bool wasDark = (oldEff == 2 || oldEff == 4), nowDark = (eff == 2 || eff == 4);
+        if (!live && wasDark != nowDark) {
+            const wchar_t* u = BrowserSheetUrl();
+            if (!u || !u[0] || wcsncmp(u, L"about:", 6) == 0) BrowserGoHome();
+        }
+    }
+    InvalidateRect(hwnd, nullptr, TRUE);
+    BrApplyDwmFrame(hwnd);                 // 描边/标题栏颜色跟着档位走，杜绝暗色下的白边
+    if (g_brAddrEdit) InvalidateRect(g_brAddrEdit, nullptr, TRUE);   // EDIT 子控件的底色由 WM_CTLCOLOREDIT 现算
+    if (g_brSearchEdit) InvalidateRect(g_brSearchEdit, nullptr, TRUE);
+    if (!quiet) {
+        std::wstring m = std::wstring(L"情景模式：") + BrSceneName(pref);
+        if (pref == 6) m += std::wstring(L"（当前") + BrSceneName(eff) + L"）";
+        ShowBubble(m.c_str(), 130);
+    }
+}
+// 设置页里点「外壳色调」→ 内核侧把 pref 交回外壳，由外壳统一改档（同一套入口，不另开路径）
+static void BrSceneFromPageCb(int pref, void*) {
+    HWND w = FindWindowW(L"DajuSheetWnd", L"大橘浏览器");
+    if (w) ApplyBrScene(w, pref, false);
 }
 
 static void CreateBrowserSheetPanel() {
@@ -14173,6 +14377,18 @@ static void CreateBrowserSheetPanel() {
     SetSheetKind(wnd, SheetKind::BROWSER);
     g_browserWnd = wnd;
     g_brDpi = GetDpiForWindow(wnd); if (!g_brDpi) g_brDpi = 96;
+    // 情景模式：命令行 --scene 优先，否则读上次的选择；书签栏可见性与情景同步
+    g_brScenePref = (g_bootScene >= 0) ? g_bootScene : BrSceneGetReg();
+    // 2026-12-04 实测补漏：--scene 3/5 会先被原样写进注册表，再在 ApplyBrScene 里才折叠，
+    // 于是注册表长期存着已撤掉的档位（菜单无选中项）。这里读入时就折叠一次，写回也写折叠值。
+    if (g_brScenePref == 3) g_brScenePref = 2;
+    if (g_brScenePref == 5) g_brScenePref = 1;
+    if (g_bootScene >= 0) { BrSceneSetReg(g_brScenePref); g_bootScene = -1; }
+    BrSceneSync();
+    BrowserSetScene(g_brScene);        // 必须先告诉内核侧，首页/翻译策略才按这个模式生成
+    BrowserSetScenePref(g_brScenePref);
+    BrowserSetSceneHook(BrSceneFromPageCb, nullptr);
+    g_favBarShown = !BrSceneBare() && BrowserFavBarVisible() && BrowserFavCount() > 0;
     {   // 任务栏 / 标题图标改用大橘浏览器专用图标（猫头 + 地球），与本体那只盘腿大橘区分开
         HICON hi = LoadIconW(g_hInst, MAKEINTRESOURCE(IDI_BROWSERICON));
         if (!hi) hi = LoadIconW(g_hInst, MAKEINTRESOURCE(IDI_APPICON));
@@ -14189,6 +14405,7 @@ static void CreateBrowserSheetPanel() {
     // 结果是整块面板偏到左上、右边与底部留白。改成和 ToggleBrowserMax 同一套物理坐标，保证启动就是正的。
     ShowWindow(wnd, SW_SHOW);
     SetWindowPos(wnd, HWND_TOP, wa.left, wa.top, W, H, SWP_NOACTIVATE);
+    BrApplyDwmFrame(wnd);   // 建窗时先按当前档位设一次描边色
     {
         // 会话恢复：开着“记住标签”且上次有记录 → 按上次的标签重建；否则一个空白标签
         g_tabs.clear();
@@ -14250,32 +14467,38 @@ static void RenderBrowserSheet(HWND hwnd) {
         ApplyRoundRegion(hwnd);   // DPI/尺寸变化后重设圆角区域（等价于其它面板每次重绘都要吃的尺寸变化）
         Bitmap* bg = GetPanelBg(hwnd);
         {
-            // 先铺一层不透明暖白兜底：全屏覆盖时四角不能透出后面桌面
-            SolidBrush baseFill(Color(255, 250, 250, 252));
+            // 情景模式统一底色：标准=暖白玻璃；深度/极简=纯白；GitHub/夜间=实色暗底；
+            // 代码=GitHub 浅色。暗色与纯色模式都不再叠桌面模糊图，避免花底影响阅读。
+            SolidBrush baseFill(BrBg());
             g.FillRectangle(&baseFill, 0, 0, w, h);
-            if (bg && bg->GetWidth() >= w && bg->GetHeight() >= h) {
+            if (g_brScene == 0 && bg && bg->GetWidth() >= w && bg->GetHeight() >= h) {
                 g.DrawImage(bg, Rect(0, 0, w, h), 0, 0, w, h, UnitPixel);
             }
         }
-        // 与其它面板同一套白玻璃渐变（不透明），保证色调一致、边缘不透桌面
-        LinearGradientBrush lg(Rect(0, 0, w, h), Color(255, 255, 255, 255), Color(255, 250, 250, 252), LinearGradientModeVertical);
-        g.FillRectangle(&lg, 0, 0, w, h);
+        if (g_brScene == 0) {
+            // 与其它面板同一套白玻璃渐变（不透明），保证色调一致、边缘不透桌面
+            LinearGradientBrush lg(Rect(0, 0, w, h), Color(255, 255, 255, 255), Color(255, 250, 250, 252), LinearGradientModeVertical);
+            g.FillRectangle(&lg, 0, 0, w, h);
+        }
 
         // 全屏矩形：不再画圆角路径描边，四角保持直角填满。
-        Pen hp(Color(150, 255, 255, 255), 1.6f);
-        g.DrawRectangle(&hp, 0.5f, 0.5f, (float)w - 1.0f, (float)h - 1.0f);
+        {
+            Pen hp(g_brScene == 0 ? Color(150, 255, 255, 255) : BrLine(), 1.4f);
+            g.DrawRectangle(&hp, 0.5f, 0.5f, (float)w - 1.0f, (float)h - 1.0f);
+        }
 
         // 行 1：标签条（Edge 风格）—— 猫图 logo + 标签卡片 + 新建钮
         // 标签条整行铺不透明底色，避免切换/新建时间隙透出后面桌面
-        SolidBrush tabBarBg(Color(255, 250, 250, 252));
+        SolidBrush tabBarBg(g_brScene == 2 ? Color(255, 22, 27, 34)
+                           : (g_brScene == 4 ? Color(255, 41, 42, 45) : BrBg()));
         g.FillRectangle(&tabBarBg, (REAL)0, (REAL)0, (REAL)w, 34.0f);
         if (g_happy) {
             // 标签条左侧换成浏览器专用图标（猫头 + 地球），不再用本体那只盘腿大橘
             Bitmap* bi = BrowserIconBmp();
             if (bi) g.DrawImage(bi, 10.0f, 8.0f, 24.0f, 24.0f);
             else g.DrawImage(g_happy, 10.0f, 8.0f, 24.0f, 24.0f);
-        }        Font ft(L"Microsoft YaHei UI", 14.0f, FontStyleRegular, UnitPixel);
-        Color colCur(255, 45, 35, 20), colDim(255, 120, 120, 120);
+        }        Font ft(BrChromeFont().c_str(), 14.0f, FontStyleRegular, UnitPixel);
+        Color colCur(BrText()), colDim(BrSub());
         SolidBrush tbCur(colCur), tbDim(colDim);
         StringFormat sfL; sfL.SetAlignment(StringAlignmentNear); sfL.SetLineAlignment(StringAlignmentCenter);
         for (int i = 0; i < (int)g_tabs.size(); ++i) {
@@ -14284,14 +14507,16 @@ static void RenderBrowserSheet(HWND hwnd) {
             bool sl = g_tabs[i].sleeping;
             bool inc = g_tabs[i].incognito;
             // 无痕标签：深色底 + 白字 + ◐，和普通标签一眼区分开（它代表一个独立的无痕会话）
-            SolidBrush bg(inc ? (cur ? Color(255, 74, 72, 84) : Color(255, 96, 94, 104))
-                              : (cur ? Color(255, 255, 255, 255)
-                                     : (sl ? Color(255, 226, 226, 226) : Color(255, 246, 246, 246))));
-            GraphicsPath tp; AddRoundRect(tp, r.left, r.top, r.right - r.left, r.bottom - r.top, 8);
-            g.FillPath(&bg, &tp);
-            Pen edge(inc ? Color(160, 60, 58, 68)
-                         : (cur ? Color(150, 235, 140, 90) : Color(80, 200, 200, 200)), 1.0f);
-            g.DrawPath(&edge, &tp);
+            if (!BrSceneBare()) {          // 深度浏览/极简：标签只留文字，不画卡片与描边
+                SolidBrush bg(inc ? (cur ? Color(255, 74, 72, 84) : Color(255, 96, 94, 104))
+                                  : (cur ? (BrSceneDark() ? Color(255, 38, 45, 54) : Color(255, 255, 255, 255))
+                                         : (sl ? Color(255, 224, 228, 232)
+                                               : (BrSceneDark() ? Color(255, 22, 27, 34) : Color(255, 246, 246, 246)))));
+                GraphicsPath tp; AddRoundRect(tp, r.left, r.top, r.right - r.left, r.bottom - r.top, 14);
+                g.FillPath(&bg, &tp);
+                Pen edge(inc ? Color(160, 60, 58, 68) : (cur ? BrAccent() : BrLine()), 1.0f);
+                g.DrawPath(&edge, &tp);
+            }
             Color txCol = inc ? Color(255, 240, 238, 235) : (sl ? colDim : (cur ? colCur : colDim));
             SolidBrush tx(txCol);
             std::wstring ttl = g_tabs[i].title.empty() ? L"新建标签页" : g_tabs[i].title;
@@ -14310,10 +14535,10 @@ static void RenderBrowserSheet(HWND hwnd) {
         // 新建标签钮
         {
             RECT nr = PetNewTabRect();
-            SolidBrush nbg(Color(255, 246, 246, 246));
-            GraphicsPath np; AddRoundRect(np, nr.left, nr.top, nr.right - nr.left, nr.bottom - nr.top, 8);
+            SolidBrush nbg(BrSceneBare() ? BrBg() : (BrSceneDark() ? Color(255, 22, 27, 34) : Color(255, 246, 246, 246)));
+            GraphicsPath np; AddRoundRect(np, nr.left, nr.top, nr.right - nr.left, nr.bottom - nr.top, 14);
             g.FillPath(&nbg, &np);
-            Pen nedge(Color(80, 200, 200, 200), 1.0f); g.DrawPath(&nedge, &np);
+            if (!BrSceneBare()) { Pen nedge(BrLine(), 1.0f); g.DrawPath(&nedge, &np); }
             StringFormat sfX; sfX.SetAlignment(StringAlignmentCenter); sfX.SetLineAlignment(StringAlignmentCenter);
             g.DrawString(L"+", -1, &ft,
                 RectF((float)nr.left, (float)nr.top, (float)(nr.right - nr.left), (float)(nr.bottom - nr.top)),
@@ -14323,23 +14548,23 @@ static void RenderBrowserSheet(HWND hwnd) {
         // 书签栏：地址工具条下方一排收藏站点（有收藏且开关打开时才画；网页区上边界与 BrFavH() 同源）
         if (g_favBarShown) {
             int y0 = BrS(66), y1 = BrS(66) + BrFavH();
-            SolidBrush barBg(Color(255, 252, 247, 242));
+            SolidBrush barBg(BrSceneDark() ? BrCard() : Color(255, 252, 247, 242));
             g.FillRectangle(&barBg, 0, y0, w, y1 - y0);
-            Pen hair(Color(60, 200, 180, 160), 1.0f);
+            Pen hair(BrLine(), 1.0f);
             g.DrawLine(&hair, (REAL)0, (REAL)(y1 - 1), (REAL)w, (REAL)(y1 - 1));
             StringFormat sfC; sfC.SetAlignment(StringAlignmentCenter); sfC.SetLineAlignment(StringAlignmentCenter);
             sfC.SetTrimming(StringTrimmingEllipsisCharacter);
             sfC.SetFormatFlags(StringFormatFlagsNoWrap | StringFormatFlagsLineLimit);   // 长书名/多行标题只留一行，超出省略号
-            Font ftFav(L"Microsoft YaHei UI", 11.0f * BrF(), FontStyleRegular, UnitPixel);  // 书签栏专用小字，避免和标签条字号冲突导致换行
+            Font ftFav(BrChromeFont().c_str(), 11.0f * BrF(), FontStyleRegular, UnitPixel);  // 书签栏专用小字，避免和标签条字号冲突导致换行
             int nFav = BrowserFavCount();
             for (int i = 0; i < nFav; ++i) {
                 RECT fr = BrFavPillRect(i);
                 if (fr.right > w) break;                     // 放不下的不画（命中同样跳过）
-                GraphicsPath fp; AddRoundRect(fp, fr.left, fr.top, fr.right - fr.left, fr.bottom - fr.top, 6);
-                SolidBrush pbg(Color(255, 255, 255, 255));
+                GraphicsPath fp; AddRoundRect(fp, fr.left, fr.top, fr.right - fr.left, fr.bottom - fr.top, 9);
+                SolidBrush pbg(BrSceneDark() ? Color(255, 22, 27, 34) : Color(255, 255, 255, 255));
                 g.FillPath(&pbg, &fp);
-                Pen pedge(Color(90, 235, 140, 70), 1.0f); g.DrawPath(&pedge, &fp);
-                SolidBrush ptx(Color(255, 120, 70, 30));
+                Pen pedge(BrLine(), 1.0f); g.DrawPath(&pedge, &fp);
+                SolidBrush ptx(BrText());
                 g.DrawString(BrowserFavName(i), -1, &ftFav,
                     RectF((float)fr.left + 4.0f, (float)(fr.top + 1), (float)(fr.right - fr.left) - 8.0f,
                           (float)(fr.bottom - fr.top) - 2.0f), &sfC, &ptx);
@@ -14347,10 +14572,10 @@ static void RenderBrowserSheet(HWND hwnd) {
             // 末尾的“＋ 收藏本页”小圆角钮（真浏览器书签栏习惯）
             RECT pr = BrFavPillRect(nFav);
             if (pr.right <= w) {
-                GraphicsPath fp; AddRoundRect(fp, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top, 6);
-                SolidBrush pbg(Color(255, 250, 246, 240)); g.FillPath(&pbg, &fp);
-                Pen pedge(Color(90, 235, 140, 70), 1.0f); g.DrawPath(&pedge, &fp);
-                SolidBrush ptx(Color(255, 150, 90, 40));
+                GraphicsPath fp; AddRoundRect(fp, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top, 9);
+                SolidBrush pbg(BrSceneDark() ? Color(255, 30, 36, 44) : Color(255, 250, 246, 240)); g.FillPath(&pbg, &fp);
+                Pen pedge(BrLine(), 1.0f); g.DrawPath(&pedge, &fp);
+                SolidBrush ptx(BrSub());
                 g.DrawString(L"＋ 收藏本页", -1, &ft,
                     RectF((float)pr.left + 4.0f, (float)pr.top, (float)(pr.right - pr.left) - 8.0f,
                           (float)(pr.bottom - pr.top)), &sfC, &ptx);
@@ -14372,14 +14597,14 @@ static void RenderBrowserSheet(HWND hwnd) {
                     if (i == 0) {                                  // 关闭：悬停红底、白叉（Fluent 习惯）
                         SolidBrush rb(Color(255, 226, 66, 52));
                         g.FillPath(&rb, &bp);
-                    } else {                                       // 最小化/最大化：悬停浅白底 + 细描边
-                        SolidBrush wb(Color(255, 255, 251, 244));
+                    } else {                                       // 最小化/最大化：悬停浅底 + 细描边
+                        SolidBrush wb(BrSceneDark() ? Color(255, 48, 54, 61) : Color(255, 255, 251, 244));
                         g.FillPath(&wb, &bp);
-                        Pen he(Color(120, 226, 170, 120), 1.0f);
+                        Pen he(BrAccent(), 1.0f);
                         g.DrawPath(&he, &bp);
                     }
                 }
-                Color ic = (hov && i == 0) ? Color(255, 255, 255, 255) : Color(255, 96, 82, 66);
+                Color ic = (hov && i == 0) ? Color(255, 255, 255, 255) : BrText();
                 REAL lw = 1.5f * BrF();
                 if (i == 2) {                                      // 最小化：一根细横线
                     Pen line(ic, lw);
@@ -14407,12 +14632,13 @@ static void RenderBrowserSheet(HWND hwnd) {
         }
 
         // 地址行（35–66）整行铺实白，保证地址框/工具钮间隙不透桌面
-        SolidBrush addrRowBg(Color(255, 250, 250, 252));
+        // 地址行（35–66）整行铺情景底色，保证地址框/工具钮间隙不漏底
+        SolidBrush addrRowBg(g_brScene == 2 ? Color(255, 13, 17, 23) : (g_brScene == 4 ? Color(255, 32, 33, 36) : BrBg()));
         g.FillRectangle(&addrRowBg, (REAL)0, (REAL)BrS(35), (REAL)w, (REAL)BrS(31));
-        // 网址框左侧星标钮（点一下加入收藏夹）
+        // 网址框左侧星标钮（点一下加入收藏夹）：所有模式都保留，纯色档只去掉彩色底
         {
             RECT star = BrStarRect(w);
-            SolidBrush sb(Color(255, 235, 120, 60));
+            SolidBrush sb(BrSceneBare() ? BrSub() : (BrSceneDark() ? BrAccent() : Color(255, 235, 120, 60)));
             StringFormat sfc; sfc.SetAlignment(StringAlignmentCenter); sfc.SetLineAlignment(StringAlignmentCenter);
             Font fst(L"Segoe UI Symbol", 16.0f * BrF(), FontStyleRegular, UnitPixel);
             g.DrawString(L"\u2605", -1, &fst,
@@ -14430,11 +14656,12 @@ static void RenderBrowserSheet(HWND hwnd) {
             for (int i = 0; i < 4; ++i) {
                 RECT b = BrNavBtnRect(w, i);
                 bool on = (i == 0) ? canBack : (i == 1 ? canFwd : true);
-                SolidBrush bb(on ? Color(235, 255, 255, 255) : Color(170, 248, 248, 248));
-                GraphicsPath bp; AddRoundRect(bp, b.left, b.top, b.right - b.left, b.bottom - b.top, 8);
+                SolidBrush bb(BrSceneBare() ? BrBg() : (on ? (BrSceneDark() ? Color(235, 30, 36, 44) : Color(235, 255, 255, 255))
+                                                              : (BrSceneDark() ? Color(170, 22, 27, 34) : Color(170, 248, 248, 248))));
+                GraphicsPath bp; AddRoundRect(bp, b.left, b.top, b.right - b.left, b.bottom - b.top, 15);
                 g.FillPath(&bb, &bp);
                 int cx = (b.left + b.right) / 2, cy = (b.top + b.bottom) / 2;
-                Pen ap(on ? Color(255, 90, 60, 30) : Color(120, 178, 178, 178), 1.7f * BrF());
+                Pen ap(on ? BrText() : BrSub(), 1.7f * BrF());
                 if (i == 0) {          // 后退：向左的折线箭头
                     g.DrawLine(&ap, (REAL)(cx + BrS(4)), (REAL)cy - (REAL)BrS(7),
                                      (REAL)(cx - BrS(3)), (REAL)cy);
@@ -14453,15 +14680,15 @@ static void RenderBrowserSheet(HWND hwnd) {
                     g.DrawRectangle(&ap, (REAL)(cx - BrS(5)), (REAL)cy - (REAL)BrS(1),
                                     (REAL)BrS(10), (REAL)BrS(7));
                 } else if (BrowserIsLoading()) {   // 正在加载：同一个钮变成“停止 ×”
-                    Pen xp(Color(255, 150, 60, 30), 1.7f * BrF());
+                    Pen xp(BrText(), 1.7f * BrF());
                     g.DrawLine(&xp, (REAL)(cx - BrS(6)), (REAL)(cy - BrS(6)),
                                    (REAL)(cx + BrS(6)), (REAL)(cy + BrS(6)));
                     g.DrawLine(&xp, (REAL)(cx + BrS(6)), (REAL)(cy - BrS(6)),
                                    (REAL)(cx - BrS(6)), (REAL)(cy + BrS(6)));
                 } else {               // 刷新：顺时针开口圆弧 + 箭头
-                    Pen rp(on ? Color(255, 90, 60, 30) : Color(120, 178, 178, 178), 1.7f * BrF());
+                    Pen rp(on ? BrText() : BrSub(), 1.7f * BrF());
                     g.DrawArc(&rp, (REAL)(cx - BrS(7)), (REAL)(cy - BrS(7)),
-                              (REAL)BrS(14), (REAL)BrS(14), 40.0f, 265.0f);
+                              (REAL)BrS(18), (REAL)BrS(18), 40.0f, 265.0f);
                     g.DrawLine(&rp, (REAL)(cx + BrS(6)), (REAL)(cy - BrS(8)),
                                     (REAL)(cx + BrS(1)), (REAL)(cy - BrS(8)));
                     g.DrawLine(&rp, (REAL)(cx + BrS(6)), (REAL)(cy - BrS(8)),
@@ -14469,49 +14696,63 @@ static void RenderBrowserSheet(HWND hwnd) {
                 }
             }
         }
-        SolidBrush addrBg(Color(255, 255, 255, 255));
+        SolidBrush addrBg(BrSceneDark() ? Color(255, 22, 27, 34) : Color(255, 255, 255, 255));
         GraphicsPath addrPath; AddRoundRect(addrPath, addrR.left, addrR.top,
-            addrR.right - addrR.left, addrR.bottom - addrR.top, BrS(10));
-        g.FillPath(&addrBg, &addrPath);
-        Pen addrPen(Color(120, 200, 140, 90), 1.0f);
-        g.DrawPath(&addrPen, &addrPath);
+            addrR.right - addrR.left, addrR.bottom - addrR.top, BrS(18));
+        if (BrSceneBare()) {
+            // 深度浏览/极简：地址区不套圆角卡片，只保一条细分隔线，减少视觉噪点
+            Pen hairLine(BrLine(), 1.0f);
+            g.DrawLine(&hairLine, (REAL)addrR.left, (REAL)(addrR.bottom - 1), (REAL)addrR.right, (REAL)(addrR.bottom - 1));
+        } else {
+            g.FillPath(&addrBg, &addrPath);
+            Pen addrPen(BrLine(), 1.0f);
+            g.DrawPath(&addrPen, &addrPath);
+        }
+        Pen addrPen(BrLine(), 1.0f);
         // 右半：搜索框（只走关键词搜索，默认搜索引擎由设置页决定）
         {
-            SolidBrush srBg(Color(255, 255, 255, 255));
+            SolidBrush srBg(BrSceneDark() ? Color(255, 22, 27, 34) : Color(255, 255, 255, 255));
             GraphicsPath srPath; AddRoundRect(srPath, srchR.left, srchR.top,
-                srchR.right - srchR.left, srchR.bottom - srchR.top, BrS(10));
-            g.FillPath(&srBg, &srPath);
-            g.DrawPath(&addrPen, &srPath);
+                srchR.right - srchR.left, srchR.bottom - srchR.top, BrS(18));
+            if (!BrSceneBare()) {
+                g.FillPath(&srBg, &srPath);
+                g.DrawPath(&addrPen, &srPath);
+            } else {
+                g.DrawLine(&addrPen, (REAL)srchR.left, (REAL)(srchR.bottom - 1), (REAL)srchR.right, (REAL)(srchR.bottom - 1));
+            }
             int cx = srchR.left + BrS(17), cy = (srchR.top + srchR.bottom) / 2;
-            Pen mp(Color(190, 150, 120, 90), 1.4f * BrF());
+            Pen mp(BrSub(), 1.4f * BrF());
             g.DrawEllipse(&mp, (REAL)(cx - BrS(5)), (REAL)(cy - BrS(6)), (REAL)BrS(11), (REAL)BrS(11));
             g.DrawLine(&mp, (REAL)(cx + BrS(4)), (REAL)(cy + BrS(4)),
                              (REAL)(cx + BrS(9)), (REAL)(cy + BrS(9)));
         }
         // 地址栏文字由 EDIT 子控件（g_brAddrEdit）承载，外壳只画白底圆角底
         Font fb(L"Microsoft YaHei UI", 15.0f * BrF(), FontStyleRegular, UnitPixel);
-        SolidBrush addrTx(Color(255, 60, 60, 60));
+        SolidBrush addrTx(BrText());
 
         // 工具按钮：收藏夹 / 下载 / 工作区 / 设置（新建标签已由标签条 + 承担）
+        // 所有情景（含深度浏览 / 极简）都保留这一排：功能入口不能因为换皮消失（用户实测提过）
         Font fbTool(L"Microsoft YaHei UI", 17.0f * BrF(), FontStyleRegular, UnitPixel);
         const wchar_t* sym[5] = { L"+", L"☆", L"↓", L"▦", L"⚙" };
         for (int i = 0; i < 5; ++i) {
             RECT b = BrToolBtn(w, i);
-            SolidBrush bb(Color(200, 255, 255, 255));
-            GraphicsPath bp; AddRoundRect(bp, b.left, b.top, b.right - b.left, b.bottom - b.top, 9);
-            g.FillPath(&bb, &bp);
+            if (!BrSceneBare()) {   // 纯色档不画底、不描边，只留图标
+                SolidBrush bb(BrSceneDark() ? Color(200, 30, 36, 44) : Color(200, 255, 255, 255));
+                GraphicsPath bp; AddRoundRect(bp, b.left, b.top, b.right - b.left, b.bottom - b.top, 15);
+                g.FillPath(&bb, &bp);
+            }
             StringFormat sfC; sfC.SetAlignment(StringAlignmentCenter); sfC.SetLineAlignment(StringAlignmentCenter);
             g.DrawString(sym[i], -1, &fbTool,
                 RectF((float)b.left, (float)b.top, (float)(b.right - b.left), (float)(b.bottom - b.top)),
                 &sfC, &addrTx);
         }
-        // 最右「…」：Edge 式溢出面板（新建/缩放/收藏/历史/下载/打印/查找…）
+        // 最右「…」：Edge 式溢出面板（新建/缩放/收藏/历史/下载/打印/查找…；情景模式也在这里）
         {
             RECT b = BrMoreBtn(w);
-            SolidBrush bb(Color(220, 255, 255, 255));
-            GraphicsPath bp; AddRoundRect(bp, b.left, b.top, b.right - b.left, b.bottom - b.top, 9);
-            g.FillPath(&bb, &bp);
-            Pen dots(Color(255, 90, 60, 30), 2.0f * BrF());
+            SolidBrush bb(BrSceneBare() ? BrBg() : (BrSceneDark() ? Color(220, 30, 36, 44) : Color(220, 255, 255, 255)));
+            GraphicsPath bp; AddRoundRect(bp, b.left, b.top, b.right - b.left, b.bottom - b.top, 15);
+            if (!BrSceneBare()) g.FillPath(&bb, &bp);   // 纯色档不铺底，但「…」必须画（否则进不了情景菜单）
+            Pen dots(BrText(), 2.0f * BrF());
             int cy = (b.top + b.bottom) / 2, cx = (b.left + b.right) / 2;
             for (int k = -1; k <= 1; ++k) {
                 REAL x = (REAL)(cx + k * BrS(7));
@@ -16971,11 +17212,28 @@ static LRESULT CALLBACK SheetWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         case WM_ERASEBKGND:
             if (GetSheetKind(hwnd) == SheetKind::BROWSER) return 1;   // 防闪白
             break;
+        case WM_SETTINGCHANGE:
+            // Windows 深浅色切换会广播 ImmersiveColorSet：「跟随系统」档要立刻跟着变，
+            // 否则用户切系统主题后外壳还停在上一档，又回到上暗下白的样子。
+            if (GetSheetKind(hwnd) == SheetKind::BROWSER && g_brScenePref == 6 && lp) {
+                if (wcsstr((const wchar_t*)lp, L"ImmersiveColorSet")) ApplyBrScene(hwnd, 6, true);
+            }
+            break;
         case WM_CTLCOLOREDIT:
             if (GetSheetKind(hwnd) == SheetKind::BROWSER) {
+                // 地址框 / 搜索框是真正的 EDIT 子控件，情景模式变暗时它必须跟着暗，
+                // 否则就是两个刺眼白块（GitHub / 夜间模式下实拍过）。
+                static HBRUSH s_darkEdit = nullptr, s_whiteEdit = nullptr;
+                if (BrSceneDark()) {
+                    if (!s_darkEdit) s_darkEdit = CreateSolidBrush(RGB(22, 27, 34));
+                    SetTextColor((HDC)wp, RGB(201, 209, 217));
+                    SetBkColor((HDC)wp, RGB(22, 27, 34));
+                    return (LRESULT)s_darkEdit;
+                }
                 SetTextColor((HDC)wp, RGB(60, 60, 60));
                 SetBkColor((HDC)wp, RGB(255, 255, 255));
-                return (LRESULT)GetStockObject(WHITE_BRUSH);
+                if (!s_whiteEdit) s_whiteEdit = (HBRUSH)GetStockObject(WHITE_BRUSH);
+                return (LRESULT)s_whiteEdit;
             }
             break;
         case WM_CLOSE:
@@ -18473,6 +18731,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     }
     // --crash-test：崩溃埋点自检开关（只对带此参数的启动生效，正常使用绝不触发）
     bool crashTest = (argline.find(L"--crash-test") != std::wstring::npos);
+    // --scene N：启动即切到指定情景模式（0 标准 1 深度浏览 2 GitHub 3 代码 4 夜间 5 极简）
+    {
+        size_t scp = argline.find(L"--scene ");
+        if (scp != std::wstring::npos) {
+            int v = -1;
+            swscanf(argline.c_str() + scp, L"--scene %d", &v);
+            if (v >= 0 && v <= 6) g_bootScene = v;
+        }
+    }
     g_bootFeedPath = feedPath;                 // 交给消息循环起来之后的延期段
     g_bootCrashTest = crashTest;
     g_bootGuide = !GuideDoneRead() && !crashTest && !wantUpdTest && !wantUpdDl && !wantUpdApply

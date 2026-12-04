@@ -75,6 +75,17 @@ bool BrowserFindStart();
 // 翻译当前页（走本体 ai_engine / DeepSeek）：只翻译正文文字，跳过 code/pre 代码块
 bool BrowserTranslatePage();
 void BrowserAiPanel();      // 页面内 AI 浮窗（复用本体 ai_engine：本地/DeepSeek 皆可）
+// 情景模式（0 标准 / 1 深度浏览 / 2 GitHub / 3 代码 / 4 夜间 / 5 极简）：
+// 代码模式不再翻译；GitHub 模式翻译时跳过代码块，并把 fork / commit / pull request 这类术语保原文。
+void BrowserSetScene(int scene);
+int  BrowserGetScene();
+// 记忆档位（0-5 固定，6=跟随系统）只用于设置页高亮，不参与配色判断
+void BrowserSetScenePref(int pref);
+// 设置页里点「外壳色调」→ 交回外壳统一改档（外壳再回头通知 BrowserSetScene）
+typedef void (*BrSceneHookFn)(int pref, void* ctx);
+void BrowserSetSceneHook(BrSceneHookFn fn, void* ctx);
+// 切档后让“正显示的内置页”立刻改色（不重新导航、不丢滚动与输入）；不在内置页时返回 false
+bool BrowserApplySceneLive();
 bool BrowserCapturePage();
 std::wstring BrowserShotDir();   // 截图目录（C:\\DesktopPet\\browser，不可写时退回 LocalAppData）
 void BrowserShowShots();
