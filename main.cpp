@@ -562,13 +562,13 @@ static HWND g_pomoWnd = NULL;
 static HWND g_overviewWnd = NULL;        // 今日总览面板
 static const wchar_t* kAppVerStr = L"Daju_1";   // 面板左下角/菜单/备份包共用。对外只显示这个，
                                                  // Build 号一律不露（Build 30 只在代码库与本文件里查）
-static const wchar_t* kBuildTag = L"build30 · 261204-1";  // 内部 build 代号（2026-12-03 当天第 1 次改版，小更新只加 seq 不升 build），
+static const wchar_t* kBuildTag = L"build30 · 261204-2";  // 内部 build 代号（2026-12-03 当天第 1 次改版，小更新只加 seq 不升 build），
                                                           // 只写进日志/备份清单，界面不显示
 // 在线更新用：build 是整数大版本号（与 kBuildTag 的 30 对应，升版时两处一起改），
 // seq 是当天第几次改版。比较版本只比这两个，绝不用 exe 哈希——MinGW 链接写时间戳，
 // 同源码重编哈希就变，用哈希判断会天天提示更新（2026-11-29 已踩过一次）。
 static const int kAppBuild = 30;
-static const wchar_t* kAppSeq = L"261204-1";
+static const wchar_t* kAppSeq = L"261204-2";
 static ULONGLONG g_pomoLastSec = (ULONGLONG)-1;   // 面板倒计时按秒重绘的节流标记
 static void SavePomoCfg();
 static void LoadPomoCfg();
